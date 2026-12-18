@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -10,6 +11,7 @@ using u8 = std::uint8_t;
 using u16 = std::uint16_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
+using i16 = std::int16_t;
 using i32 = std::int32_t;
 using i64 = std::int64_t;
 using f32 = float;
@@ -45,12 +47,40 @@ struct ChunkCoord {
 
 struct ChunkCoordHash {
     [[nodiscard]] std::size_t operator()(const ChunkCoord& c) const noexcept {
-        // 3D spatial hash with large primes
         const u64 hx = static_cast<u64>(static_cast<u32>(c.x)) * 73856093ULL;
         const u64 hy = static_cast<u64>(static_cast<u32>(c.y)) * 19349663ULL;
         const u64 hz = static_cast<u64>(static_cast<u32>(c.z)) * 83492791ULL;
         return static_cast<std::size_t>(hx ^ hy ^ hz);
     }
 };
+
+struct ColumnCoord {
+    i32 x = 0;
+    i32 z = 0;
+
+    [[nodiscard]] constexpr bool operator==(const ColumnCoord&) const noexcept = default;
+};
+
+struct ColumnCoordHash {
+    [[nodiscard]] std::size_t operator()(const ColumnCoord& c) const noexcept {
+        const u64 hx = static_cast<u64>(static_cast<u32>(c.x)) * 73856093ULL;
+        const u64 hz = static_cast<u64>(static_cast<u32>(c.z)) * 83492791ULL;
+        return static_cast<std::size_t>(hx ^ hz);
+    }
+};
+
+[[nodiscard]] constexpr i32 floorDivChunk(i32 worldCoord) noexcept {
+    const i32 q = worldCoord / kChunkSize;
+    const i32 r = worldCoord % kChunkSize;
+    return (r < 0) ? (q - 1) : q;
+}
+
+[[nodiscard]] inline ChunkCoord worldToChunkCoord(f32 x, f32 y, f32 z) noexcept {
+    return ChunkCoord{
+        floorDivChunk(static_cast<i32>(std::floor(x))),
+        floorDivChunk(static_cast<i32>(std::floor(y))),
+        floorDivChunk(static_cast<i32>(std::floor(z))),
+    };
+}
 
 } // namespace voxel

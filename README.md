@@ -1,28 +1,32 @@
 # Voxel Game (C++20)
 
-Minecraft-style voxel engine foundation built with **C++20**, **SDL3**, **OpenGL 4.6 Core (DSA / GLAD2)**, **EnTT**, and **GLM**.
+3D voxel engine foundation built with **C++20**, **SDL3**, **OpenGL 4.6 Core (DSA / GLAD2)**, **EnTT**, **GLM**, and **FastNoiseLite**.
 
-## Features Included in Starter
+## Features
 - Strict **RAII** ownership for SDL3 (`SdlSession`, `UniqueWindow`, `UniqueGlContext`) and OpenGL 4.6 handles (`gl::Buffer`, `gl::VertexArray`, `gl::Program`).
-- **OpenGL 4.6 Direct State Access (DSA)** + synchronous Debug Callback in Debug builds.
+- **3D Cubic Chunk Engine (`16×16×16`)** with **Uniform Chunk Compaction** (empty air / solid chunks allocate zero heap memory) and **2D Column Metadata** caching (`ColumnCoord{x, z}`).
+- **Multithreaded `ChunkWorkerPool`** (`std::jthread` + `std::stop_token`) using immutable 27-chunk `ChunkNeighborhood` snapshots (lock-free meshing, zero OpenGL calls off the main thread).
+- **Basic 3D Procedural Terrain (`FastNoiseLite`)**: 2D OpenSimplex2 FBm surface heightmap + 3D underground cave carving.
+- **3D View-Frustum Culling** + bounded GPU uploads per frame (`<= 8` chunks/frame) + live window-title HUD stats.
 - **4-byte packed voxel vertex** (`uint32_t`) with neighbor-aware face culling and 4-level vertex Ambient Occlusion (AO) with diagonal flip fix.
-- **EnTT ECS** managing camera/player and chunk GPU renderables, with flat 4 KiB `Chunk` storage separated from ECS.
-- Pure CPU `src/world/` layer ready for multithreaded `std::jthread` chunk generation & greedy meshing.
 
-## Build & Run (Windows / Clang + Ninja)
+## Build, Test & Run (Windows / Clang + Ninja)
 
 ```powershell
-# Configure (first run downloads SDL3, EnTT, GLM via CMake FetchContent)
+# Configure (fetches SDL3, EnTT, GLM, FastNoiseLite via CMake FetchContent)
 cmake --preset clang-debug
 
 # Build
 cmake --build --preset clang-debug
 
-# Run
-.\build\debug\voxel_game.exe
+# Run pure CPU unit tests (Chunk, TerrainGenerator, Mesher, Frustum, WorkerPool)
+ctest --test-dir build/debug --output-on-failure
 
-# Headless smoke test (renders 3 frames and verifies GL_NO_ERROR)
+# Run end-to-end GPU + multithreaded streaming smoke test
 .\build\debug\voxel_game.exe --smoke-test
+
+# Run interactive app (optional --seed <int> --radius <1..16>)
+.\build\debug\voxel_game.exe --seed 1337 --radius 6
 ```
 
 For optimized builds:
@@ -37,5 +41,5 @@ cmake --build --preset clang-release
 - **W / A / S / D**: Move horizontally/forward
 - **Space / Left Shift**: Fly up / down
 - **Left Ctrl**: Sprint (2.5x speed)
-- **F1**: Toggle wireframe mode (inspect voxel mesh & face culling)
+- **F1**: Toggle wireframe mode (inspect voxel mesh, 3D caves & frustum culling)
 - **Esc**: Release mouse / Quit

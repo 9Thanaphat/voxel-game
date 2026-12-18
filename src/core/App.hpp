@@ -3,19 +3,18 @@
 #include "core/SdlContext.hpp"
 #include "core/Types.hpp"
 #include "gfx/Renderer.hpp"
-#include "world/Chunk.hpp"
+#include "world/World.hpp"
 
 #include <entt/entt.hpp>
 
 #include <memory>
-#include <unordered_map>
 
 namespace voxel {
 
 struct AppConfig {
     i32 windowWidth = 1280;
     i32 windowHeight = 720;
-    i32 worldRadiusChunks = 2; // (2*2 + 1)^2 = 25 chunks
+    WorldConfig world{};
     bool smokeTest = false;
 };
 
@@ -32,9 +31,9 @@ public:
     [[nodiscard]] int run();
 
 private:
-    void initWorld();
     void processEvents();
     void update(f32 dt);
+    void updateWindowTitle(f32 fps, const WorldStats& worldStats, const RenderStats& renderStats);
     void setMouseCaptured(bool captured) noexcept;
 
     AppConfig config_{};
@@ -47,9 +46,9 @@ private:
     // -------------------------------------------------------------------------
     // CRITICAL RAII DECLARATION ORDER:
     // Destroyed in reverse order:
-    //   1. registry_ (frees ChunkGpuMesh GL handles while GL context is alive)
-    //   2. renderer_ (frees GL shader program while GL context is alive)
-    //   3. chunks_   (pure CPU memory)
+    //   1. world_    (stops & joins ChunkWorkerPool std::jthreads first)
+    //   2. registry_ (frees ChunkGpuMesh GL handles while GL context is alive)
+    //   3. renderer_ (frees GL shader program while GL context is alive)
     //   4. glContext_
     //   5. window_
     //   6. sdl_
@@ -58,10 +57,10 @@ private:
     UniqueWindow window_;
     UniqueGlContext glContext_;
 
-    std::unordered_map<ChunkCoord, Chunk, ChunkCoordHash> chunks_;
     std::unique_ptr<Renderer> renderer_;
     entt::registry registry_;
     entt::entity cameraEntity_{entt::null};
+    std::unique_ptr<World> world_;
 };
 
 } // namespace voxel

@@ -1,0 +1,88 @@
+#pragma once
+
+#include "core/Types.hpp"
+#include "gfx/Renderer.hpp"
+#include "world/Chunk.hpp"
+#include "world/ChunkWorkerPool.hpp"
+#include "world/TerrainGenerator.hpp"
+
+#include <entt/entt.hpp>
+#include <glm/vec3.hpp>
+
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace voxel {
+
+struct WorldConfig {
+    i32 seed = 1337;
+    i32 horizontalRadius = 6;
+    i32 verticalRadius = 4;
+    i32 minChunkY = -4;
+    i32 maxChunkY = 3;
+    u32 maxGenDispatchPerFrame = 16;
+    u32 maxMeshDispatchPerFrame = 16;
+    u32 maxGpuUploadsPerFrame = 8;
+    u32 workerThreads = 0; // 0 = auto (hardware_concurrency - 2)
+};
+
+struct WorldStats {
+    u32 loadedChunks = 0;
+    u32 meshedChunks = 0;
+    u32 pendingGen = 0;
+    u32 pendingMesh = 0;
+    u32 cachedColumns = 0;
+};
+
+/// Main-thread 3D chunk streaming manager coordinating ChunkWorkerPool,
+/// 2D ColumnMeta caching, and bounded GPU mesh uploads into EnTT.
+class World {
+public:
+    explicit World(const WorldConfig& config = {});
+    ~World() = default;
+
+    World(const World&) = delete;
+    World& operator=(const World&) = delete;
+    World(World&&) = delete;
+    World& operator=(World&&) = delete;
+
+    /// Advances 3D streaming, dispatches worker tasks, and uploads ready GPU meshes.
+    WorldStats update(
+        const glm::vec3& cameraPos,
+        entt::registry& registry,
+        const Renderer& renderer);
+
+    [[nodiscard]] const WorldConfig& config() const noexcept { return config_; }
+    [[nodiscard]] u32 workerCount() const noexcept { return workers_.workerCount(); }
+
+private:
+    struct ChunkSlot {
+        std::shared_ptr<const Chunk> data;
+        entt::entity entity{entt::null};
+        u64 meshVersion = 0;
+        bool genInFlight = false;
+        bool meshInFlight = false;
+        bool meshDirty = false;
+        bool hasMesh = false;
+    };
+
+    [[nodiscard]] std::shared_ptr<const ColumnMeta> getOrCreateColumn(ColumnCoord col);
+    void rebuildStreamingOffsets();
+    void drainGeneratedChunks();
+    void unloadOutOfRangeChunks(ChunkCoord center, entt::registry& registry);
+    void dispatchGenerationTasks(ChunkCoord center);
+    void dispatchMeshTasks(ChunkCoord center);
+    void uploadReadyMeshes(entt::registry& registry, const Renderer& renderer);
+    void pruneUnusedColumns();
+
+    WorldConfig config_{};
+    std::shared_ptr<const TerrainGenerator> generator_;
+    ChunkWorkerPool workers_;
+
+    std::unordered_map<ColumnCoord, std::shared_ptr<const ColumnMeta>, ColumnCoordHash> columns_;
+    std::unordered_map<ChunkCoord, ChunkSlot, ChunkCoordHash> slots_;
+    std::vector<ChunkCoord> streamingOffsets_;
+};
+
+} // namespace voxel

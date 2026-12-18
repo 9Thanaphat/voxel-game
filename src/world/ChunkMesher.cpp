@@ -51,19 +51,11 @@ constexpr std::array<std::pair<i32, i32>, 4> kCornerUv = {{
     return 3U - (static_cast<u32>(side1) + static_cast<u32>(side2) + static_cast<u32>(corner));
 }
 
-} // namespace
-
-ChunkMeshData buildChunkMesh(const Chunk& chunk, const BlockSampler& sampler) {
+template <typename SampleSolidFn>
+[[nodiscard]] ChunkMeshData buildMeshImpl(const Chunk& chunk, SampleSolidFn&& sampleSolid) {
     ChunkMeshData mesh;
-    mesh.vertices.reserve(4096);
-    mesh.indices.reserve(6144);
-
-    auto sampleSolid = [&](i32 x, i32 y, i32 z) noexcept -> bool {
-        if (Chunk::inBounds(x, y, z)) {
-            return isSolid(chunk.get(x, y, z));
-        }
-        return sampler ? isSolid(sampler(x, y, z)) : false;
-    };
+    mesh.vertices.reserve(2048);
+    mesh.indices.reserve(3072);
 
     for (i32 y = 0; y < kChunkSize; ++y) {
         for (i32 z = 0; z < kChunkSize; ++z) {
@@ -135,6 +127,50 @@ ChunkMeshData buildChunkMesh(const Chunk& chunk, const BlockSampler& sampler) {
     }
 
     return mesh;
+}
+
+} // namespace
+
+ChunkMeshData buildChunkMesh(const ChunkNeighborhood& neighborhood) {
+    const Chunk* center = neighborhood.center();
+    if (!center || center->isUniformAir()) {
+        return {};
+    }
+
+    // Fast path: uniform solid chunk surrounded on all 6 faces by uniform solid chunks
+    if (center->isUniformSolid()) {
+        constexpr std::array<Int3, 6> kFaceDirs = {{
+            {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1},
+        }};
+        bool completelyOccluded = true;
+        for (const Int3& d : kFaceDirs) {
+            const Chunk* nb = neighborhood.neighbor(d.x, d.y, d.z);
+            if (!nb || !nb->isUniformSolid()) {
+                completelyOccluded = false;
+                break;
+            }
+        }
+        if (completelyOccluded) {
+            return {};
+        }
+    }
+
+    return buildMeshImpl(*center, [&neighborhood](i32 x, i32 y, i32 z) noexcept -> bool {
+        return isSolid(neighborhood.sample(x, y, z));
+    });
+}
+
+ChunkMeshData buildChunkMesh(const Chunk& chunk, const BlockSampler& sampler) {
+    if (chunk.isUniformAir()) {
+        return {};
+    }
+
+    return buildMeshImpl(chunk, [&chunk, &sampler](i32 x, i32 y, i32 z) noexcept -> bool {
+        if (Chunk::inBounds(x, y, z)) {
+            return isSolid(chunk.get(x, y, z));
+        }
+        return sampler ? isSolid(sampler(x, y, z)) : false;
+    });
 }
 
 } // namespace voxel

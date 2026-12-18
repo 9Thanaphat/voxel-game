@@ -1,6 +1,8 @@
 #include "core/App.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <string_view>
 
@@ -8,8 +10,14 @@ int main(int argc, char* argv[]) {
     try {
         voxel::AppConfig config{};
         for (int i = 1; i < argc; ++i) {
-            if (std::string_view(argv[i]) == "--smoke-test") {
+            const std::string_view arg(argv[i]);
+            if (arg == "--smoke-test") {
                 config.smokeTest = true;
+            } else if (arg == "--seed" && i + 1 < argc) {
+                config.world.seed = std::atoi(argv[++i]);
+            } else if (arg == "--radius" && i + 1 < argc) {
+                const int r = std::clamp(std::atoi(argv[++i]), 1, 16);
+                config.world.horizontalRadius = r;
             }
         }
 

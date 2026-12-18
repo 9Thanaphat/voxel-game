@@ -1,4 +1,5 @@
 #include "gfx/Renderer.hpp"
+#include "gfx/Frustum.hpp"
 #include "gfx/Shader.hpp"
 
 #include <glm/gtc/type_ptr.hpp>
@@ -57,7 +58,7 @@ ChunkGpuMesh Renderer::uploadChunkMesh(const ChunkMeshData& meshData) const {
     return gpu;
 }
 
-void Renderer::renderFrame(
+RenderStats Renderer::renderFrame(
     const entt::registry& registry,
     entt::entity cameraEntity,
     i32 viewportWidth,
@@ -77,6 +78,7 @@ void Renderer::renderFrame(
 
     const f32 aspect = static_cast<f32>(safeWidth) / static_cast<f32>(safeHeight);
     const glm::mat4 viewProj = camera.projectionMatrix(aspect) * camera.viewMatrix(camTransform);
+    const Frustum frustum = Frustum::fromViewProj(viewProj);
 
     glUseProgram(voxelProgram_.id());
     glProgramUniformMatrix4fv(
@@ -86,17 +88,27 @@ void Renderer::renderFrame(
     glProgramUniform3fv(
         voxelProgram_.id(), locSkyColor_, 1, glm::value_ptr(skyColor_));
 
+    RenderStats stats{};
+    const glm::vec3 chunkExtent{static_cast<f32>(kChunkSize)};
+
     const auto view = registry.view<const ChunkTag, const ChunkGpuMesh>();
     for (const auto [entity, tag, gpuMesh] : view.each()) {
         if (gpuMesh.empty()) {
             continue;
         }
+        ++stats.chunksTotal;
 
         const glm::vec3 origin{
             static_cast<f32>(tag.coord.x * kChunkSize),
             static_cast<f32>(tag.coord.y * kChunkSize),
             static_cast<f32>(tag.coord.z * kChunkSize),
         };
+
+        if (!frustum.intersectsAabb(origin, origin + chunkExtent)) {
+            ++stats.chunksCulled;
+            continue;
+        }
+
         glProgramUniform3fv(
             voxelProgram_.id(), locChunkOrigin_, 1, glm::value_ptr(origin));
 
@@ -106,9 +118,13 @@ void Renderer::renderFrame(
             static_cast<GLsizei>(gpuMesh.indexCount),
             GL_UNSIGNED_INT,
             nullptr);
+
+        ++stats.chunksDrawn;
+        stats.trianglesDrawn += gpuMesh.indexCount / 3U;
     }
 
     glBindVertexArray(0);
+    return stats;
 }
 
 } // namespace voxel

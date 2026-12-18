@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(voxel_game
-    VERSION 0.1.0
-    DESCRIPTION "C++20 Voxel Engine (SDL3 + OpenGL 4.6 + EnTT + GLM)"
+    VERSION 0.2.0
+    DESCRIPTION "C++20 3D Voxel Engine (SDL3 + OpenGL 4.6 + EnTT + GLM + FastNoiseLite)"
     LANGUAGES C CXX
 )
 
@@ -53,10 +53,81 @@ FetchContent_Declare(
     GIT_SHALLOW    TRUE
 )
 
-FetchContent_MakeAvailable(SDL3 EnTT glm)
+# FastNoiseLite (header-only noise library, no upstream CMakeLists.txt)
+FetchContent_Declare(
+    FastNoiseLite
+    GIT_REPOSITORY https://github.com/Auburn/FastNoiseLite.git
+    GIT_TAG        v1.1.1
+    GIT_SHALLOW    TRUE
+)
+
+FetchContent_MakeAvailable(SDL3 EnTT glm FastNoiseLite)
+
+add_library(FastNoiseLite INTERFACE)
+add_library(FastNoiseLite::FastNoiseLite ALIAS FastNoiseLite)
+target_include_directories(FastNoiseLite SYSTEM INTERFACE
+    "${fastnoiselite_SOURCE_DIR}/Cpp"
+)
 
 # Pre-generated GLAD2 (OpenGL 4.6 Core)
 add_subdirectory(external/glad)
+
+# ---------------------------------------------------------------------------
+# Shared warning & sanitizer helper
+# ---------------------------------------------------------------------------
+function(voxel_apply_compiler_options target_name)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE
+            /W4
+            /permissive-
+            /Zc:__cplusplus
+            $<$<BOOL:${VOXEL_WARNINGS_AS_ERRORS}>:/WX>
+        )
+    else()
+        target_compile_options(${target_name} PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wshadow
+            -Wconversion
+            -Wsign-conversion
+            -Wnon-virtual-dtor
+            -Woverloaded-virtual
+            $<$<BOOL:${VOXEL_WARNINGS_AS_ERRORS}>:-Werror>
+        )
+        if(VOXEL_ENABLE_ASAN AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+            target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+        endif()
+    endif()
+endfunction()
+
+# ---------------------------------------------------------------------------
+# Pure CPU world library (zero OpenGL / SDL dependencies -> testable headless)
+# ---------------------------------------------------------------------------
+add_library(voxel_world STATIC
+    src/world/Chunk.cpp
+    src/world/ChunkMesher.cpp
+    src/world/TerrainGenerator.cpp
+    src/world/ChunkWorkerPool.cpp
+)
+
+target_include_directories(voxel_world PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(voxel_world PUBLIC
+    glm::glm
+    FastNoiseLite::FastNoiseLite
+)
+
+target_compile_definitions(voxel_world PUBLIC
+    GLM_FORCE_RADIANS
+    GLM_FORCE_DEPTH_ZERO_TO_ONE=0
+    GLM_ENABLE_EXPERIMENTAL
+)
+
+voxel_apply_compiler_options(voxel_world)
 
 # ---------------------------------------------------------------------------
 # Main executable target
@@ -66,55 +137,21 @@ add_executable(voxel_game
     src/core/App.cpp
     src/gfx/Shader.cpp
     src/gfx/Renderer.cpp
-    src/world/Chunk.cpp
-    src/world/ChunkMesher.cpp
-)
-
-target_include_directories(voxel_game PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    src/world/World.cpp
 )
 
 target_link_libraries(voxel_game PRIVATE
+    voxel_world
     SDL3::SDL3-static
     glad
     EnTT::EnTT
-    glm::glm
 )
 
 target_compile_definitions(voxel_game PRIVATE
-    GLM_FORCE_RADIANS
-    GLM_FORCE_DEPTH_ZERO_TO_ONE=0
-    GLM_ENABLE_EXPERIMENTAL
     VOXEL_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
 )
 
-# ---------------------------------------------------------------------------
-# Strict warnings (catch narrowing, shadowing, and ownership mistakes early)
-# ---------------------------------------------------------------------------
-if(MSVC)
-    target_compile_options(voxel_game PRIVATE
-        /W4
-        /permissive-
-        /Zc:__cplusplus
-        $<$<BOOL:${VOXEL_WARNINGS_AS_ERRORS}>:/WX>
-    )
-else()
-    target_compile_options(voxel_game PRIVATE
-        -Wall
-        -Wextra
-        -Wpedantic
-        -Wshadow
-        -Wconversion
-        -Wsign-conversion
-        -Wnon-virtual-dtor
-        -Woverloaded-virtual
-        $<$<BOOL:${VOXEL_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    if(VOXEL_ENABLE_ASAN AND CMAKE_BUILD_TYPE STREQUAL "Debug")
-        target_compile_options(voxel_game PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-        target_link_options(voxel_game PRIVATE -fsanitize=address,undefined)
-    endif()
-endif()
+voxel_apply_compiler_options(voxel_game)
 
 # Copy assets next to the executable so running directly from build dir works
 add_custom_command(TARGET voxel_game POST_BUILD
@@ -123,3 +160,20 @@ add_custom_command(TARGET voxel_game POST_BUILD
         "$<TARGET_FILE_DIR:voxel_game>/assets"
     COMMENT "Copying shader/game assets to output directory"
 )
+
+# ---------------------------------------------------------------------------
+# Pure CPU Unit Tests (CTest)
+# ---------------------------------------------------------------------------
+enable_testing()
+
+add_executable(voxel_tests
+    tests/test_world_systems.cpp
+)
+
+target_link_libraries(voxel_tests PRIVATE
+    voxel_world
+)
+
+voxel_apply_compiler_options(voxel_tests)
+
+add_test(NAME voxel_world_systems COMMAND voxel_tests)

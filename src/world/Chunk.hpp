@@ -4,16 +4,23 @@
 
 #include <array>
 #include <cassert>
+#include <memory>
 
 namespace voxel {
 
-/// Contiguous 16x16x16 voxel storage (4 KiB).
-/// Pure CPU value type: safe to generate and read on worker threads.
+/// Contiguous 16x16x16 voxel storage with automatic Uniform Chunk Optimization.
+/// Uniform chunks (all Air or all single BlockId) allocate zero heap memory.
+/// Pure CPU type: safe to construct on workers and read concurrently as const.
 class Chunk {
 public:
-    explicit Chunk(ChunkCoord coord = {}) noexcept : coord_(coord) {
-        blocks_.fill(BlockId::Air);
-    }
+    explicit Chunk(ChunkCoord coord = {}, BlockId fillBlock = BlockId::Air) noexcept
+        : coord_(coord), uniformBlock_(fillBlock) {}
+
+    Chunk(const Chunk&) = delete;
+    Chunk& operator=(const Chunk&) = delete;
+    Chunk(Chunk&&) noexcept = default;
+    Chunk& operator=(Chunk&&) noexcept = default;
+    ~Chunk() = default;
 
     [[nodiscard]] ChunkCoord coord() const noexcept { return coord_; }
 
@@ -27,24 +34,49 @@ public:
         return static_cast<std::size_t>(x + z * kChunkSize + y * kChunkArea);
     }
 
+    [[nodiscard]] bool isUniform() const noexcept { return blocks_ == nullptr; }
+
+    [[nodiscard]] BlockId uniformBlock() const noexcept { return uniformBlock_; }
+
+    [[nodiscard]] bool isUniformAir() const noexcept {
+        return isUniform() && uniformBlock_ == BlockId::Air;
+    }
+
+    [[nodiscard]] bool isUniformSolid() const noexcept {
+        return isUniform() && isSolid(uniformBlock_);
+    }
+
     [[nodiscard]] BlockId get(i32 x, i32 y, i32 z) const noexcept {
         if (!inBounds(x, y, z)) {
             return BlockId::Air;
         }
-        return blocks_[index(x, y, z)];
+        if (!blocks_) {
+            return uniformBlock_;
+        }
+        return (*blocks_)[index(x, y, z)];
     }
 
-    void set(i32 x, i32 y, i32 z, BlockId id) noexcept {
+    void set(i32 x, i32 y, i32 z, BlockId id) {
         assert(inBounds(x, y, z));
-        blocks_[index(x, y, z)] = id;
+        if (!blocks_) {
+            if (id == uniformBlock_) {
+                return;
+            }
+            blocks_ = std::make_unique<BlockArray>();
+            blocks_->fill(uniformBlock_);
+        }
+        (*blocks_)[index(x, y, z)] = id;
     }
 
-    /// Populates the chunk with a deterministic starter procedural landscape.
-    void generateStarterTerrain() noexcept;
+    /// Collapses dense storage back to uniform if all 4096 blocks share one BlockId.
+    void compact() noexcept;
 
 private:
+    using BlockArray = std::array<BlockId, static_cast<std::size_t>(kChunkVolume)>;
+
     ChunkCoord coord_{};
-    std::array<BlockId, static_cast<std::size_t>(kChunkVolume)> blocks_{};
+    BlockId uniformBlock_{BlockId::Air};
+    std::unique_ptr<BlockArray> blocks_;
 };
 
 } // namespace voxel

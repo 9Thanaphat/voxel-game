@@ -3,7 +3,9 @@
 #include "core/Types.hpp"
 #include "world/Chunk.hpp"
 
+#include <array>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace voxel {
@@ -41,11 +43,69 @@ struct ChunkMeshData {
     [[nodiscard]] bool empty() const noexcept { return indices.empty(); }
 };
 
+/// Immutable 3x3x3 snapshot of a chunk and its 26 neighbors for lock-free worker meshing.
+struct ChunkNeighborhood {
+    std::array<std::shared_ptr<const Chunk>, 27> chunks{};
+
+    [[nodiscard]] static constexpr std::size_t slotIndex(i32 dx, i32 dy, i32 dz) noexcept {
+        return static_cast<std::size_t>((dx + 1) + (dz + 1) * 3 + (dy + 1) * 9);
+    }
+
+    void setNeighbor(i32 dx, i32 dy, i32 dz, std::shared_ptr<const Chunk> chunk) noexcept {
+        chunks[slotIndex(dx, dy, dz)] = std::move(chunk);
+    }
+
+    [[nodiscard]] const Chunk* center() const noexcept {
+        return chunks[slotIndex(0, 0, 0)].get();
+    }
+
+    [[nodiscard]] const Chunk* neighbor(i32 dx, i32 dy, i32 dz) const noexcept {
+        return chunks[slotIndex(dx, dy, dz)].get();
+    }
+
+    /// Samples a block in center-chunk local coordinates (supports [-1..16] per axis).
+    [[nodiscard]] BlockId sample(i32 lx, i32 ly, i32 lz) const noexcept {
+        i32 dx = 0;
+        i32 dy = 0;
+        i32 dz = 0;
+
+        if (lx < 0) {
+            dx = -1;
+            lx += kChunkSize;
+        } else if (lx >= kChunkSize) {
+            dx = 1;
+            lx -= kChunkSize;
+        }
+
+        if (ly < 0) {
+            dy = -1;
+            ly += kChunkSize;
+        } else if (ly >= kChunkSize) {
+            dy = 1;
+            ly -= kChunkSize;
+        }
+
+        if (lz < 0) {
+            dz = -1;
+            lz += kChunkSize;
+        } else if (lz >= kChunkSize) {
+            dz = 1;
+            lz -= kChunkSize;
+        }
+
+        const Chunk* target = neighbor(dx, dy, dz);
+        return target ? target->get(lx, ly, lz) : BlockId::Air;
+    }
+};
+
 /// Optional neighbor block sampler in chunk-local coordinates (may be out of [0..15]).
 using BlockSampler = std::function<BlockId(i32, i32, i32)>;
 
-/// Thread-safe, pure CPU chunk mesher with face culling and 4-level vertex AO.
-/// Designed as a drop-in seam for upgrading to greedy meshing on worker threads.
+/// Lock-free, pure CPU chunk mesher operating on a 3x3x3 immutable ChunkNeighborhood.
+/// Includes fast-path skips for uniform Air and fully-occluded uniform Solid chunks.
+[[nodiscard]] ChunkMeshData buildChunkMesh(const ChunkNeighborhood& neighborhood);
+
+/// Convenience overload for single-chunk meshing with an optional callback sampler.
 [[nodiscard]] ChunkMeshData buildChunkMesh(
     const Chunk& chunk,
     const BlockSampler& sampler = nullptr);

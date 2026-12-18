@@ -1,7 +1,6 @@
 #include "core/App.hpp"
 #include "ecs/Components.hpp"
 #include "gfx/DebugCallback.hpp"
-#include "world/ChunkMesher.hpp"
 
 #include <glad/gl.h>
 #include <glm/glm.hpp>
@@ -82,7 +81,7 @@ App::App(const AppConfig& config)
         throw std::runtime_error("gladLoadGL failed: OpenGL 4.6 Core context unavailable");
     }
 
-    SDL_GL_SetSwapInterval(1);
+    SDL_GL_SetSwapInterval(config_.smokeTest ? 0 : 1);
 
 #ifndef NDEBUG
     gl::enableDebugOutput();
@@ -100,72 +99,17 @@ App::App(const AppConfig& config)
     renderer_ = std::make_unique<Renderer>(resolveShaderDir());
 
     cameraEntity_ = registry_.create();
-    registry_.emplace<Transform>(cameraEntity_, glm::vec3{8.0f, 22.0f, 34.0f}, -90.0f, -24.0f);
+    registry_.emplace<Transform>(cameraEntity_, glm::vec3{8.0f, 34.0f, 24.0f}, -90.0f, -24.0f);
     registry_.emplace<Camera>(cameraEntity_);
     registry_.emplace<FlyController>(cameraEntity_);
 
-    initWorld();
-}
-
-void App::initWorld() {
-    const i32 radius = config_.worldRadiusChunks;
-
-    for (i32 cz = -radius; cz <= radius; ++cz) {
-        for (i32 cx = -radius; cx <= radius; ++cx) {
-            const ChunkCoord coord{cx, 0, cz};
-            Chunk chunk(coord);
-            chunk.generateStarterTerrain();
-            chunks_.emplace(coord, std::move(chunk));
-        }
-    }
-
-    std::size_t totalVertices = 0;
-    std::size_t totalIndices = 0;
-
-    for (const auto& [coord, chunk] : chunks_) {
-        const BlockSampler neighborSampler = [this, coord](i32 lx, i32 ly, i32 lz) -> BlockId {
-            i32 ncx = coord.x;
-            i32 ncy = coord.y;
-            i32 ncz = coord.z;
-
-            auto wrapAxis = [](i32 local, i32& chunkAxis) noexcept -> i32 {
-                if (local < 0) {
-                    --chunkAxis;
-                    return local + kChunkSize;
-                }
-                if (local >= kChunkSize) {
-                    ++chunkAxis;
-                    return local - kChunkSize;
-                }
-                return local;
-            };
-
-            const i32 sx = wrapAxis(lx, ncx);
-            const i32 sy = wrapAxis(ly, ncy);
-            const i32 sz = wrapAxis(lz, ncz);
-
-            const auto it = chunks_.find(ChunkCoord{ncx, ncy, ncz});
-            if (it == chunks_.end()) {
-                return BlockId::Air;
-            }
-            return it->second.get(sx, sy, sz);
-        };
-
-        const ChunkMeshData cpuMesh = buildChunkMesh(chunk, neighborSampler);
-        totalVertices += cpuMesh.vertices.size();
-        totalIndices += cpuMesh.indices.size();
-
-        const entt::entity e = registry_.create();
-        registry_.emplace<ChunkTag>(e, coord);
-        registry_.emplace<ChunkGpuMesh>(e, renderer_->uploadChunkMesh(cpuMesh));
-    }
-
+    world_ = std::make_unique<World>(config_.world);
     std::printf(
-        "Generated %zu chunks (%zu packed vertices = %.1f KiB, %zu triangles)\n",
-        chunks_.size(),
-        totalVertices,
-        static_cast<f64>(totalVertices * sizeof(PackedVoxelVertex)) / 1024.0,
-        totalIndices / 3);
+        "World streaming ready: seed=%d, radius=(%dH, %dV), workers=%u\n",
+        config_.world.seed,
+        config_.world.horizontalRadius,
+        config_.world.verticalRadius,
+        world_->workerCount());
 }
 
 void App::setMouseCaptured(bool captured) noexcept {
@@ -253,31 +197,88 @@ void App::update(f32 dt) {
     }
 }
 
+void App::updateWindowTitle(
+    f32 fps,
+    const WorldStats& worldStats,
+    const RenderStats& renderStats) {
+    const auto& pos = registry_.get<Transform>(cameraEntity_).position;
+    char title[256]{};
+    std::snprintf(
+        title,
+        sizeof(title),
+        "Voxel Game | %.0f FPS | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u (culled %u, loaded %u) | Tris %u",
+        static_cast<f64>(fps),
+        static_cast<f64>(pos.x),
+        static_cast<f64>(pos.y),
+        static_cast<f64>(pos.z),
+        renderStats.chunksDrawn,
+        renderStats.chunksTotal,
+        renderStats.chunksCulled,
+        worldStats.loadedChunks,
+        renderStats.trianglesDrawn);
+    SDL_SetWindowTitle(window_.get(), title);
+}
+
 int App::run() {
-    u64 prevTicksNs = SDL_GetTicksNS();
-    i32 frameCount = 0;
+    const u64 startTicksNs = SDL_GetTicksNS();
+    u64 prevTicksNs = startTicksNs;
+    f64 titleTimerSec = 0.0;
+    u32 fpsFrames = 0;
+    u32 smokeRenderedFrames = 0;
 
     while (running_) {
         const u64 nowNs = SDL_GetTicksNS();
-        const f32 dt = std::min(
-            static_cast<f32>(static_cast<f64>(nowNs - prevTicksNs) * 1e-9),
-            0.1f);
+        const f64 rawDt = static_cast<f64>(nowNs - prevTicksNs) * 1e-9;
+        const f32 dt = std::min(static_cast<f32>(rawDt), 0.1f);
         prevTicksNs = nowNs;
 
         processEvents();
         update(dt);
-        renderer_->renderFrame(registry_, cameraEntity_, viewportWidth_, viewportHeight_, wireframe_);
+
+        const glm::vec3 camPos = registry_.get<Transform>(cameraEntity_).position;
+        const WorldStats worldStats = world_->update(camPos, registry_, *renderer_);
+        const RenderStats renderStats = renderer_->renderFrame(
+            registry_, cameraEntity_, viewportWidth_, viewportHeight_, wireframe_);
         SDL_GL_SwapWindow(window_.get());
 
-        ++frameCount;
-        if (config_.smokeTest && frameCount >= 3) {
-            const GLenum err = glGetError();
-            if (err != GL_NO_ERROR) {
-                std::fprintf(stderr, "Smoke test failed: OpenGL error 0x%X\n", err);
+        ++fpsFrames;
+        titleTimerSec += rawDt;
+        if (!config_.smokeTest && titleTimerSec >= 0.25) {
+            const f32 fps = static_cast<f32>(static_cast<f64>(fpsFrames) / titleTimerSec);
+            updateWindowTitle(fps, worldStats, renderStats);
+            titleTimerSec = 0.0;
+            fpsFrames = 0;
+        }
+
+        if (config_.smokeTest) {
+            if (renderStats.chunksDrawn > 0) {
+                ++smokeRenderedFrames;
+            }
+            const f64 elapsedSec = static_cast<f64>(nowNs - startTicksNs) * 1e-9;
+            if (smokeRenderedFrames >= 10) {
+                const GLenum err = glGetError();
+                if (err != GL_NO_ERROR) {
+                    std::fprintf(stderr, "Smoke test failed: OpenGL error 0x%X\n", err);
+                    return 1;
+                }
+                std::printf(
+                    "Smoke test passed (%.2fs, loaded=%u, meshed=%u, drawn=%u, culled=%u, tris=%u, GL_NO_ERROR)\n",
+                    elapsedSec,
+                    worldStats.loadedChunks,
+                    worldStats.meshedChunks,
+                    renderStats.chunksDrawn,
+                    renderStats.chunksCulled,
+                    renderStats.trianglesDrawn);
+                running_ = false;
+            } else if (elapsedSec > 10.0) {
+                std::fprintf(
+                    stderr,
+                    "Smoke test timed out after %.2fs (loaded=%u, drawn=%u)\n",
+                    elapsedSec,
+                    worldStats.loadedChunks,
+                    renderStats.chunksDrawn);
                 return 1;
             }
-            std::printf("Smoke test passed (%d frames rendered, GL_NO_ERROR)\n", frameCount);
-            running_ = false;
         }
     }
 
