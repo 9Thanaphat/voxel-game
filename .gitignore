@@ -1,0 +1,28 @@
+# Build directories
+/build/
+/out/
+/cmake-build-*/
+
+# CMake / Clangd / IDE artifacts
+.cache/
+compile_commands.json
+.vs/
+.vscode/*.log
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# Binaries & debug symbols
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.obj
+*.o
+*.a
+*.lib
+
+# OS files
+.DS_Store
+Thumbs.db
