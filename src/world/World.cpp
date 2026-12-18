@@ -69,6 +69,128 @@ std::shared_ptr<const ColumnMeta> World::getOrCreateColumn(ColumnCoord col) {
     return meta;
 }
 
+BlockId World::getBlock(i32 wx, i32 wy, i32 wz) const noexcept {
+    const ChunkCoord c{floorDivChunk(wx), floorDivChunk(wy), floorDivChunk(wz)};
+    const auto it = slots_.find(c);
+    if (it == slots_.end() || !it->second.data) {
+        return BlockId::Air;
+    }
+    const i32 lx = wx - c.x * kChunkSize;
+    const i32 ly = wy - c.y * kChunkSize;
+    const i32 lz = wz - c.z * kChunkSize;
+    return it->second.data->get(lx, ly, lz);
+}
+
+bool World::isChunkLoaded(ChunkCoord coord) const noexcept {
+    const auto it = slots_.find(coord);
+    return it != slots_.end() && it->second.data != nullptr;
+}
+
+i32 World::surfaceHeightAt(i32 wx, i32 wz) {
+    const ColumnCoord col{floorDivChunk(wx), floorDivChunk(wz)};
+    const auto meta = getOrCreateColumn(col);
+    const i32 lx = wx - col.x * kChunkSize;
+    const i32 lz = wz - col.z * kChunkSize;
+    return static_cast<i32>(meta->heightAt(lx, lz));
+}
+
+bool World::setBlock(i32 wx, i32 wy, i32 wz, BlockId id) {
+    const ChunkCoord c{floorDivChunk(wx), floorDivChunk(wy), floorDivChunk(wz)};
+    if (c.y < config_.minChunkY || c.y > config_.maxChunkY) {
+        return false;
+    }
+
+    const auto it = slots_.find(c);
+    if (it == slots_.end() || !it->second.data) {
+        return false;
+    }
+
+    const i32 lx = wx - c.x * kChunkSize;
+    const i32 ly = wy - c.y * kChunkSize;
+    const i32 lz = wz - c.z * kChunkSize;
+
+    ChunkSlot& slot = it->second;
+    if (slot.data->get(lx, ly, lz) == id) {
+        return false;
+    }
+
+    // Copy-on-Write: workers holding old shared_ptr<const Chunk> remain 100% safe
+    std::shared_ptr<Chunk> updated = slot.data->clone();
+    updated->set(lx, ly, lz, id);
+    updated->compact();
+    slot.data = std::move(updated);
+    slot.meshDirty = true;
+    slot.urgentMesh = true;
+
+    // Mark affected border neighbors (faces, edges, corners) for seamless culling & AO
+    const i32 minDx = (lx == 0) ? -1 : 0;
+    const i32 maxDx = (lx == kChunkSize - 1) ? 1 : 0;
+    const i32 minDy = (ly == 0) ? -1 : 0;
+    const i32 maxDy = (ly == kChunkSize - 1) ? 1 : 0;
+    const i32 minDz = (lz == 0) ? -1 : 0;
+    const i32 maxDz = (lz == kChunkSize - 1) ? 1 : 0;
+
+    for (i32 dy = minDy; dy <= maxDy; ++dy) {
+        for (i32 dz = minDz; dz <= maxDz; ++dz) {
+            for (i32 dx = minDx; dx <= maxDx; ++dx) {
+                if (dx == 0 && dy == 0 && dz == 0) {
+                    continue;
+                }
+                const ChunkCoord nbCoord{c.x + dx, c.y + dy, c.z + dz};
+                const auto nbIt = slots_.find(nbCoord);
+                if (nbIt != slots_.end() && nbIt->second.data) {
+                    nbIt->second.meshDirty = true;
+                    nbIt->second.urgentMesh = true;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+ChunkNeighborhood World::buildNeighborhood(ChunkCoord coord) const {
+    ChunkNeighborhood neighborhood;
+    for (i32 dy = -1; dy <= 1; ++dy) {
+        for (i32 dz = -1; dz <= 1; ++dz) {
+            for (i32 dx = -1; dx <= 1; ++dx) {
+                const ChunkCoord nbCoord{coord.x + dx, coord.y + dy, coord.z + dz};
+                const auto nbIt = slots_.find(nbCoord);
+                if (nbIt != slots_.end() && nbIt->second.data) {
+                    neighborhood.setNeighbor(dx, dy, dz, nbIt->second.data);
+                }
+            }
+        }
+    }
+    return neighborhood;
+}
+
+void World::applyUploadedMesh(
+    ChunkCoord coord,
+    ChunkSlot& slot,
+    const ChunkMeshData& mesh,
+    entt::registry& registry,
+    const Renderer& renderer) {
+    if (mesh.empty()) {
+        if (slot.entity != entt::null && registry.valid(slot.entity)) {
+            registry.destroy(slot.entity);
+        }
+        slot.entity = entt::null;
+        slot.hasMesh = false;
+        return;
+    }
+
+    ChunkGpuMesh gpuMesh = renderer.uploadChunkMesh(mesh);
+    if (slot.entity == entt::null || !registry.valid(slot.entity)) {
+        slot.entity = registry.create();
+        registry.emplace<ChunkTag>(slot.entity, coord);
+        registry.emplace<ChunkGpuMesh>(slot.entity, std::move(gpuMesh));
+    } else {
+        registry.replace<ChunkGpuMesh>(slot.entity, std::move(gpuMesh));
+    }
+    slot.hasMesh = true;
+}
+
 void World::drainGeneratedChunks() {
     auto results = workers_.drainGenerateResults();
     for (GenerateResult& res : results) {
@@ -183,6 +305,22 @@ void World::dispatchGenerationTasks(ChunkCoord center) {
     }
 }
 
+void World::remeshUrgentChunks(entt::registry& registry, const Renderer& renderer) {
+    for (auto& [coord, slot] : slots_) {
+        if (!slot.urgentMesh || !slot.data) {
+            continue;
+        }
+        slot.urgentMesh = false;
+        slot.meshDirty = false;
+        // Increment version so any stale in-flight background mesh is discarded upon arrival
+        ++slot.meshVersion;
+
+        const ChunkNeighborhood neighborhood = buildNeighborhood(coord);
+        const ChunkMeshData cpuMesh = buildChunkMesh(neighborhood);
+        applyUploadedMesh(coord, slot, cpuMesh, registry, renderer);
+    }
+}
+
 void World::dispatchMeshTasks(ChunkCoord center) {
     std::vector<std::pair<i64, ChunkCoord>> candidates;
 
@@ -209,18 +347,7 @@ void World::dispatchMeshTasks(ChunkCoord center) {
         const ChunkCoord coord = candidates[i].second;
         ChunkSlot& slot = slots_.at(coord);
 
-        ChunkNeighborhood neighborhood;
-        for (i32 dy = -1; dy <= 1; ++dy) {
-            for (i32 dz = -1; dz <= 1; ++dz) {
-                for (i32 dx = -1; dx <= 1; ++dx) {
-                    const ChunkCoord nbCoord{coord.x + dx, coord.y + dy, coord.z + dz};
-                    const auto nbIt = slots_.find(nbCoord);
-                    if (nbIt != slots_.end() && nbIt->second.data) {
-                        neighborhood.setNeighbor(dx, dy, dz, nbIt->second.data);
-                    }
-                }
-            }
-        }
+        ChunkNeighborhood neighborhood = buildNeighborhood(coord);
 
         slot.meshDirty = false;
         slot.meshInFlight = true;
@@ -246,24 +373,7 @@ void World::uploadReadyMeshes(entt::registry& registry, const Renderer& renderer
             continue;
         }
 
-        if (res.mesh.empty()) {
-            if (slot.entity != entt::null && registry.valid(slot.entity)) {
-                registry.destroy(slot.entity);
-            }
-            slot.entity = entt::null;
-            slot.hasMesh = false;
-            continue;
-        }
-
-        ChunkGpuMesh gpuMesh = renderer.uploadChunkMesh(res.mesh);
-        if (slot.entity == entt::null || !registry.valid(slot.entity)) {
-            slot.entity = registry.create();
-            registry.emplace<ChunkTag>(slot.entity, res.coord);
-            registry.emplace<ChunkGpuMesh>(slot.entity, std::move(gpuMesh));
-        } else {
-            registry.replace<ChunkGpuMesh>(slot.entity, std::move(gpuMesh));
-        }
-        slot.hasMesh = true;
+        applyUploadedMesh(res.coord, slot, res.mesh, registry, renderer);
     }
 }
 
@@ -276,6 +386,7 @@ WorldStats World::update(
     drainGeneratedChunks();
     unloadOutOfRangeChunks(center, registry);
     dispatchGenerationTasks(center);
+    remeshUrgentChunks(registry, renderer);
     dispatchMeshTasks(center);
     uploadReadyMeshes(registry, renderer);
 

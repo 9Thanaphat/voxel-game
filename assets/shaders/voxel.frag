@@ -7,6 +7,7 @@ in float v_Ao;
 
 uniform vec3 u_CameraPos;
 uniform vec3 u_SkyColor;
+uniform float u_Alpha;
 
 out vec4 o_FragColor;
 
@@ -26,5 +27,5 @@ void main() {
     float fogFactor = clamp((dist - 55.0) / 140.0, 0.0, 1.0);
     vec3 finalColor = mix(lit, u_SkyColor, fogFactor * fogFactor);
 
-    o_FragColor = vec4(finalColor, 1.0);
+    o_FragColor = vec4(finalColor, u_Alpha);
 }

@@ -110,6 +110,7 @@ add_library(voxel_world STATIC
     src/world/ChunkMesher.cpp
     src/world/TerrainGenerator.cpp
     src/world/ChunkWorkerPool.cpp
+    src/world/Physics.cpp
 )
 
 target_include_directories(voxel_world PUBLIC

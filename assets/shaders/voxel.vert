@@ -43,8 +43,13 @@ void main() {
     uint face    = (a_Packed >> 15u) & 7u;
     uint ao      = (a_Packed >> 18u) & 3u;
     uint blockId = (a_Packed >> 20u) & 255u;
+    uint flags   = (a_Packed >> 28u) & 15u;
 
     vec3 localPos = vec3(float(lx), float(ly), float(lz));
+    // Bit 0 of flags: lowered liquid surface (water top sits at 0.8 of a block)
+    if ((flags & 1u) != 0u) {
+        localPos.y -= 0.2;
+    }
     vec3 worldPos = u_ChunkOrigin + localPos;
 
     v_WorldPos = worldPos;

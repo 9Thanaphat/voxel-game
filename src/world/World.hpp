@@ -53,6 +53,18 @@ public:
         entt::registry& registry,
         const Renderer& renderer);
 
+    /// Returns the block at world integer coordinates (Air if chunk not yet loaded).
+    [[nodiscard]] BlockId getBlock(i32 wx, i32 wy, i32 wz) const noexcept;
+
+    /// Returns true if the given 3D chunk has finished generating and is loaded.
+    [[nodiscard]] bool isChunkLoaded(ChunkCoord coord) const noexcept;
+
+    /// Returns the deterministic terrain surface Y at world (wx, wz) for safe spawning.
+    [[nodiscard]] i32 surfaceHeightAt(i32 wx, i32 wz);
+
+    /// Race-free Copy-on-Write block edit on the main thread; queues immediate remesh.
+    bool setBlock(i32 wx, i32 wy, i32 wz, BlockId id);
+
     [[nodiscard]] const WorldConfig& config() const noexcept { return config_; }
     [[nodiscard]] u32 workerCount() const noexcept { return workers_.workerCount(); }
 
@@ -64,14 +76,23 @@ private:
         bool genInFlight = false;
         bool meshInFlight = false;
         bool meshDirty = false;
+        bool urgentMesh = false;
         bool hasMesh = false;
     };
 
     [[nodiscard]] std::shared_ptr<const ColumnMeta> getOrCreateColumn(ColumnCoord col);
+    [[nodiscard]] ChunkNeighborhood buildNeighborhood(ChunkCoord coord) const;
+    void applyUploadedMesh(
+        ChunkCoord coord,
+        ChunkSlot& slot,
+        const ChunkMeshData& mesh,
+        entt::registry& registry,
+        const Renderer& renderer);
     void rebuildStreamingOffsets();
     void drainGeneratedChunks();
     void unloadOutOfRangeChunks(ChunkCoord center, entt::registry& registry);
     void dispatchGenerationTasks(ChunkCoord center);
+    void remeshUrgentChunks(entt::registry& registry, const Renderer& renderer);
     void dispatchMeshTasks(ChunkCoord center);
     void uploadReadyMeshes(entt::registry& registry, const Renderer& renderer);
     void pruneUnusedColumns();

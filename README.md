@@ -37,9 +37,13 @@ cmake --build --preset clang-release
 ```
 
 ## Controls
-- **Left Click**: Capture mouse to look around
-- **W / A / S / D**: Move horizontally/forward
-- **Space / Left Shift**: Fly up / down
-- **Left Ctrl**: Sprint (2.5x speed)
-- **F1**: Toggle wireframe mode (inspect voxel mesh, 3D caves & frustum culling)
+- **Left Click**: Capture mouse / **Break block** (click or hold)
+- **Right Click**: **Place selected block** (prevents placing inside player collider)
+- **1–7 / Mouse Wheel**: Select block (`Grass`, `Dirt`, `Stone`, `Sand`, `Wood`, `Leaves`, `Snow`)
+- **W / A / S / D**: Walk / Fly horizontally
+- **Space**: Jump (Walk) / Swim up (Water) / Fly up (Fly)
+- **Left Shift**: Swim down (Water) / Fly down (Fly)
+- **Left Ctrl**: Sprint
+- **F1**: Toggle wireframe mode
+- **F2**: Toggle **Walk (Physics)** ↔ **Free Fly** mode
 - **Esc**: Release mouse / Quit

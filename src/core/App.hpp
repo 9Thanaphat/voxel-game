@@ -3,11 +3,13 @@
 #include "core/SdlContext.hpp"
 #include "core/Types.hpp"
 #include "gfx/Renderer.hpp"
+#include "world/VoxelRaycast.hpp"
 #include "world/World.hpp"
 
 #include <entt/entt.hpp>
 
 #include <memory>
+#include <optional>
 
 namespace voxel {
 
@@ -33,6 +35,9 @@ public:
 private:
     void processEvents();
     void update(f32 dt);
+    void handleBlockEditing(f32 dt);
+    void tryBreakBlock();
+    void tryPlaceBlock();
     void updateWindowTitle(f32 fps, const WorldStats& worldStats, const RenderStats& renderStats);
     void setMouseCaptured(bool captured) noexcept;
 
@@ -43,12 +48,18 @@ private:
     bool mouseCaptured_ = false;
     bool wireframe_ = false;
 
+    bool leftMouseHeld_ = false;
+    bool rightMouseHeld_ = false;
+    f32 breakCooldown_ = 0.0f;
+    f32 placeCooldown_ = 0.0f;
+    std::optional<RaycastHit> targetedHit_;
+
     // -------------------------------------------------------------------------
     // CRITICAL RAII DECLARATION ORDER:
     // Destroyed in reverse order:
     //   1. world_    (stops & joins ChunkWorkerPool std::jthreads first)
     //   2. registry_ (frees ChunkGpuMesh GL handles while GL context is alive)
-    //   3. renderer_ (frees GL shader program while GL context is alive)
+    //   3. renderer_ (frees GL shader programs & VAOs while GL context is alive)
     //   4. glContext_
     //   5. window_
     //   6. sdl_
@@ -59,7 +70,7 @@ private:
 
     std::unique_ptr<Renderer> renderer_;
     entt::registry registry_;
-    entt::entity cameraEntity_{entt::null};
+    entt::entity playerEntity_{entt::null};
     std::unique_ptr<World> world_;
 };
 

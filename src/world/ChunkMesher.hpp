@@ -17,8 +17,13 @@ namespace voxel {
 ///   bits 15..17 : face normal index [0..5]
 ///   bits 18..19 : vertex AO level [0..3]
 ///   bits 20..27 : block ID [0..255]
-///   bits 28..31 : reserved (sunlight / flags)
+///   bits 28..31 : flags (bit 28 = lowered liquid surface, Y - 0.2)
 using PackedVoxelVertex = u32;
+
+constexpr u32 kVertexFlagLoweredLiquid = 1U;
+
+/// Water surface height relative to a full block (top sits at y + 0.8).
+constexpr f32 kWaterSurfaceHeight = 0.8f;
 
 [[nodiscard]] constexpr PackedVoxelVertex packVoxelVertex(
     u32 x,
@@ -26,21 +31,29 @@ using PackedVoxelVertex = u32;
     u32 z,
     u32 face,
     u32 ao,
-    BlockId blockId) noexcept {
+    BlockId blockId,
+    u32 flags = 0U) noexcept {
     return (x & 31U) |
            ((y & 31U) << 5U) |
            ((z & 31U) << 10U) |
            ((face & 7U) << 15U) |
            ((ao & 3U) << 18U) |
-           ((static_cast<u32>(blockId) & 255U) << 20U);
+           ((static_cast<u32>(blockId) & 255U) << 20U) |
+           ((flags & 15U) << 28U);
 }
 
 /// Pure CPU mesh payload ready to be transferred to the main OpenGL thread.
+/// Opaque geometry (vertices/indices) and translucent water geometry are kept separate
+/// so water can be drawn in a later alpha-blended pass.
 struct ChunkMeshData {
     std::vector<PackedVoxelVertex> vertices;
     std::vector<u32> indices;
+    std::vector<PackedVoxelVertex> waterVertices;
+    std::vector<u32> waterIndices;
 
-    [[nodiscard]] bool empty() const noexcept { return indices.empty(); }
+    [[nodiscard]] bool empty() const noexcept {
+        return indices.empty() && waterIndices.empty();
+    }
 };
 
 /// Immutable 3x3x3 snapshot of a chunk and its 26 neighbors for lock-free worker meshing.

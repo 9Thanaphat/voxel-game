@@ -18,4 +18,12 @@ void Chunk::compact() noexcept {
     blocks_.reset();
 }
 
+std::shared_ptr<Chunk> Chunk::clone() const {
+    auto copy = std::make_shared<Chunk>(coord_, uniformBlock_);
+    if (blocks_) {
+        copy->blocks_ = std::make_unique<BlockArray>(*blocks_);
+    }
+    return copy;
+}
+
 } // namespace voxel

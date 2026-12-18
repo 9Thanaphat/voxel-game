@@ -71,6 +71,9 @@ public:
     /// Collapses dense storage back to uniform if all 4096 blocks share one BlockId.
     void compact() noexcept;
 
+    /// Creates a deep copy for race-free Copy-on-Write edits on the main thread.
+    [[nodiscard]] std::shared_ptr<Chunk> clone() const;
+
 private:
     using BlockArray = std::array<BlockId, static_cast<std::size_t>(kChunkVolume)>;
 

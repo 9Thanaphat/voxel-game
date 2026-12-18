@@ -37,6 +37,30 @@ enum class BlockId : u8 {
     return id != BlockId::Air;
 }
 
+/// Opaque blocks hide faces behind them. Water is solid-but-transparent.
+[[nodiscard]] constexpr bool isOpaque(BlockId id) noexcept {
+    return id != BlockId::Air && id != BlockId::Water;
+}
+
+[[nodiscard]] constexpr bool isCollidable(BlockId id) noexcept {
+    return id != BlockId::Air && id != BlockId::Water;
+}
+
+[[nodiscard]] constexpr const char* blockName(BlockId id) noexcept {
+    switch (id) {
+        case BlockId::Air:    return "Air";
+        case BlockId::Grass:  return "Grass";
+        case BlockId::Dirt:   return "Dirt";
+        case BlockId::Stone:  return "Stone";
+        case BlockId::Sand:   return "Sand";
+        case BlockId::Water:  return "Water";
+        case BlockId::Wood:   return "Wood";
+        case BlockId::Leaves: return "Leaves";
+        case BlockId::Snow:   return "Snow";
+    }
+    return "Unknown";
+}
+
 struct ChunkCoord {
     i32 x = 0;
     i32 y = 0;
