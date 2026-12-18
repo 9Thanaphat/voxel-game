@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/ChatSystem.hpp"
 #include "core/SdlContext.hpp"
 #include "core/Types.hpp"
 #include "gfx/Renderer.hpp"
@@ -10,6 +11,7 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace voxel {
 
@@ -35,9 +37,15 @@ public:
 private:
     void processEvents();
     void update(f32 dt);
+    void updateMobs(f32 dt);
+    void spawnCubeMob(const glm::vec3& feetPos);
     void handleBlockEditing(f32 dt);
     void tryBreakBlock();
     void tryPlaceBlock();
+    void refreshTopDownMap();
+    void openChat(std::string_view initialText);
+    void closeChat();
+    [[nodiscard]] CommandCallbacks makeCommandCallbacks();
     void updateWindowTitle(f32 fps, const WorldStats& worldStats, const RenderStats& renderStats);
     void setMouseCaptured(bool captured) noexcept;
 
@@ -47,6 +55,18 @@ private:
     bool running_ = true;
     bool mouseCaptured_ = false;
     bool wireframe_ = false;
+    bool showMobPaths_ = true;
+    bool mapOpen_ = false;
+    bool mapDirty_ = true;
+    i32 mapBlocksPerPixel_ = 1;
+    f32 mapRefreshTimer_ = 0.0f;
+    std::vector<u8> mapPixels_;
+    i32 timePreset_ = 0; // 0: Day, 1: Sunset, 2: Night
+    ChatSystem chat_;
+    bool restoreMouseAfterChat_ = false;
+    bool suppressSlashTextEvent_ = false;
+    f64 elapsedSec_ = 0.0;
+    u32 nextMobSeed_ = 1001U;
 
     bool leftMouseHeld_ = false;
     bool rightMouseHeld_ = false;

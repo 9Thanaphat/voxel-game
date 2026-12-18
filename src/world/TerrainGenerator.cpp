@@ -1,4 +1,5 @@
 #include "world/TerrainGenerator.hpp"
+#include "world/VoxelLight.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -69,10 +70,10 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
     const i32 chunkMinY = coord.y * kChunkSize;
     const i32 worldMinY = config_.minChunkY * kChunkSize;
 
-    // Fast path: entirely above highest terrain and water -> uniform Air (zero heap alloc)
+    // Fast path: entirely above highest terrain and water -> uniform Air + full Skylight (zero heap alloc)
     if (chunkMinY > static_cast<i32>(column.maxSurfaceHeight) &&
         chunkMinY > config_.waterLevel) {
-        return std::make_shared<const Chunk>(coord, BlockId::Air);
+        return std::make_shared<const Chunk>(coord, BlockId::Air, packLight(0, 0, 0, 15));
     }
 
     auto chunk = std::make_shared<Chunk>(coord, BlockId::Air);
@@ -125,6 +126,7 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
         }
     }
 
+    initChunkLight(*chunk, column, config_.waterLevel);
     chunk->compact();
     return chunk;
 }

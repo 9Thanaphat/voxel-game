@@ -31,7 +31,83 @@ enum class BlockId : u8 {
     Wood = 6,
     Leaves = 7,
     Snow = 8,
+    LampWarm = 9,
+    LampBlue = 10,
+    LampGreen = 11,
+    LampPurple = 12,
+    LampRed = 13,
 };
+
+/// 16-bit 4-channel voxel light:
+///   bits  0..3  : Red block light   [0..15]
+///   bits  4..7  : Green block light [0..15]
+///   bits  8..11 : Blue block light  [0..15]
+///   bits 12..15 : Skylight          [0..15]
+using LightSample = u16;
+
+struct LightChannels {
+    u8 r = 0;
+    u8 g = 0;
+    u8 b = 0;
+    u8 sky = 0;
+};
+
+[[nodiscard]] constexpr LightSample packLight(u8 r, u8 g, u8 b, u8 sky) noexcept {
+    return static_cast<LightSample>(
+        (static_cast<u16>(r & 15U)) |
+        (static_cast<u16>(g & 15U) << 4U) |
+        (static_cast<u16>(b & 15U) << 8U) |
+        (static_cast<u16>(sky & 15U) << 12U));
+}
+
+[[nodiscard]] constexpr u8 lightChannel(LightSample s, int channel) noexcept {
+    return static_cast<u8>((s >> (channel * 4)) & 15U);
+}
+
+[[nodiscard]] constexpr LightSample setLightChannel(
+    LightSample s,
+    int channel,
+    u8 value) noexcept {
+    const u16 shift = static_cast<u16>(channel * 4);
+    const u16 mask = static_cast<u16>(15U << shift);
+    return static_cast<LightSample>((s & ~mask) | ((static_cast<u16>(value & 15U)) << shift));
+}
+
+[[nodiscard]] constexpr LightChannels unpackLight(LightSample s) noexcept {
+    return LightChannels{
+        lightChannel(s, 0),
+        lightChannel(s, 1),
+        lightChannel(s, 2),
+        lightChannel(s, 3),
+    };
+}
+
+[[nodiscard]] constexpr LightChannels blockLightEmission(BlockId id) noexcept {
+    switch (id) {
+        case BlockId::LampWarm:   return {15, 11, 5, 0};
+        case BlockId::LampBlue:   return {4, 12, 15, 0};
+        case BlockId::LampGreen:  return {4, 15, 6, 0};
+        case BlockId::LampPurple: return {13, 5, 15, 0};
+        case BlockId::LampRed:    return {15, 4, 4, 0};
+        default:                  return {0, 0, 0, 0};
+    }
+}
+
+[[nodiscard]] constexpr bool isLightEmitter(BlockId id) noexcept {
+    const auto e = blockLightEmission(id);
+    return e.r > 0 || e.g > 0 || e.b > 0;
+}
+
+/// How much light is absorbed when passing through this block (15 = fully opaque).
+[[nodiscard]] constexpr u8 lightOpacity(BlockId id) noexcept {
+    if (id == BlockId::Air) {
+        return 1;
+    }
+    if (id == BlockId::Water) {
+        return 2;
+    }
+    return 15;
+}
 
 [[nodiscard]] constexpr bool isSolid(BlockId id) noexcept {
     return id != BlockId::Air;
@@ -48,15 +124,20 @@ enum class BlockId : u8 {
 
 [[nodiscard]] constexpr const char* blockName(BlockId id) noexcept {
     switch (id) {
-        case BlockId::Air:    return "Air";
-        case BlockId::Grass:  return "Grass";
-        case BlockId::Dirt:   return "Dirt";
-        case BlockId::Stone:  return "Stone";
-        case BlockId::Sand:   return "Sand";
-        case BlockId::Water:  return "Water";
-        case BlockId::Wood:   return "Wood";
-        case BlockId::Leaves: return "Leaves";
-        case BlockId::Snow:   return "Snow";
+        case BlockId::Air:        return "Air";
+        case BlockId::Grass:      return "Grass";
+        case BlockId::Dirt:       return "Dirt";
+        case BlockId::Stone:      return "Stone";
+        case BlockId::Sand:       return "Sand";
+        case BlockId::Water:      return "Water";
+        case BlockId::Wood:       return "Wood";
+        case BlockId::Leaves:     return "Leaves";
+        case BlockId::Snow:       return "Snow";
+        case BlockId::LampWarm:   return "Warm Lamp";
+        case BlockId::LampBlue:   return "Blue Lamp";
+        case BlockId::LampGreen:  return "Green Lamp";
+        case BlockId::LampPurple: return "Purple Lamp";
+        case BlockId::LampRed:    return "Red Lamp";
     }
     return "Unknown";
 }

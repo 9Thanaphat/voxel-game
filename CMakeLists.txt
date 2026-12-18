@@ -106,11 +106,14 @@ endfunction()
 # Pure CPU world library (zero OpenGL / SDL dependencies -> testable headless)
 # ---------------------------------------------------------------------------
 add_library(voxel_world STATIC
+    src/core/ChatSystem.cpp
     src/world/Chunk.cpp
     src/world/ChunkMesher.cpp
     src/world/TerrainGenerator.cpp
     src/world/ChunkWorkerPool.cpp
     src/world/Physics.cpp
+    src/world/VoxelLight.cpp
+    src/world/MobSystem.cpp
 )
 
 target_include_directories(voxel_world PUBLIC

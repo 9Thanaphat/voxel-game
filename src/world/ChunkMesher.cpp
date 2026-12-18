@@ -41,6 +41,7 @@ constexpr std::array<FaceAxisSpec, 6> kFaceAxes = {{
 struct MaskCell {
     BlockId block = BlockId::Air;
     std::array<u8, 4> ao{3, 3, 3, 3}; // Order: [00, 10, 11, 01] in (u, v)
+    LightSample light = 0;            // 4-channel Sky+RGB light on this face
     bool lowered = false;             // True for water surface with air directly above
 
     [[nodiscard]] constexpr bool empty() const noexcept { return block == BlockId::Air; }
@@ -179,7 +180,8 @@ void emitGreedySlice(
                     spec.faceIndex,
                     cornerAo[i],
                     cell.block,
-                    flags));
+                    flags,
+                    cell.light));
             }
 
             const bool flipDiag = !isWaterPass &&
@@ -191,9 +193,12 @@ void emitGreedySlice(
     }
 }
 
-/// `sample(x, y, z)` returns the BlockId at chunk-local coords (may be in [-1..16]).
-template <typename SampleFn>
-[[nodiscard]] ChunkMeshData buildMeshImpl(const Chunk& chunk, SampleFn&& sample) {
+/// `sample(x, y, z)` returns BlockId and `sampleLight(x, y, z)` returns LightSample.
+template <typename SampleFn, typename SampleLightFn>
+[[nodiscard]] ChunkMeshData buildMeshImpl(
+    const Chunk& chunk,
+    SampleFn&& sample,
+    SampleLightFn&& sampleLight) {
     ChunkMeshData mesh;
     mesh.vertices.reserve(512);
     mesh.indices.reserve(768);
@@ -236,6 +241,7 @@ template <typename SampleFn>
                         }
                         MaskCell cell{};
                         cell.block = BlockId::Water;
+                        cell.light = sampleLight(nbPos.x, nbPos.y, nbPos.z);
                         cell.lowered = (sample(pos.x, pos.y + 1, pos.z) == BlockId::Air);
                         waterMask[idx] = cell;
                         anyWater = true;
@@ -256,6 +262,17 @@ template <typename SampleFn>
 
                     MaskCell cell{};
                     cell.block = block;
+                    if (isLightEmitter(block)) {
+                        const LightChannels emit = blockLightEmission(block);
+                        const LightChannels nbL = unpackLight(sampleLight(nbPos.x, nbPos.y, nbPos.z));
+                        cell.light = packLight(
+                            std::max(emit.r, nbL.r),
+                            std::max(emit.g, nbL.g),
+                            std::max(emit.b, nbL.b),
+                            nbL.sky);
+                    } else {
+                        cell.light = sampleLight(nbPos.x, nbPos.y, nbPos.z);
+                    }
                     for (std::size_t c = 0; c < 4; ++c) {
                         const auto [su, sv] = kUvSigns[c];
 
@@ -327,9 +344,14 @@ ChunkMeshData buildChunkMesh(const ChunkNeighborhood& neighborhood) {
         }
     }
 
-    return buildMeshImpl(*center, [&neighborhood](i32 x, i32 y, i32 z) noexcept -> BlockId {
-        return neighborhood.sample(x, y, z);
-    });
+    return buildMeshImpl(
+        *center,
+        [&neighborhood](i32 x, i32 y, i32 z) noexcept -> BlockId {
+            return neighborhood.sample(x, y, z);
+        },
+        [&neighborhood](i32 x, i32 y, i32 z) noexcept -> LightSample {
+            return neighborhood.sampleLight(x, y, z);
+        });
 }
 
 ChunkMeshData buildChunkMesh(const Chunk& chunk, const BlockSampler& sampler) {
@@ -337,12 +359,20 @@ ChunkMeshData buildChunkMesh(const Chunk& chunk, const BlockSampler& sampler) {
         return {};
     }
 
-    return buildMeshImpl(chunk, [&chunk, &sampler](i32 x, i32 y, i32 z) noexcept -> BlockId {
-        if (Chunk::inBounds(x, y, z)) {
-            return chunk.get(x, y, z);
-        }
-        return sampler ? sampler(x, y, z) : BlockId::Air;
-    });
+    return buildMeshImpl(
+        chunk,
+        [&chunk, &sampler](i32 x, i32 y, i32 z) noexcept -> BlockId {
+            if (Chunk::inBounds(x, y, z)) {
+                return chunk.get(x, y, z);
+            }
+            return sampler ? sampler(x, y, z) : BlockId::Air;
+        },
+        [&chunk](i32 x, i32 y, i32 z) noexcept -> LightSample {
+            if (Chunk::inBounds(x, y, z)) {
+                return chunk.getLight(x, y, z);
+            }
+            return packLight(0, 0, 0, 15);
+        });
 }
 
 } // namespace voxel

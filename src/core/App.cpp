@@ -1,6 +1,7 @@
 #include "core/App.hpp"
 #include "ecs/Components.hpp"
 #include "gfx/DebugCallback.hpp"
+#include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
 
 #include <glad/gl.h>
@@ -17,18 +18,35 @@ namespace voxel {
 
 namespace {
 
-constexpr std::array<BlockId, 7> kHotbarBlocks = {{
-    BlockId::Grass,
-    BlockId::Dirt,
-    BlockId::Stone,
-    BlockId::Sand,
-    BlockId::Wood,
-    BlockId::Leaves,
-    BlockId::Snow,
-}};
+[[nodiscard]] DaylightState daylightForPreset(i32 preset) noexcept {
+    switch (preset % 3) {
+        case 1: // Sunset
+            return DaylightState{
+                glm::vec3{0.78f, 0.44f, 0.34f},
+                glm::normalize(glm::vec3{0.92f, 0.22f, 0.30f}),
+                0.55f,
+            };
+        case 2: // Night
+            return DaylightState{
+                glm::vec3{0.05f, 0.07f, 0.14f},
+                glm::normalize(glm::vec3{-0.35f, 0.70f, -0.45f}),
+                0.10f,
+            };
+        default: // Day
+            return DaylightState{
+                glm::vec3{0.56f, 0.78f, 0.96f},
+                glm::normalize(glm::vec3{0.55f, 0.80f, 0.35f}),
+                1.00f,
+            };
+    }
+}
 
-[[nodiscard]] BlockId selectedBlockId(const PlayerController& ctrl) noexcept {
-    return kHotbarBlocks[ctrl.hotbarIndex % kHotbarBlocks.size()];
+[[nodiscard]] const char* timePresetName(i32 preset) noexcept {
+    switch (preset % 3) {
+        case 1: return "SUNSET";
+        case 2: return "NIGHT";
+        default: return "DAY";
+    }
 }
 
 [[nodiscard]] std::filesystem::path resolveShaderDir() {
@@ -38,7 +56,8 @@ constexpr std::array<BlockId, 7> kHotbarBlocks = {{
     }
 
     if (const char* basePath = SDL_GetBasePath()) {
-        const std::filesystem::path exeDir = std::filesystem::path(basePath) / "assets" / "shaders";
+        const std::filesystem::path exeDir =
+            std::filesystem::path(basePath) / "assets" / "shaders";
         if (std::filesystem::exists(exeDir / "voxel.vert")) {
             return exeDir;
         }
@@ -132,6 +151,23 @@ App::App(const AppConfig& config)
         config_.world.verticalRadius,
         world_->workerCount(),
         static_cast<f64>(spawnY));
+
+    chat_.addMessage(
+        "Press Enter or / to chat. Type /help for commands.",
+        glm::vec3{0.55f, 0.88f, 1.0f},
+        0.0);
+
+    // Spawn 8 colorful wandering cube mobs around the player's starting area
+    constexpr std::array<std::pair<i32, i32>, 8> kInitialMobOffsets = {{
+        { 4, -5}, {-5, -6}, { 7,  3}, {-6,  4},
+        { 2, -10}, {-9, -2}, {10, -4}, {-3,  8},
+    }};
+    for (const auto& [ox, oz] : kInitialMobOffsets) {
+        const i32 mx = 8 + ox;
+        const i32 mz = 8 + oz;
+        const i32 my = std::max(world_->surfaceHeightAt(mx, mz), 4) + 2;
+        spawnCubeMob(glm::vec3{static_cast<f32>(mx) + 0.5f, static_cast<f32>(my), static_cast<f32>(mz) + 0.5f});
+    }
 }
 
 void App::setMouseCaptured(bool captured) noexcept {
@@ -149,6 +185,7 @@ void App::tryBreakBlock() {
     }
     if (world_->setBlock(targetedHit_->x, targetedHit_->y, targetedHit_->z, BlockId::Air)) {
         breakCooldown_ = 0.20f;
+        mapDirty_ = true;
     }
 }
 
@@ -161,13 +198,139 @@ void App::tryPlaceBlock() {
     const i32 py = targetedHit_->prevY;
     const i32 pz = targetedHit_->prevZ;
 
-    // Prevent placing a solid block inside the player's collider in physics mode
-    if (!controller.flyMode && aabbIntersectsBlock(controller.body, px, py, pz)) {
+    // Never place a solid block overlapping the player's collider
+    if (aabbIntersectsBlock(controller.body, px, py, pz)) {
         return;
     }
 
-    if (world_->setBlock(px, py, pz, selectedBlockId(controller))) {
+    if (world_->setBlock(px, py, pz, controller.selectedBlock())) {
         placeCooldown_ = 0.22f;
+        mapDirty_ = true;
+    }
+}
+
+void App::refreshTopDownMap() {
+    constexpr i32 kMapResolution = 192;
+    const auto& pos = registry_.get<PlayerController>(playerEntity_).body.position;
+    const i32 cx = static_cast<i32>(std::floor(pos.x));
+    const i32 cz = static_cast<i32>(std::floor(pos.z));
+
+    world_->buildTopDownMapPixels(cx, cz, kMapResolution, mapBlocksPerPixel_, mapPixels_);
+    renderer_->updateMapTexture(kMapResolution, kMapResolution, mapPixels_.data());
+    mapDirty_ = false;
+    mapRefreshTimer_ = 0.15f;
+}
+
+void App::openChat(std::string_view initialText) {
+    restoreMouseAfterChat_ = mouseCaptured_;
+    if (mouseCaptured_) {
+        setMouseCaptured(false);
+    }
+    chat_.open(initialText);
+    suppressSlashTextEvent_ = (initialText == "/");
+    SDL_StartTextInput(window_.get());
+}
+
+void App::closeChat() {
+    chat_.close();
+    suppressSlashTextEvent_ = false;
+    SDL_StopTextInput(window_.get());
+    if (restoreMouseAfterChat_) {
+        setMouseCaptured(true);
+    }
+}
+
+CommandCallbacks App::makeCommandCallbacks() {
+    CommandCallbacks cb{};
+    cb.setTimePreset = [this](i32 preset) {
+        timePreset_ = preset % 3;
+    };
+    cb.setFlyMode = [this](std::optional<bool> requested) -> bool {
+        auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+        ctrl.flyMode = requested.has_value() ? *requested : !ctrl.flyMode;
+        ctrl.body.velocity = glm::vec3{0.0f};
+        ctrl.body.onGround = false;
+        return ctrl.flyMode;
+    };
+    cb.teleportPlayer = [this](f32 x, f32 y, f32 z) {
+        auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+        auto& transform = registry_.get<Transform>(playerEntity_);
+        ctrl.body.position = glm::vec3{x, y, z};
+        ctrl.body.velocity = glm::vec3{0.0f};
+        ctrl.body.onGround = false;
+        transform.position = ctrl.body.eyePosition();
+        mapDirty_ = true;
+    };
+    cb.spawnMobs = [this](i32 count) {
+        const auto& transform = registry_.get<Transform>(playerEntity_);
+        const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+        const glm::vec3 fwd = transform.forwardXZ();
+        const glm::vec3 right = transform.rightXZ();
+        for (i32 i = 0; i < count; ++i) {
+            const f32 spread = static_cast<f32>((i % 5) - 2) * 1.1f;
+            const f32 dist = 3.5f + static_cast<f32>(i / 5) * 1.4f;
+            const glm::vec3 pos = ctrl.body.position + fwd * dist + right * spread + glm::vec3{0.0f, 1.0f, 0.0f};
+            spawnCubeMob(pos);
+        }
+    };
+    return cb;
+}
+
+void App::spawnCubeMob(const glm::vec3& feetPos) {
+    constexpr std::array<glm::vec3, 8> kMobColors = {{
+        {0.94f, 0.36f, 0.34f}, // Coral Red
+        {0.32f, 0.78f, 0.96f}, // Sky Cyan
+        {0.98f, 0.80f, 0.28f}, // Gold
+        {0.36f, 0.88f, 0.52f}, // Mint Green
+        {0.78f, 0.44f, 0.96f}, // Violet
+        {0.98f, 0.56f, 0.24f}, // Tangerine
+        {0.96f, 0.48f, 0.76f}, // Pink
+        {0.68f, 0.92f, 0.30f}, // Lime
+    }};
+
+    const entt::entity e = registry_.create();
+    registry_.emplace<MobBody>(e, makeCubeMobBody(feetPos));
+
+    WanderAi ai{};
+    ai.rngState = nextMobSeed_ * 2654435761U;
+    ai.stateTimer = static_cast<f32>(nextMobSeed_ % 5U) * 0.25f;
+    registry_.emplace<WanderAi>(e, ai);
+
+    MobVisual vis{};
+    vis.color = kMobColors[nextMobSeed_ % kMobColors.size()];
+    registry_.emplace<MobVisual>(e, vis);
+    ++nextMobSeed_;
+}
+
+void App::updateMobs(f32 dt) {
+    const auto view = registry_.view<MobBody, WanderAi, MobVisual>();
+    for (const auto [entity, mob, ai, vis] : view.each()) {
+        const ChunkCoord feetChunk = worldToChunkCoord(
+            mob.body.position.x,
+            mob.body.position.y - 0.1f,
+            mob.body.position.z);
+        const ChunkCoord bodyChunk = worldToChunkCoord(
+            mob.body.position.x,
+            mob.body.position.y + 0.5f,
+            mob.body.position.z);
+
+        if (!world_->isChunkLoaded(feetChunk) || !world_->isChunkLoaded(bodyChunk)) {
+            mob.body.velocity = glm::vec3{0.0f};
+            continue;
+        }
+
+        stepMobAiAndPhysics(
+            mob,
+            ai,
+            dt,
+            [this](i32 wx, i32 wy, i32 wz) noexcept {
+                return world_->getBlock(wx, wy, wz);
+            });
+
+        const i32 lx = static_cast<i32>(std::floor(mob.body.position.x));
+        const i32 ly = static_cast<i32>(std::floor(mob.body.position.y + vis.size.y * 0.5f));
+        const i32 lz = static_cast<i32>(std::floor(mob.body.position.z));
+        vis.light = world_->getLight(lx, ly, lz);
     }
 }
 
@@ -184,7 +347,22 @@ void App::processEvents() {
                 viewportHeight_ = event.window.data2;
                 break;
 
+            case SDL_EVENT_TEXT_INPUT:
+                if (chat_.isOpen() && event.text.text) {
+                    const std::string_view txt(event.text.text);
+                    if (suppressSlashTextEvent_ && txt == "/") {
+                        suppressSlashTextEvent_ = false;
+                    } else {
+                        suppressSlashTextEvent_ = false;
+                        chat_.appendText(txt);
+                    }
+                }
+                break;
+
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                if (chat_.isOpen()) {
+                    break;
+                }
                 if (!mouseCaptured_) {
                     if (event.button.button == SDL_BUTTON_LEFT) {
                         setMouseCaptured(true);
@@ -209,6 +387,19 @@ void App::processEvents() {
                 break;
 
             case SDL_EVENT_MOUSE_WHEEL: {
+                if (chat_.isOpen()) {
+                    break;
+                }
+                if (mapOpen_) {
+                    if (event.wheel.y > 0.0f) {
+                        mapBlocksPerPixel_ = std::max(1, mapBlocksPerPixel_ - 1);
+                        mapDirty_ = true;
+                    } else if (event.wheel.y < 0.0f) {
+                        mapBlocksPerPixel_ = std::min(4, mapBlocksPerPixel_ + 1);
+                        mapDirty_ = true;
+                    }
+                    break;
+                }
                 auto& ctrl = registry_.get<PlayerController>(playerEntity_);
                 const auto count = static_cast<i32>(kHotbarBlocks.size());
                 if (event.wheel.y > 0.0f) {
@@ -234,16 +425,45 @@ void App::processEvents() {
                 break;
 
             case SDL_EVENT_KEY_DOWN: {
+                const SDL_Scancode sc = event.key.scancode;
+                if (chat_.isOpen()) {
+                    if (sc == SDL_SCANCODE_ESCAPE) {
+                        closeChat();
+                    } else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+                        chat_.submit(elapsedSec_, makeCommandCallbacks());
+                        closeChat();
+                    } else if (sc == SDL_SCANCODE_BACKSPACE) {
+                        chat_.backspace();
+                    } else if (sc == SDL_SCANCODE_UP) {
+                        chat_.historyPrev();
+                    } else if (sc == SDL_SCANCODE_DOWN) {
+                        chat_.historyNext();
+                    }
+                    break;
+                }
+
                 if (event.key.repeat) {
                     break;
                 }
-                const SDL_Scancode sc = event.key.scancode;
                 if (sc == SDL_SCANCODE_ESCAPE) {
-                    if (mouseCaptured_) {
+                    if (mapOpen_) {
+                        mapOpen_ = false;
+                    } else if (mouseCaptured_) {
                         setMouseCaptured(false);
                     } else {
                         running_ = false;
                     }
+                } else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+                    openChat("");
+                } else if (sc == SDL_SCANCODE_SLASH) {
+                    openChat("/");
+                } else if (sc == SDL_SCANCODE_M) {
+                    mapOpen_ = !mapOpen_;
+                    if (mapOpen_) {
+                        mapDirty_ = true;
+                    }
+                } else if (sc == SDL_SCANCODE_T) {
+                    timePreset_ = (timePreset_ + 1) % 3;
                 } else if (sc == SDL_SCANCODE_F1) {
                     wireframe_ = !wireframe_;
                 } else if (sc == SDL_SCANCODE_F2) {
@@ -251,9 +471,14 @@ void App::processEvents() {
                     ctrl.flyMode = !ctrl.flyMode;
                     ctrl.body.velocity = glm::vec3{0.0f};
                     ctrl.body.onGround = false;
-                } else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_7) {
+                } else if (sc == SDL_SCANCODE_F3) {
+                    showMobPaths_ = !showMobPaths_;
+                } else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) {
                     auto& ctrl = registry_.get<PlayerController>(playerEntity_);
                     ctrl.hotbarIndex = static_cast<u32>(sc - SDL_SCANCODE_1);
+                } else if (sc == SDL_SCANCODE_0) {
+                    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+                    ctrl.hotbarIndex = 9U;
                 }
                 break;
             }
@@ -269,26 +494,30 @@ void App::update(f32 dt) {
     auto& transform = registry_.get<Transform>(playerEntity_);
     auto& ctrl = registry_.get<PlayerController>(playerEntity_);
 
+    const bool allowInput = !chat_.isOpen();
+
     if (ctrl.flyMode) {
-        f32 speed = ctrl.flySpeed;
-        if (keys[SDL_SCANCODE_LCTRL]) {
-            speed *= ctrl.flyFastMultiplier;
-        }
+        if (allowInput) {
+            f32 speed = ctrl.flySpeed;
+            if (keys[SDL_SCANCODE_LCTRL]) {
+                speed *= ctrl.flyFastMultiplier;
+            }
 
-        const glm::vec3 fwd = transform.forward();
-        const glm::vec3 right = transform.right();
-        const glm::vec3 up{0.0f, 1.0f, 0.0f};
+            const glm::vec3 fwd = transform.forward();
+            const glm::vec3 right = transform.right();
+            const glm::vec3 up{0.0f, 1.0f, 0.0f};
 
-        glm::vec3 move{0.0f};
-        if (keys[SDL_SCANCODE_W]) move += fwd;
-        if (keys[SDL_SCANCODE_S]) move -= fwd;
-        if (keys[SDL_SCANCODE_D]) move += right;
-        if (keys[SDL_SCANCODE_A]) move -= right;
-        if (keys[SDL_SCANCODE_SPACE]) move += up;
-        if (keys[SDL_SCANCODE_LSHIFT]) move -= up;
+            glm::vec3 move{0.0f};
+            if (keys[SDL_SCANCODE_W]) move += fwd;
+            if (keys[SDL_SCANCODE_S]) move -= fwd;
+            if (keys[SDL_SCANCODE_D]) move += right;
+            if (keys[SDL_SCANCODE_A]) move -= right;
+            if (keys[SDL_SCANCODE_SPACE]) move += up;
+            if (keys[SDL_SCANCODE_LSHIFT]) move -= up;
 
-        if (glm::dot(move, move) > 0.0001f) {
-            ctrl.body.position += glm::normalize(move) * (speed * dt);
+            if (glm::dot(move, move) > 0.0001f) {
+                ctrl.body.position += glm::normalize(move) * (speed * dt);
+            }
         }
     } else {
         // Freeze physics until chunks around the player's feet have streamed in
@@ -305,24 +534,26 @@ void App::update(f32 dt) {
             world_->isChunkLoaded(feetChunk) && world_->isChunkLoaded(bodyChunk);
 
         if (terrainReady) {
-            const glm::vec3 fwdXZ = transform.forwardXZ();
-            const glm::vec3 rightXZ = transform.rightXZ();
-
-            glm::vec3 wish{0.0f};
-            if (keys[SDL_SCANCODE_W]) wish += fwdXZ;
-            if (keys[SDL_SCANCODE_S]) wish -= fwdXZ;
-            if (keys[SDL_SCANCODE_D]) wish += rightXZ;
-            if (keys[SDL_SCANCODE_A]) wish -= rightXZ;
-
-            if (glm::dot(wish, wish) > 0.0001f) {
-                wish = glm::normalize(wish);
-            }
-
             MoveInput moveInput{};
-            moveInput.wishHorizontal = wish;
-            moveInput.jumpPressed = keys[SDL_SCANCODE_SPACE];
-            moveInput.crouchPressed = keys[SDL_SCANCODE_LSHIFT];
-            moveInput.sprint = keys[SDL_SCANCODE_LCTRL];
+            if (allowInput) {
+                const glm::vec3 fwdXZ = transform.forwardXZ();
+                const glm::vec3 rightXZ = transform.rightXZ();
+
+                glm::vec3 wish{0.0f};
+                if (keys[SDL_SCANCODE_W]) wish += fwdXZ;
+                if (keys[SDL_SCANCODE_S]) wish -= fwdXZ;
+                if (keys[SDL_SCANCODE_D]) wish += rightXZ;
+                if (keys[SDL_SCANCODE_A]) wish -= rightXZ;
+
+                if (glm::dot(wish, wish) > 0.0001f) {
+                    wish = glm::normalize(wish);
+                }
+
+                moveInput.wishHorizontal = wish;
+                moveInput.jumpPressed = keys[SDL_SCANCODE_SPACE];
+                moveInput.crouchPressed = keys[SDL_SCANCODE_LSHIFT];
+                moveInput.sprint = keys[SDL_SCANCODE_LCTRL];
+            }
 
             stepPlayerPhysics(
                 ctrl.body,
@@ -338,6 +569,7 @@ void App::update(f32 dt) {
     }
 
     transform.position = ctrl.body.eyePosition();
+    updateMobs(dt);
     handleBlockEditing(dt);
 }
 
@@ -368,7 +600,7 @@ void App::handleBlockEditing(f32 dt) {
 
 void App::updateWindowTitle(
     f32 fps,
-    const WorldStats& worldStats,
+    const WorldStats& /*worldStats*/,
     const RenderStats& renderStats) {
     const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
     const auto& pos = ctrl.body.position;
@@ -378,17 +610,17 @@ void App::updateWindowTitle(
     std::snprintf(
         title,
         sizeof(title),
-        "Voxel Game | %.0f FPS | [%s] Block: %s | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u (culled %u, loaded %u) | Tris %u",
+        "Voxel Game | %.0f FPS | [%s/%s] Block: %s | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u (culled %u) | Tris %u",
         static_cast<f64>(fps),
         modeStr,
-        blockName(selectedBlockId(ctrl)),
+        timePresetName(timePreset_),
+        blockName(ctrl.selectedBlock()),
         static_cast<f64>(pos.x),
         static_cast<f64>(pos.y),
         static_cast<f64>(pos.z),
         renderStats.chunksDrawn,
         renderStats.chunksTotal,
         renderStats.chunksCulled,
-        worldStats.loadedChunks,
         renderStats.trianglesDrawn);
     SDL_SetWindowTitle(window_.get(), title);
 }
@@ -399,12 +631,14 @@ int App::run() {
     f64 titleTimerSec = 0.0;
     u32 fpsFrames = 0;
     u32 smokeRenderedFrames = 0;
+    bool smokePassed = false;
 
     while (running_) {
         const u64 nowNs = SDL_GetTicksNS();
         const f64 rawDt = static_cast<f64>(nowNs - prevTicksNs) * 1e-9;
         const f32 dt = std::min(static_cast<f32>(rawDt), 0.1f);
         prevTicksNs = nowNs;
+        elapsedSec_ = static_cast<f64>(nowNs - startTicksNs) * 1e-9;
 
         processEvents();
         update(dt);
@@ -412,11 +646,26 @@ int App::run() {
         const glm::vec3 camPos = registry_.get<Transform>(playerEntity_).position;
         const WorldStats worldStats = world_->update(camPos, registry_, *renderer_);
 
+        if (mapOpen_ || (config_.smokeTest && smokeRenderedFrames == 5)) {
+            mapRefreshTimer_ -= dt;
+            if (mapDirty_ || mapRefreshTimer_ <= 0.0f) {
+                refreshTopDownMap();
+            }
+        }
+
+        if (config_.smokeTest && smokeRenderedFrames == 6 && !chat_.isOpen()) {
+            openChat("/help");
+        } else if (config_.smokeTest && smokeRenderedFrames == 7 && chat_.isOpen()) {
+            chat_.submit(elapsedSec_, makeCommandCallbacks());
+            closeChat();
+        }
+
         std::optional<glm::ivec3> selectedBlock;
-        if (targetedHit_.has_value()) {
+        if (targetedHit_.has_value() && !mapOpen_ && !chat_.isOpen()) {
             selectedBlock = glm::ivec3{targetedHit_->x, targetedHit_->y, targetedHit_->z};
         }
 
+        const bool showMapNow = mapOpen_ || (config_.smokeTest && smokeRenderedFrames == 5);
         const RenderStats renderStats = renderer_->renderFrame(
             registry_,
             playerEntity_,
@@ -424,7 +673,12 @@ int App::run() {
             viewportHeight_,
             wireframe_,
             selectedBlock,
-            !config_.smokeTest);
+            !config_.smokeTest && !chat_.isOpen(),
+            showMapNow,
+            daylightForPreset(timePreset_),
+            &chat_,
+            elapsedSec_,
+            showMobPaths_);
         SDL_GL_SwapWindow(window_.get());
 
         ++fpsFrames;
@@ -455,6 +709,7 @@ int App::run() {
                     renderStats.chunksDrawn,
                     renderStats.chunksCulled,
                     renderStats.trianglesDrawn);
+                smokePassed = true;
                 running_ = false;
             } else if (elapsedSec > 10.0) {
                 std::fprintf(
@@ -466,6 +721,14 @@ int App::run() {
                 return 1;
             }
         }
+    }
+
+    if (config_.smokeTest && !smokePassed) {
+        std::fprintf(
+            stderr,
+            "Smoke test aborted early before reaching 10 rendered frames (frames=%u)\n",
+            smokeRenderedFrames);
+        return 1;
     }
 
     return 0;

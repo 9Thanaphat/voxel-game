@@ -17,11 +17,13 @@ namespace voxel {
 
 struct GenerateTask {
     ChunkCoord coord{};
+    u64 version = 0;
     std::shared_ptr<const ColumnMeta> column;
 };
 
 struct GenerateResult {
     ChunkCoord coord{};
+    u64 version = 0;
     std::shared_ptr<const Chunk> chunk;
 };
 

@@ -1,6 +1,6 @@
 #version 460 core
 
-layout(location = 0) in uint a_Packed;
+layout(location = 0) in uvec2 a_Packed;
 
 uniform mat4 u_ViewProj;
 uniform vec3 u_ChunkOrigin;
@@ -9,6 +9,9 @@ out vec3 v_WorldPos;
 out vec3 v_Normal;
 out vec3 v_Color;
 out float v_Ao;
+out vec3 v_BlockLight;
+out float v_SkyLight;
+out float v_Emissive;
 
 const vec3 kNormals[6] = vec3[6](
     vec3( 1.0,  0.0,  0.0), // 0: +X
@@ -21,8 +24,14 @@ const vec3 kNormals[6] = vec3[6](
 
 const float kAoCurve[4] = float[4](0.48, 0.68, 0.85, 1.0);
 
+float lightCurve(uint level) {
+    float n = float(level) / 15.0;
+    return pow(n, 1.45);
+}
+
 vec3 blockColor(uint blockId, uint face) {
     // 1:Grass, 2:Dirt, 3:Stone, 4:Sand, 5:Water, 6:Wood, 7:Leaves, 8:Snow
+    // 9:LampWarm, 10:LampBlue, 11:LampGreen, 12:LampPurple, 13:LampRed
     if (blockId == 1u) {
         return (face == 2u) ? vec3(0.32, 0.66, 0.26) : vec3(0.49, 0.35, 0.22);
     }
@@ -33,20 +42,32 @@ vec3 blockColor(uint blockId, uint face) {
     if (blockId == 6u) return vec3(0.44, 0.30, 0.18);
     if (blockId == 7u) return vec3(0.20, 0.50, 0.20);
     if (blockId == 8u) return vec3(0.92, 0.95, 0.98);
+    if (blockId == 9u)  return vec3(1.00, 0.78, 0.38); // Warm Lamp
+    if (blockId == 10u) return vec3(0.35, 0.82, 1.00); // Blue Lamp
+    if (blockId == 11u) return vec3(0.35, 1.00, 0.48); // Green Lamp
+    if (blockId == 12u) return vec3(0.86, 0.42, 1.00); // Purple Lamp
+    if (blockId == 13u) return vec3(1.00, 0.34, 0.32); // Red Lamp
     return vec3(1.0, 0.0, 1.0);
 }
 
 void main() {
-    uint lx      =  a_Packed        & 31u;
-    uint ly      = (a_Packed >> 5u) & 31u;
-    uint lz      = (a_Packed >> 10u) & 31u;
-    uint face    = (a_Packed >> 15u) & 7u;
-    uint ao      = (a_Packed >> 18u) & 3u;
-    uint blockId = (a_Packed >> 20u) & 255u;
-    uint flags   = (a_Packed >> 28u) & 15u;
+    uint d0 = a_Packed.x;
+    uint d1 = a_Packed.y;
+
+    uint lx      =  d0        & 31u;
+    uint ly      = (d0 >> 5u) & 31u;
+    uint lz      = (d0 >> 10u) & 31u;
+    uint face    = (d0 >> 15u) & 7u;
+    uint ao      = (d0 >> 18u) & 3u;
+    uint blockId = (d0 >> 20u) & 255u;
+    uint flags   = (d0 >> 28u) & 15u;
+
+    uint lr   =  d1        & 15u;
+    uint lg   = (d1 >> 4u) & 15u;
+    uint lb   = (d1 >> 8u) & 15u;
+    uint lsky = (d1 >> 12u) & 15u;
 
     vec3 localPos = vec3(float(lx), float(ly), float(lz));
-    // Bit 0 of flags: lowered liquid surface (water top sits at 0.8 of a block)
     if ((flags & 1u) != 0u) {
         localPos.y -= 0.2;
     }
@@ -56,6 +77,9 @@ void main() {
     v_Normal = kNormals[min(face, 5u)];
     v_Color = blockColor(blockId, face);
     v_Ao = kAoCurve[ao];
+    v_BlockLight = vec3(lightCurve(lr), lightCurve(lg), lightCurve(lb));
+    v_SkyLight = lightCurve(lsky);
+    v_Emissive = (blockId >= 9u && blockId <= 13u) ? 1.0 : 0.0;
 
     gl_Position = u_ViewProj * vec4(worldPos, 1.0);
 }

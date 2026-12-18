@@ -1,10 +1,13 @@
+#include "core/ChatSystem.hpp"
 #include "core/Types.hpp"
 #include "gfx/Frustum.hpp"
 #include "world/Chunk.hpp"
 #include "world/ChunkMesher.hpp"
 #include "world/ChunkWorkerPool.hpp"
+#include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
 #include "world/TerrainGenerator.hpp"
+#include "world/VoxelLight.hpp"
 #include "world/VoxelRaycast.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -209,7 +212,7 @@ void testWorkerPoolConcurrencyAndCancellation() {
             for (i32 cx = 0; cx < 4; ++cx) {
                 auto meta = gen->generateColumn(ColumnCoord{cx, cz});
                 for (i32 cy = -2; cy <= 1; ++cy) {
-                    pool.enqueueGenerate(GenerateTask{ChunkCoord{cx, cy, cz}, meta});
+                    pool.enqueueGenerate(GenerateTask{ChunkCoord{cx, cy, cz}, 1U, meta});
                 }
             }
         }
@@ -247,7 +250,7 @@ void testWorkerPoolConcurrencyAndCancellation() {
             ChunkWorkerPool pool(gen, 4);
             auto meta = gen->generateColumn(ColumnCoord{0, 0});
             for (i32 i = 0; i < 200; ++i) {
-                pool.enqueueGenerate(GenerateTask{ChunkCoord{i, -1, 0}, meta});
+                pool.enqueueGenerate(GenerateTask{ChunkCoord{i, -1, 0}, 1U, meta});
             }
         } // Destructor calls shutdown() and joins all jthreads
         const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -417,8 +420,8 @@ void testWaterMeshing() {
 
     auto countLowered = [](const std::vector<PackedVoxelVertex>& verts) {
         std::size_t n = 0;
-        for (const PackedVoxelVertex v : verts) {
-            if (((v >> 28U) & kVertexFlagLoweredLiquid) != 0U) {
+        for (const PackedVoxelVertex& v : verts) {
+            if (((v.data0 >> 28U) & kVertexFlagLoweredLiquid) != 0U) {
                 ++n;
             }
         }
@@ -530,8 +533,8 @@ void testGreedyMeshing() {
         CHECK(mesh.waterVertices.size() == 6U * 4U);
 
         std::size_t lowered = 0;
-        for (const PackedVoxelVertex v : mesh.waterVertices) {
-            if (((v >> 28U) & kVertexFlagLoweredLiquid) != 0U) {
+        for (const PackedVoxelVertex& v : mesh.waterVertices) {
+            if (((v.data0 >> 28U) & kVertexFlagLoweredLiquid) != 0U) {
                 ++lowered;
             }
         }
@@ -569,10 +572,10 @@ void testGreedyMeshing() {
         std::size_t topFaceVerts = 0;
         bool sawDarkenedAo = false;
         bool sawFullAo = false;
-        for (const PackedVoxelVertex v : mesh.vertices) {
-            const u32 y = (v >> 5U) & 31U;
-            const u32 face = (v >> 15U) & 7U;
-            const u32 ao = (v >> 18U) & 3U;
+        for (const PackedVoxelVertex& v : mesh.vertices) {
+            const u32 y = (v.data0 >> 5U) & 31U;
+            const u32 face = (v.data0 >> 15U) & 7U;
+            const u32 ao = (v.data0 >> 18U) & 3U;
             if (face == 2U && y == 1U) {
                 ++topFaceVerts;
                 if (ao < 3U) {
@@ -591,6 +594,268 @@ void testGreedyMeshing() {
     }
 }
 
+void testColoredVoxelLighting() {
+    using namespace voxel;
+
+    Chunk chunk(ChunkCoord{0, 0, 0}, BlockId::Air, 0);
+
+    // Solid roof at y=12 blocking skylight below, with full skylight at y=13..15
+    for (i32 z = 0; z < kChunkSize; ++z) {
+        for (i32 x = 0; x < kChunkSize; ++x) {
+            chunk.set(x, 12, z, BlockId::Stone);
+            for (i32 y = 13; y < kChunkSize; ++y) {
+                chunk.setLightChannel(x, y, z, 3, 15);
+            }
+        }
+    }
+
+    LightWorldAccess access{};
+    access.isLoaded = [](i32 x, i32 y, i32 z) noexcept { return Chunk::inBounds(x, y, z); };
+    access.getBlock = [&chunk](i32 x, i32 y, i32 z) noexcept { return chunk.get(x, y, z); };
+    access.getLightChannel = [&chunk](i32 x, i32 y, i32 z, int ch) noexcept {
+        return chunk.getLightChannel(x, y, z, ch);
+    };
+    access.setLightChannel = [&chunk](i32 x, i32 y, i32 z, int ch, u8 val) {
+        chunk.setLightChannel(x, y, z, ch, val);
+    };
+
+    // 1. Place Red Lamp at (4, 5, 8) -> Red=15 at source, Red=13 at distance 2
+    chunk.set(4, 5, 8, BlockId::LampRed);
+    updateLightAtBlockEdit(access, 4, 5, 8, BlockId::Air, BlockId::LampRed);
+    CHECK(chunk.getLightChannel(4, 5, 8, 0) == 15);
+    CHECK(chunk.getLightChannel(6, 5, 8, 0) == 13);
+    CHECK(chunk.getLightChannel(6, 5, 8, 2) == 2); // Blue=4 at source -> 2 at distance 2
+
+    // 2. Place Blue Lamp at (10, 5, 8) -> midpoint (7, 5, 8) receives BOTH Red (12) and Blue (12)!
+    chunk.set(10, 5, 8, BlockId::LampBlue);
+    updateLightAtBlockEdit(access, 10, 5, 8, BlockId::Air, BlockId::LampBlue);
+    CHECK(chunk.getLightChannel(7, 5, 8, 0) == 12); // From Red lamp (15 - 3)
+    CHECK(chunk.getLightChannel(7, 5, 8, 2) == 12); // From Blue lamp (15 - 3)
+
+    // 3. Remove Red Lamp -> Red drops to Blue lamp's contribution (4 - 3 = 1), Blue stays 12!
+    chunk.set(4, 5, 8, BlockId::Air);
+    updateLightAtBlockEdit(access, 4, 5, 8, BlockId::LampRed, BlockId::Air);
+    CHECK(chunk.getLightChannel(7, 5, 8, 0) == 1);
+    CHECK(chunk.getLightChannel(7, 5, 8, 2) == 12);
+
+    // 4. Dig hole in roof at (8, 12, 8) -> skylight=15 beams straight down to y=0!
+    CHECK(chunk.getLightChannel(8, 2, 8, 3) == 0);
+    chunk.set(8, 12, 8, BlockId::Air);
+    updateLightAtBlockEdit(access, 8, 12, 8, BlockId::Stone, BlockId::Air);
+    CHECK(chunk.getLightChannel(8, 2, 8, 3) == 15);
+    CHECK(chunk.getLightChannel(9, 2, 8, 3) == 14);
+
+    // 5. Plug hole at (8, 12, 8) -> skylight below cleanly returns to 0!
+    chunk.set(8, 12, 8, BlockId::Stone);
+    updateLightAtBlockEdit(access, 8, 12, 8, BlockId::Air, BlockId::Stone);
+    CHECK(chunk.getLightChannel(8, 2, 8, 3) == 0);
+    CHECK(chunk.getLightChannel(9, 2, 8, 3) == 0);
+}
+
+void testCrossChunkLightOnNewChunkLoad() {
+    using namespace voxel;
+
+    // Chunk A (x=0) already loaded with a red lamp near its +X border and sky light.
+    Chunk chunkA(ChunkCoord{0, 0, 0}, BlockId::Air, 0);
+    chunkA.set(15, 5, 8, BlockId::LampRed);
+    chunkA.setLightChannel(15, 5, 8, 0, 15);
+    chunkA.setLightChannel(15, 5, 8, 1, 4);
+    chunkA.setLightChannel(15, 5, 8, 2, 4);
+    chunkA.setLightChannel(15, 10, 8, 3, 15);
+
+    // Chunk B (x=1) just streamed in; initChunkLight alone cannot know about A's lamp.
+    Chunk chunkB(ChunkCoord{1, 0, 0}, BlockId::Air, 0);
+
+    auto lookup = [&](i32 wx, i32 wy, i32 wz) -> Chunk* {
+        const ChunkCoord cc{floorDivChunk(wx), floorDivChunk(wy), floorDivChunk(wz)};
+        if (cc == ChunkCoord{0, 0, 0}) {
+            return &chunkA;
+        }
+        if (cc == ChunkCoord{1, 0, 0}) {
+            return &chunkB;
+        }
+        return nullptr;
+    };
+
+    LightWorldAccess access{};
+    access.isLoaded = [&](i32 x, i32 y, i32 z) noexcept { return lookup(x, y, z) != nullptr; };
+    access.getBlock = [&](i32 x, i32 y, i32 z) noexcept -> BlockId {
+        const Chunk* ch = lookup(x, y, z);
+        return ch ? ch->get(x - floorDivChunk(x) * kChunkSize,
+                            y - floorDivChunk(y) * kChunkSize,
+                            z - floorDivChunk(z) * kChunkSize)
+                  : BlockId::Air;
+    };
+    access.getLightChannel = [&](i32 x, i32 y, i32 z, int ch) noexcept -> u8 {
+        const Chunk* c = lookup(x, y, z);
+        if (!c) {
+            return 0;
+        }
+        return c->getLightChannel(x - floorDivChunk(x) * kChunkSize,
+                                  y - floorDivChunk(y) * kChunkSize,
+                                  z - floorDivChunk(z) * kChunkSize,
+                                  ch);
+    };
+    access.setLightChannel = [&](i32 x, i32 y, i32 z, int ch, u8 val) {
+        if (Chunk* c = lookup(x, y, z)) {
+            c->setLightChannel(x - floorDivChunk(x) * kChunkSize,
+                               y - floorDivChunk(y) * kChunkSize,
+                               z - floorDivChunk(z) * kChunkSize,
+                               ch, val);
+        }
+    };
+
+    propagateLightIntoLoadedChunk(access, chunkB);
+
+    // Lamp at A's local x=15 spills red/green/blue into B's local x=0
+    CHECK(chunkB.getLightChannel(0, 5, 8, 0) == 14);
+    CHECK(chunkB.getLightChannel(1, 5, 8, 0) == 13);
+    CHECK(chunkB.getLightChannel(0, 5, 8, 1) == 3);
+    CHECK(chunkB.getLightChannel(0, 5, 8, 2) == 3);
+    // Skylight spills horizontally across the border with 1-level attenuation
+    CHECK(chunkB.getLightChannel(0, 10, 8, 3) == 14);
+}
+
+void testChatAndSlashCommands() {
+    using namespace voxel;
+
+    ChatSystem chat;
+    i32 timePreset = 0;
+    bool flyMode = false;
+    glm::vec3 playerPos{0.0f};
+    i32 spawnedMobs = 0;
+
+    CommandCallbacks cb{};
+    cb.setTimePreset = [&](i32 p) { timePreset = p; };
+    cb.setFlyMode = [&](std::optional<bool> req) {
+        flyMode = req.has_value() ? *req : !flyMode;
+        return flyMode;
+    };
+    cb.teleportPlayer = [&](f32 x, f32 y, f32 z) { playerPos = glm::vec3{x, y, z}; };
+    cb.spawnMobs = [&](i32 count) { spawnedMobs += count; };
+
+    // Normal chat message
+    chat.open("");
+    chat.appendText("hello world");
+    chat.submit(1.0, cb);
+    CHECK(!chat.isOpen());
+    CHECK(chat.messages().size() == 1U);
+    CHECK(chat.messages().back().text == "<Player> hello world");
+
+    // /time set night & /time set day
+    chat.executeLine("/time set night", 2.0, cb);
+    CHECK(timePreset == 2);
+    chat.executeLine("/time set sunset", 2.5, cb);
+    CHECK(timePreset == 1);
+    chat.executeLine("/time set day", 3.0, cb);
+    CHECK(timePreset == 0);
+
+    // /fly toggle, /fly on, /fly off
+    chat.executeLine("/fly", 4.0, cb);
+    CHECK(flyMode);
+    chat.executeLine("/fly off", 4.5, cb);
+    CHECK(!flyMode);
+    chat.executeLine("/fly on", 5.0, cb);
+    CHECK(flyMode);
+
+    // /tp
+    chat.executeLine("/tp 12.5 40 -8", 6.0, cb);
+    CHECK(std::abs(playerPos.x - 12.5f) < 1e-3f);
+    CHECK(std::abs(playerPos.y - 40.0f) < 1e-3f);
+    CHECK(std::abs(playerPos.z + 8.0f) < 1e-3f);
+
+    // Invalid /tp values (NaN / trailing garbage) must not move the player
+    const glm::vec3 lastPos = playerPos;
+    chat.executeLine("/tp nan 10 20", 6.1, cb);
+    chat.executeLine("/tp 1x 10 20", 6.15, cb);
+    CHECK(glm::length(playerPos - lastPos) < 1e-6f);
+
+    // /spawn accepts valid counts and rejects malformed ones
+    chat.executeLine("/spawn 3", 6.2, cb);
+    CHECK(spawnedMobs == 3);
+    const std::size_t beforeBadSpawn = chat.messages().size();
+    chat.executeLine("/spawn abc", 6.3, cb);
+    CHECK(spawnedMobs == 3);
+    CHECK(chat.messages().size() == beforeBadSpawn + 1U);
+
+    // /help adds multiple lines; /clear empties chat
+    const std::size_t beforeHelp = chat.messages().size();
+    chat.executeLine("/help", 7.0, cb);
+    CHECK(chat.messages().size() > beforeHelp + 3U);
+
+    chat.executeLine("/clear", 8.0, cb);
+    CHECK(chat.messages().empty());
+
+    // History recall with Up/Down
+    chat.open("/fly");
+    chat.submit(9.0, cb);
+    chat.open("");
+    chat.historyPrev();
+    CHECK(chat.input() == "/fly");
+    chat.historyPrev();
+    CHECK(chat.input() == "hello world");
+    chat.historyNext();
+    CHECK(chat.input() == "/fly");
+}
+
+void testMobWanderAiAndStepJump() {
+    using namespace voxel;
+
+    // Flat floor at y == 0, plus a 1-block step at x >= 3 (y == 1)
+    auto world = [](i32 x, i32 y, i32 /*z*/) noexcept -> BlockId {
+        if (y == 0) {
+            return BlockId::Stone;
+        }
+        if (x >= 3 && y == 1) {
+            return BlockId::Stone;
+        }
+        return BlockId::Air;
+    };
+
+    // 1. Wandering mob on flat floor moves away from starting position over 3 seconds
+    {
+        MobBody mob = makeCubeMobBody(glm::vec3{-5.0f, 1.0f, 0.5f});
+        mob.body.onGround = true;
+        WanderAi ai{};
+        ai.rngState = 777U;
+        ai.stateTimer = 0.0f;
+
+        for (int i = 0; i < 180; ++i) {
+            stepMobAiAndPhysics(mob, ai, 1.0f / 60.0f, world);
+        }
+        const f32 moved = glm::length(
+            glm::vec2{mob.body.position.x + 5.0f, mob.body.position.z - 0.5f});
+        CHECK(moved > 0.5f);
+        CHECK(mob.body.position.y >= 1.0f - 1e-3f);
+    }
+
+    // 2. Mob walking directly toward 1-block step at x == 3 auto-jumps onto y == 2.0
+    {
+        MobBody mob = makeCubeMobBody(glm::vec3{1.5f, 1.0f, 0.5f});
+        mob.body.onGround = true;
+        WanderAi ai{};
+        ai.walking = true;
+        ai.moveDirX = 1.0f;
+        ai.moveDirZ = 0.0f;
+        ai.stateTimer = 5.0f;
+
+        bool climbedStep = false;
+        bool sawElevatedPath = false;
+        for (int i = 0; i < 120; ++i) {
+            stepMobAiAndPhysics(mob, ai, 1.0f / 60.0f, world);
+            if (ai.plannedPath.size() >= 2U && ai.plannedPath.back().y > 2.0f) {
+                sawElevatedPath = true;
+            }
+            if (mob.body.position.x > 3.1f && mob.body.position.y >= 1.99f) {
+                climbedStep = true;
+                break;
+            }
+        }
+        CHECK(climbedStep);
+        CHECK(sawElevatedPath);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -605,6 +870,10 @@ int main() {
     testPlayerPhysicsAndCollision();
     testWaterMeshing();
     testGreedyMeshing();
+    testColoredVoxelLighting();
+    testCrossChunkLightOnNewChunkLoad();
+    testChatAndSlashCommands();
+    testMobWanderAiAndStepJump();
 
     if (gFailures > 0) {
         std::fprintf(stderr, "Tests FAILED: %d assertion(s) failed.\n", gFailures);

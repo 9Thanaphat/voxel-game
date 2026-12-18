@@ -1,5 +1,6 @@
 #include "world/World.hpp"
 #include "ecs/Components.hpp"
+#include "world/VoxelLight.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -81,6 +82,18 @@ BlockId World::getBlock(i32 wx, i32 wy, i32 wz) const noexcept {
     return it->second.data->get(lx, ly, lz);
 }
 
+LightSample World::getLight(i32 wx, i32 wy, i32 wz) const noexcept {
+    const ChunkCoord c{floorDivChunk(wx), floorDivChunk(wy), floorDivChunk(wz)};
+    const auto it = slots_.find(c);
+    if (it == slots_.end() || !it->second.data) {
+        return (c.y > config_.maxChunkY) ? packLight(0, 0, 0, 15) : 0;
+    }
+    const i32 lx = wx - c.x * kChunkSize;
+    const i32 ly = wy - c.y * kChunkSize;
+    const i32 lz = wz - c.z * kChunkSize;
+    return it->second.data->getLight(lx, ly, lz);
+}
+
 bool World::isChunkLoaded(ChunkCoord coord) const noexcept {
     const auto it = slots_.find(coord);
     return it != slots_.end() && it->second.data != nullptr;
@@ -110,43 +123,242 @@ bool World::setBlock(i32 wx, i32 wy, i32 wz, BlockId id) {
     const i32 lz = wz - c.z * kChunkSize;
 
     ChunkSlot& slot = it->second;
-    if (slot.data->get(lx, ly, lz) == id) {
+    const BlockId oldBlock = slot.data->get(lx, ly, lz);
+    if (oldBlock == id) {
         return false;
     }
 
-    // Copy-on-Write: workers holding old shared_ptr<const Chunk> remain 100% safe
-    std::shared_ptr<Chunk> updated = slot.data->clone();
-    updated->set(lx, ly, lz, id);
-    updated->compact();
-    slot.data = std::move(updated);
-    slot.meshDirty = true;
-    slot.urgentMesh = true;
+    // CoW working set so BFS lighting clones each touched chunk at most once
+    std::unordered_map<ChunkCoord, std::shared_ptr<Chunk>, ChunkCoordHash> editedChunks;
+    auto getMutableChunk = [&](ChunkCoord cc) -> Chunk* {
+        const auto edIt = editedChunks.find(cc);
+        if (edIt != editedChunks.end()) {
+            return edIt->second.get();
+        }
+        const auto slIt = slots_.find(cc);
+        if (slIt == slots_.end() || !slIt->second.data) {
+            return nullptr;
+        }
+        std::shared_ptr<Chunk> cloned = slIt->second.data->clone();
+        Chunk* raw = cloned.get();
+        editedChunks.emplace(cc, std::move(cloned));
+        return raw;
+    };
 
-    // Mark affected border neighbors (faces, edges, corners) for seamless culling & AO
-    const i32 minDx = (lx == 0) ? -1 : 0;
-    const i32 maxDx = (lx == kChunkSize - 1) ? 1 : 0;
-    const i32 minDy = (ly == 0) ? -1 : 0;
-    const i32 maxDy = (ly == kChunkSize - 1) ? 1 : 0;
-    const i32 minDz = (lz == 0) ? -1 : 0;
-    const i32 maxDz = (lz == kChunkSize - 1) ? 1 : 0;
+    auto getReadableChunk = [&](ChunkCoord cc) -> const Chunk* {
+        const auto edIt = editedChunks.find(cc);
+        if (edIt != editedChunks.end()) {
+            return edIt->second.get();
+        }
+        const auto slIt = slots_.find(cc);
+        if (slIt == slots_.end() || !slIt->second.data) {
+            return nullptr;
+        }
+        return slIt->second.data.get();
+    };
 
-    for (i32 dy = minDy; dy <= maxDy; ++dy) {
-        for (i32 dz = minDz; dz <= maxDz; ++dz) {
-            for (i32 dx = minDx; dx <= maxDx; ++dx) {
-                if (dx == 0 && dy == 0 && dz == 0) {
-                    continue;
-                }
-                const ChunkCoord nbCoord{c.x + dx, c.y + dy, c.z + dz};
-                const auto nbIt = slots_.find(nbCoord);
-                if (nbIt != slots_.end() && nbIt->second.data) {
-                    nbIt->second.meshDirty = true;
-                    nbIt->second.urgentMesh = true;
+    Chunk* editedCenter = getMutableChunk(c);
+    editedCenter->set(lx, ly, lz, id);
+
+    // Track border chunks whose neighbor faces depend on light at chunk edges
+    std::unordered_set<ChunkCoord, ChunkCoordHash> dirtyMeshes;
+    dirtyMeshes.insert(c);
+
+    auto markBorderNeighbors = [&](ChunkCoord cc, i32 x, i32 y, i32 z) {
+        const i32 minDx = (x == 0) ? -1 : 0;
+        const i32 maxDx = (x == kChunkSize - 1) ? 1 : 0;
+        const i32 minDy = (y == 0) ? -1 : 0;
+        const i32 maxDy = (y == kChunkSize - 1) ? 1 : 0;
+        const i32 minDz = (z == 0) ? -1 : 0;
+        const i32 maxDz = (z == kChunkSize - 1) ? 1 : 0;
+        for (i32 dy = minDy; dy <= maxDy; ++dy) {
+            for (i32 dz = minDz; dz <= maxDz; ++dz) {
+                for (i32 dx = minDx; dx <= maxDx; ++dx) {
+                    if (dx == 0 && dy == 0 && dz == 0) {
+                        continue;
+                    }
+                    dirtyMeshes.insert(ChunkCoord{cc.x + dx, cc.y + dy, cc.z + dz});
                 }
             }
+        }
+    };
+    markBorderNeighbors(c, lx, ly, lz);
+
+    LightWorldAccess lightAccess{};
+    lightAccess.isLoaded = [&](i32 x, i32 y, i32 z) -> bool {
+        return getReadableChunk(ChunkCoord{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)}) != nullptr;
+    };
+    lightAccess.getBlock = [&](i32 x, i32 y, i32 z) -> BlockId {
+        const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+        const Chunk* ch = getReadableChunk(cc);
+        return ch ? ch->get(x - cc.x * kChunkSize, y - cc.y * kChunkSize, z - cc.z * kChunkSize) : BlockId::Air;
+    };
+    lightAccess.getLightChannel = [&](i32 x, i32 y, i32 z, int channel) -> u8 {
+        const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+        const Chunk* ch = getReadableChunk(cc);
+        if (!ch) {
+            return (channel == 3 && cc.y > config_.maxChunkY) ? 15U : 0U;
+        }
+        return ch->getLightChannel(x - cc.x * kChunkSize, y - cc.y * kChunkSize, z - cc.z * kChunkSize, channel);
+    };
+    lightAccess.setLightChannel = [&](i32 x, i32 y, i32 z, int channel, u8 val) {
+        const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+        Chunk* ch = getMutableChunk(cc);
+        if (!ch) {
+            return;
+        }
+        const i32 clx = x - cc.x * kChunkSize;
+        const i32 cly = y - cc.y * kChunkSize;
+        const i32 clz = z - cc.z * kChunkSize;
+        ch->setLightChannel(clx, cly, clz, channel, val);
+        dirtyMeshes.insert(cc);
+        markBorderNeighbors(cc, clx, cly, clz);
+    };
+
+    updateLightAtBlockEdit(lightAccess, wx, wy, wz, oldBlock, id);
+
+    // Commit compacted CoW chunks back to slots_ on the main thread
+    for (auto& [cc, chPtr] : editedChunks) {
+        chPtr->compact();
+        slots_.at(cc).data = std::move(chPtr);
+    }
+
+    for (const ChunkCoord& dc : dirtyMeshes) {
+        const auto dIt = slots_.find(dc);
+        if (dIt != slots_.end() && dIt->second.data) {
+            dIt->second.meshDirty = true;
+            dIt->second.urgentMesh = true;
         }
     }
 
     return true;
+}
+
+std::optional<TopBlockSample> World::sampleTopBlock(i32 wx, i32 wz) const noexcept {
+    const i32 cx = floorDivChunk(wx);
+    const i32 cz = floorDivChunk(wz);
+    const i32 lx = wx - cx * kChunkSize;
+    const i32 lz = wz - cz * kChunkSize;
+
+    for (i32 cy = config_.maxChunkY; cy >= config_.minChunkY; --cy) {
+        const auto it = slots_.find(ChunkCoord{cx, cy, cz});
+        if (it == slots_.end() || !it->second.data) {
+            continue;
+        }
+        const Chunk& chunk = *it->second.data;
+        if (chunk.isUniformAir()) {
+            continue;
+        }
+        if (chunk.isUniform()) {
+            return TopBlockSample{chunk.uniformBlock(), (cy + 1) * kChunkSize - 1};
+        }
+        for (i32 ly = kChunkSize - 1; ly >= 0; --ly) {
+            const BlockId id = chunk.get(lx, ly, lz);
+            if (id != BlockId::Air) {
+                return TopBlockSample{id, cy * kChunkSize + ly};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void World::buildTopDownMapPixels(
+    i32 centerX,
+    i32 centerZ,
+    i32 mapSize,
+    i32 blocksPerPixel,
+    std::vector<u8>& outRgba) const {
+    const i32 step = std::max(blocksPerPixel, 1);
+    const i32 half = mapSize / 2;
+    const auto pixelCount = static_cast<std::size_t>(mapSize) * static_cast<std::size_t>(mapSize);
+
+    outRgba.resize(pixelCount * 4U);
+    std::vector<i16> heights(pixelCount, static_cast<i16>(-32000));
+    std::vector<BlockId> blocks(pixelCount, BlockId::Air);
+
+    // First pass: sample highest loaded block at each pixel (py=0 South/bottom, py=size-1 North/top)
+    for (i32 py = 0; py < mapSize; ++py) {
+        const i32 wz = centerZ - (py - half) * step;
+        for (i32 px = 0; px < mapSize; ++px) {
+            const i32 wx = centerX + (px - half) * step;
+            const std::size_t idx =
+                static_cast<std::size_t>(px) + static_cast<std::size_t>(py) * static_cast<std::size_t>(mapSize);
+
+            const auto hit = sampleTopBlock(wx, wz);
+            if (hit.has_value()) {
+                blocks[idx] = hit->block;
+                heights[idx] = static_cast<i16>(hit->y);
+            }
+        }
+    }
+
+    auto baseColor = [](BlockId id) noexcept -> std::array<u8, 3> {
+        switch (id) {
+            case BlockId::Grass:  return {82, 168, 66};
+            case BlockId::Dirt:   return {125, 89, 56};
+            case BlockId::Stone:  return {128, 133, 140};
+            case BlockId::Sand:   return {219, 204, 143};
+            case BlockId::Water:  return {46, 122, 199};
+            case BlockId::Wood:   return {112, 77, 46};
+            case BlockId::Leaves:     return {51, 128, 51};
+            case BlockId::Snow:       return {235, 242, 250};
+            case BlockId::LampWarm:   return {255, 200, 96};
+            case BlockId::LampBlue:   return {90, 210, 255};
+            case BlockId::LampGreen:  return {90, 255, 122};
+            case BlockId::LampPurple: return {220, 108, 255};
+            case BlockId::LampRed:    return {255, 86, 82};
+            case BlockId::Air:        return {18, 22, 30};
+        }
+        return {255, 0, 255};
+    };
+
+    // Second pass: apply subtle topographic slope shading + chunk border grid hints
+    for (i32 py = 0; py < mapSize; ++py) {
+        const i32 wz = centerZ - (py - half) * step;
+        for (i32 px = 0; px < mapSize; ++px) {
+            const i32 wx = centerX + (px - half) * step;
+            const std::size_t idx =
+                static_cast<std::size_t>(px) + static_cast<std::size_t>(py) * static_cast<std::size_t>(mapSize);
+            const std::size_t outIdx = idx * 4U;
+
+            const BlockId id = blocks[idx];
+            if (id == BlockId::Air) {
+                outRgba[outIdx + 0U] = 16;
+                outRgba[outIdx + 1U] = 20;
+                outRgba[outIdx + 2U] = 28;
+                outRgba[outIdx + 3U] = 230;
+                continue;
+            }
+
+            f32 shade = 1.0f;
+            if (id != BlockId::Water && py + 1 < mapSize) {
+                const std::size_t northIdx = idx + static_cast<std::size_t>(mapSize);
+                if (blocks[northIdx] != BlockId::Air) {
+                    const i32 dy = static_cast<i32>(heights[idx]) - static_cast<i32>(heights[northIdx]);
+                    if (dy > 0) {
+                        shade = 1.12f;
+                    } else if (dy < 0) {
+                        shade = 0.84f;
+                    }
+                }
+            }
+
+            // Subtle height gradient so elevated terrain reads clearly
+            const f32 heightBias = std::clamp(static_cast<f32>(heights[idx]) * 0.004f, -0.10f, 0.12f);
+            shade += heightBias;
+
+            // Very faint chunk grid line every 16 blocks at 1x zoom
+            if (step == 1 && ((wx & 15) == 0 || (wz & 15) == 0)) {
+                shade *= 0.94f;
+            }
+
+            const auto rgb = baseColor(id);
+            outRgba[outIdx + 0U] = static_cast<u8>(std::clamp(static_cast<f32>(rgb[0]) * shade, 0.0f, 255.0f));
+            outRgba[outIdx + 1U] = static_cast<u8>(std::clamp(static_cast<f32>(rgb[1]) * shade, 0.0f, 255.0f));
+            outRgba[outIdx + 2U] = static_cast<u8>(std::clamp(static_cast<f32>(rgb[2]) * shade, 0.0f, 255.0f));
+            outRgba[outIdx + 3U] = 245;
+        }
+    }
 }
 
 ChunkNeighborhood World::buildNeighborhood(ChunkCoord coord) const {
@@ -191,6 +403,107 @@ void World::applyUploadedMesh(
     slot.hasMesh = true;
 }
 
+void World::propagateLightIntoNewChunk(ChunkCoord coord) {
+    const auto centerIt = slots_.find(coord);
+    if (centerIt == slots_.end() || !centerIt->second.data) {
+        return;
+    }
+
+    // Copy-on-write working set: in-flight worker tasks keep their immutable snapshots.
+    std::unordered_map<ChunkCoord, std::shared_ptr<Chunk>, ChunkCoordHash> editedChunks;
+    auto getMutableChunk = [&](ChunkCoord cc) -> Chunk* {
+        const auto edIt = editedChunks.find(cc);
+        if (edIt != editedChunks.end()) {
+            return edIt->second.get();
+        }
+        const auto slIt = slots_.find(cc);
+        if (slIt == slots_.end() || !slIt->second.data) {
+            return nullptr;
+        }
+        std::shared_ptr<Chunk> cloned = slIt->second.data->clone();
+        Chunk* raw = cloned.get();
+        editedChunks.emplace(cc, std::move(cloned));
+        return raw;
+    };
+    auto getReadableChunk = [&](ChunkCoord cc) -> const Chunk* {
+        const auto edIt = editedChunks.find(cc);
+        if (edIt != editedChunks.end()) {
+            return edIt->second.get();
+        }
+        const auto slIt = slots_.find(cc);
+        if (slIt == slots_.end() || !slIt->second.data) {
+            return nullptr;
+        }
+        return slIt->second.data.get();
+    };
+
+    LightWorldAccess lightAccess{};
+    lightAccess.isLoaded = [&](i32 x, i32 y, i32 z) -> bool {
+        return getReadableChunk(ChunkCoord{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)}) != nullptr;
+    };
+    lightAccess.getBlock = [&](i32 x, i32 y, i32 z) -> BlockId {
+        const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+        const Chunk* ch = getReadableChunk(cc);
+        return ch ? ch->get(x - cc.x * kChunkSize, y - cc.y * kChunkSize, z - cc.z * kChunkSize) : BlockId::Air;
+    };
+    lightAccess.getLightChannel = [&](i32 x, i32 y, i32 z, int channel) -> u8 {
+        const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+        const Chunk* ch = getReadableChunk(cc);
+        if (!ch) {
+            return (channel == 3 && cc.y > config_.maxChunkY) ? 15U : 0U;
+        }
+        return ch->getLightChannel(x - cc.x * kChunkSize, y - cc.y * kChunkSize, z - cc.z * kChunkSize, channel);
+    };
+    lightAccess.getLightSample = [&](i32 x, i32 y, i32 z) -> LightSample {
+        const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+        const Chunk* ch = getReadableChunk(cc);
+        if (!ch) {
+            return (cc.y > config_.maxChunkY) ? packLight(0, 0, 0, 15) : 0U;
+        }
+        return ch->getLight(x - cc.x * kChunkSize, y - cc.y * kChunkSize, z - cc.z * kChunkSize);
+    };
+    lightAccess.setLightChannel = [&](i32 x, i32 y, i32 z, int channel, u8 val) {
+        const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+        const Chunk* cur = getReadableChunk(cc);
+        if (!cur) {
+            return;
+        }
+        const i32 clx = x - cc.x * kChunkSize;
+        const i32 cly = y - cc.y * kChunkSize;
+        const i32 clz = z - cc.z * kChunkSize;
+        if (cur->getLightChannel(clx, cly, clz, channel) == val) {
+            return;
+        }
+        Chunk* ch = getMutableChunk(cc);
+        if (ch) {
+            ch->setLightChannel(clx, cly, clz, channel, val);
+        }
+    };
+
+    propagateLightIntoLoadedChunk(lightAccess, *centerIt->second.data);
+
+    for (auto& [cc, chPtr] : editedChunks) {
+        chPtr->compact();
+        const auto slIt = slots_.find(cc);
+        if (slIt == slots_.end()) {
+            continue;
+        }
+        slIt->second.data = std::move(chPtr);
+
+        // Changed lighting can affect face/corner shading in this chunk and its neighbors.
+        for (i32 dy = -1; dy <= 1; ++dy) {
+            for (i32 dz = -1; dz <= 1; ++dz) {
+                for (i32 dx = -1; dx <= 1; ++dx) {
+                    const auto nbIt = slots_.find(ChunkCoord{cc.x + dx, cc.y + dy, cc.z + dz});
+                    if (nbIt != slots_.end() && nbIt->second.data) {
+                        nbIt->second.meshDirty = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 void World::drainGeneratedChunks() {
     auto results = workers_.drainGenerateResults();
     for (GenerateResult& res : results) {
@@ -200,9 +513,15 @@ void World::drainGeneratedChunks() {
         }
 
         ChunkSlot& slot = it->second;
+        if (!slot.genInFlight || res.version != slot.genVersion) {
+            continue; // Stale result from a previous load cycle
+        }
         slot.genInFlight = false;
         slot.data = std::move(res.chunk);
         slot.meshDirty = true;
+
+        // Flood existing neighbor light (e.g. nearby lamps) into this newly loaded chunk.
+        propagateLightIntoNewChunk(res.coord);
 
         // Notify up to 26 neighbors so seam faces and corner AO stay seamless.
         // Skip neighbor remeshing if this chunk is uniform Air (unloaded neighbors already sampled Air).
@@ -276,10 +595,16 @@ void World::pruneUnusedColumns() {
 }
 
 void World::dispatchGenerationTasks(ChunkCoord center) {
+    std::size_t pending = workers_.pendingTaskCount();
+    if (pending >= config_.maxPendingWorkerTasks) {
+        return;
+    }
+
     u32 dispatched = 0;
 
     for (const ChunkCoord& offset : streamingOffsets_) {
-        if (dispatched >= config_.maxGenDispatchPerFrame) {
+        if (dispatched >= config_.maxGenDispatchPerFrame ||
+            pending >= config_.maxPendingWorkerTasks) {
             break;
         }
 
@@ -298,18 +623,41 @@ void World::dispatchGenerationTasks(ChunkCoord center) {
 
         ChunkSlot& slot = slots_[coord];
         slot.genInFlight = true;
+        slot.genVersion = nextGenVersion_++;
 
         std::shared_ptr<const ColumnMeta> colMeta = getOrCreateColumn(ColumnCoord{coord.x, coord.z});
-        workers_.enqueueGenerate(GenerateTask{coord, std::move(colMeta)});
+        workers_.enqueueGenerate(GenerateTask{coord, slot.genVersion, std::move(colMeta)});
         ++dispatched;
+        ++pending;
     }
 }
 
-void World::remeshUrgentChunks(entt::registry& registry, const Renderer& renderer) {
-    for (auto& [coord, slot] : slots_) {
-        if (!slot.urgentMesh || !slot.data) {
-            continue;
+void World::remeshUrgentChunks(
+    ChunkCoord center,
+    entt::registry& registry,
+    const Renderer& renderer) {
+    std::vector<std::pair<i64, ChunkCoord>> urgent;
+    for (const auto& [coord, slot] : slots_) {
+        if (slot.urgentMesh && slot.data) {
+            urgent.emplace_back(chunkDistSq(coord, center), coord);
         }
+    }
+    if (urgent.empty()) {
+        return;
+    }
+
+    const std::size_t limit = std::min<std::size_t>(
+        urgent.size(),
+        config_.maxUrgentRemeshPerFrame);
+    std::partial_sort(
+        urgent.begin(),
+        urgent.begin() + static_cast<std::ptrdiff_t>(limit),
+        urgent.end(),
+        [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+
+    for (std::size_t i = 0; i < limit; ++i) {
+        const ChunkCoord coord = urgent[i].second;
+        ChunkSlot& slot = slots_.at(coord);
         slot.urgentMesh = false;
         slot.meshDirty = false;
         // Increment version so any stale in-flight background mesh is discarded upon arrival
@@ -322,10 +670,18 @@ void World::remeshUrgentChunks(entt::registry& registry, const Renderer& rendere
 }
 
 void World::dispatchMeshTasks(ChunkCoord center) {
+    const std::size_t pending = workers_.pendingTaskCount();
+    if (pending >= config_.maxPendingWorkerTasks) {
+        return;
+    }
+    const std::size_t availableBudget = config_.maxPendingWorkerTasks - pending;
+
     std::vector<std::pair<i64, ChunkCoord>> candidates;
 
     for (const auto& [coord, slot] : slots_) {
-        if (slot.data && slot.meshDirty && !slot.meshInFlight) {
+        // Urgent chunks are remeshed synchronously on the main thread before this runs;
+        // never waste a worker task on them.
+        if (slot.data && slot.meshDirty && !slot.meshInFlight && !slot.urgentMesh) {
             candidates.emplace_back(chunkDistSq(coord, center), coord);
         }
     }
@@ -334,9 +690,11 @@ void World::dispatchMeshTasks(ChunkCoord center) {
         return;
     }
 
-    const std::size_t limit = std::min<std::size_t>(
+    const std::size_t limit = std::min<std::size_t>({
         candidates.size(),
-        config_.maxMeshDispatchPerFrame);
+        config_.maxMeshDispatchPerFrame,
+        availableBudget,
+    });
     std::partial_sort(
         candidates.begin(),
         candidates.begin() + static_cast<std::ptrdiff_t>(limit),
@@ -386,7 +744,7 @@ WorldStats World::update(
     drainGeneratedChunks();
     unloadOutOfRangeChunks(center, registry);
     dispatchGenerationTasks(center);
-    remeshUrgentChunks(registry, renderer);
+    remeshUrgentChunks(center, registry, renderer);
     dispatchMeshTasks(center);
     uploadReadyMeshes(registry, renderer);
 

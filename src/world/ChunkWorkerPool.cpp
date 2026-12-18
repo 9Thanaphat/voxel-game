@@ -94,7 +94,8 @@ void ChunkWorkerPool::workerLoop(std::stop_token stopToken) {
             std::shared_ptr<const Chunk> chunk =
                 generator_->generateChunk(genTask->coord, *genTask->column);
             std::lock_guard lock(resultMutex_);
-            genResults_.push_back(GenerateResult{genTask->coord, std::move(chunk)});
+            genResults_.push_back(
+                GenerateResult{genTask->coord, genTask->version, std::move(chunk)});
         } else if (auto* meshTask = std::get_if<MeshTask>(&task)) {
             ChunkMeshData mesh = buildChunkMesh(meshTask->neighborhood);
             std::lock_guard lock(resultMutex_);

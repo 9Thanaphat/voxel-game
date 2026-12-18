@@ -2,11 +2,13 @@
 
 #include "core/Types.hpp"
 #include "gfx/GlHandle.hpp"
+#include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/vec3.hpp>
 
+#include <array>
 #include <cmath>
 
 namespace voxel {
@@ -54,6 +56,19 @@ struct Camera {
     }
 };
 
+inline constexpr std::array<BlockId, 10> kHotbarBlocks = {{
+    BlockId::Grass,
+    BlockId::Dirt,
+    BlockId::Stone,
+    BlockId::Sand,
+    BlockId::Wood,
+    BlockId::LampWarm,
+    BlockId::LampBlue,
+    BlockId::LampGreen,
+    BlockId::LampPurple,
+    BlockId::LampRed,
+}};
+
 struct PlayerController {
     PlayerBody body{};
     PhysicsParams physics{};
@@ -63,6 +78,10 @@ struct PlayerController {
     f32 mouseSensitivity = 0.12f;
     f32 reachDistance = 6.5f;
     u32 hotbarIndex = 2; // Default: Stone
+
+    [[nodiscard]] BlockId selectedBlock() const noexcept {
+        return kHotbarBlocks[hotbarIndex % kHotbarBlocks.size()];
+    }
 };
 
 struct ChunkTag {
