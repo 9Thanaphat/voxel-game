@@ -176,6 +176,9 @@ void appendTextString(
         case BlockId::LampGreen:  return {0.35f, 1.00f, 0.48f};
         case BlockId::LampPurple: return {0.86f, 0.42f, 1.00f};
         case BlockId::LampRed:    return {1.00f, 0.34f, 0.32f};
+        case BlockId::DeepStone:  return {0.30f, 0.32f, 0.37f};
+        case BlockId::Gravel:     return {0.57f, 0.55f, 0.52f};
+        case BlockId::Ice:        return {0.66f, 0.86f, 0.96f};
         case BlockId::Air:        return {0.0f, 0.0f, 0.0f};
     }
     return {1.0f, 0.0f, 1.0f};
@@ -361,18 +364,39 @@ Renderer::Renderer(const std::filesystem::path& shaderDir)
           shaderDir / "text.frag")),
       entityProgram_(gl::loadShaderProgram(
           shaderDir / "entity.vert",
-          shaderDir / "entity.frag")) {
+          shaderDir / "entity.frag")),
+      lodProgram_(gl::loadShaderProgram(
+          shaderDir / "lod.vert",
+          shaderDir / "lod.frag")) {
     locViewProj_ = glGetUniformLocation(voxelProgram_.id(), "u_ViewProj");
     locChunkOrigin_ = glGetUniformLocation(voxelProgram_.id(), "u_ChunkOrigin");
     locCameraPos_ = glGetUniformLocation(voxelProgram_.id(), "u_CameraPos");
     locSkyColor_ = glGetUniformLocation(voxelProgram_.id(), "u_SkyColor");
     locSunDir_ = glGetUniformLocation(voxelProgram_.id(), "u_SunDir");
     locSunIntensity_ = glGetUniformLocation(voxelProgram_.id(), "u_SunIntensity");
+    locFogStart_ = glGetUniformLocation(voxelProgram_.id(), "u_FogStart");
+    locFogEnd_ = glGetUniformLocation(voxelProgram_.id(), "u_FogEnd");
     locAlpha_ = glGetUniformLocation(voxelProgram_.id(), "u_Alpha");
 
     if (locViewProj_ < 0 || locChunkOrigin_ < 0 || locCameraPos_ < 0 || locSkyColor_ < 0 ||
-        locSunDir_ < 0 || locSunIntensity_ < 0 || locAlpha_ < 0) {
+        locSunDir_ < 0 || locSunIntensity_ < 0 || locFogStart_ < 0 || locFogEnd_ < 0 ||
+        locAlpha_ < 0) {
         throw std::runtime_error("Missing required uniform in voxel shader program");
+    }
+
+    locLodViewProj_ = glGetUniformLocation(lodProgram_.id(), "u_ViewProj");
+    locLodCameraPos_ = glGetUniformLocation(lodProgram_.id(), "u_CameraPos");
+    locLodSkyColor_ = glGetUniformLocation(lodProgram_.id(), "u_SkyColor");
+    locLodSunDir_ = glGetUniformLocation(lodProgram_.id(), "u_SunDir");
+    locLodSunIntensity_ = glGetUniformLocation(lodProgram_.id(), "u_SunIntensity");
+    locLodFogStart_ = glGetUniformLocation(lodProgram_.id(), "u_FogStart");
+    locLodFogEnd_ = glGetUniformLocation(lodProgram_.id(), "u_FogEnd");
+    locLodMaskOrigin_ = glGetUniformLocation(lodProgram_.id(), "u_MaskOriginChunk");
+    locLodMaskSize_ = glGetUniformLocation(lodProgram_.id(), "u_MaskSize");
+    if (locLodViewProj_ < 0 || locLodCameraPos_ < 0 || locLodSkyColor_ < 0 ||
+        locLodSunDir_ < 0 || locLodSunIntensity_ < 0 || locLodFogStart_ < 0 ||
+        locLodFogEnd_ < 0 || locLodMaskOrigin_ < 0 || locLodMaskSize_ < 0) {
+        throw std::runtime_error("Missing required uniform in lod shader program");
     }
 
     locOverlayMvp_ = glGetUniformLocation(overlayProgram_.id(), "u_Mvp");
@@ -398,11 +422,14 @@ Renderer::Renderer(const std::filesystem::path& shaderDir)
     locEntitySkyColor_ = glGetUniformLocation(entityProgram_.id(), "u_SkyColor");
     locEntitySunDir_ = glGetUniformLocation(entityProgram_.id(), "u_SunDir");
     locEntitySunIntensity_ = glGetUniformLocation(entityProgram_.id(), "u_SunIntensity");
+    locEntityFogStart_ = glGetUniformLocation(entityProgram_.id(), "u_FogStart");
+    locEntityFogEnd_ = glGetUniformLocation(entityProgram_.id(), "u_FogEnd");
     locEntityBlockLight_ = glGetUniformLocation(entityProgram_.id(), "u_BlockLight");
     locEntitySkyLight_ = glGetUniformLocation(entityProgram_.id(), "u_SkyLight");
     if (locEntityViewProj_ < 0 || locEntityModel_ < 0 || locEntityColor_ < 0 ||
         locEntityCameraPos_ < 0 || locEntitySkyColor_ < 0 || locEntitySunDir_ < 0 ||
-        locEntitySunIntensity_ < 0 || locEntityBlockLight_ < 0 || locEntitySkyLight_ < 0) {
+        locEntitySunIntensity_ < 0 || locEntityFogStart_ < 0 || locEntityFogEnd_ < 0 ||
+        locEntityBlockLight_ < 0 || locEntitySkyLight_ < 0) {
         throw std::runtime_error("Missing required uniform in entity shader program");
     }
 
@@ -481,6 +508,71 @@ ChunkGpuMesh Renderer::uploadChunkMesh(const ChunkMeshData& meshData) const {
     return gpu;
 }
 
+LodGpuMesh Renderer::uploadLodMesh(const LodMeshData& meshData) const {
+    LodGpuMesh gpu;
+    if (meshData.empty()) {
+        return gpu;
+    }
+
+    gpu.vao = gl::createVertexArray();
+    gpu.vbo = gl::createBuffer();
+    gpu.ebo = gl::createBuffer();
+
+    const auto vertexBytes = static_cast<GLsizeiptr>(meshData.vertices.size() * sizeof(LodVertex));
+    const auto indexBytes = static_cast<GLsizeiptr>(meshData.indices.size() * sizeof(u32));
+
+    glNamedBufferStorage(gpu.vbo.id(), vertexBytes, meshData.vertices.data(), 0);
+    glNamedBufferStorage(gpu.ebo.id(), indexBytes, meshData.indices.data(), 0);
+
+    glVertexArrayVertexBuffer(
+        gpu.vao.id(), 0, gpu.vbo.id(), 0, static_cast<GLsizei>(sizeof(LodVertex)));
+    glVertexArrayElementBuffer(gpu.vao.id(), gpu.ebo.id());
+
+    glEnableVertexArrayAttrib(gpu.vao.id(), 0);
+    glVertexArrayAttribFormat(gpu.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glVertexArrayAttribBinding(gpu.vao.id(), 0, 0);
+
+    glEnableVertexArrayAttrib(gpu.vao.id(), 1);
+    glVertexArrayAttribFormat(
+        gpu.vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(sizeof(glm::vec3)));
+    glVertexArrayAttribBinding(gpu.vao.id(), 1, 0);
+
+    glEnableVertexArrayAttrib(gpu.vao.id(), 2);
+    glVertexArrayAttribFormat(
+        gpu.vao.id(), 2, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(sizeof(glm::vec3) * 2));
+    glVertexArrayAttribBinding(gpu.vao.id(), 2, 0);
+
+    gpu.indexCount = static_cast<u32>(meshData.indices.size());
+    return gpu;
+}
+
+void Renderer::updateNearMaskTexture(
+    i32 originChunkX,
+    i32 originChunkZ,
+    i32 size,
+    const u8* maskData) {
+    if (size <= 0 || !maskData) {
+        return;
+    }
+
+    if (!nearMaskTexture_ || nearMaskSize_ != size) {
+        nearMaskTexture_ = gl::createTexture(GL_TEXTURE_2D);
+        glTextureStorage2D(nearMaskTexture_.id(), 1, GL_R8, size, size);
+        glTextureParameteri(nearMaskTexture_.id(), GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(nearMaskTexture_.id(), GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTextureParameteri(nearMaskTexture_.id(), GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTextureParameteri(nearMaskTexture_.id(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        nearMaskSize_ = size;
+    }
+
+    nearMaskOriginX_ = originChunkX;
+    nearMaskOriginZ_ = originChunkZ;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTextureSubImage2D(
+        nearMaskTexture_.id(), 0, 0, 0, size, size, GL_RED, GL_UNSIGNED_BYTE, maskData);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+}
+
 void Renderer::updateMapTexture(i32 width, i32 height, const u8* rgbaPixels) {
     if (width <= 0 || height <= 0 || !rgbaPixels) {
         return;
@@ -513,7 +605,9 @@ RenderStats Renderer::renderFrame(
     const DaylightState& daylight,
     const ChatSystem* chat,
     f64 nowSec,
-    bool drawMobPaths) const {
+    bool drawMobPaths,
+    bool drawHorizonLod,
+    const WorldGenUi* worldGenUi) const {
     const i32 safeWidth = std::max(viewportWidth, 1);
     const i32 safeHeight = std::max(viewportHeight, 1);
 
@@ -541,6 +635,8 @@ RenderStats Renderer::renderFrame(
     glProgramUniform3fv(
         voxelProgram_.id(), locSunDir_, 1, glm::value_ptr(daylight.sunDir));
     glProgramUniform1f(voxelProgram_.id(), locSunIntensity_, daylight.sunIntensity);
+    glProgramUniform1f(voxelProgram_.id(), locFogStart_, daylight.fogStart);
+    glProgramUniform1f(voxelProgram_.id(), locFogEnd_, daylight.fogEnd);
 
     RenderStats stats{};
     const glm::vec3 chunkExtent{static_cast<f32>(kChunkSize)};
@@ -620,6 +716,8 @@ RenderStats Renderer::renderFrame(
                 glProgramUniform3fv(
                     entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
                 glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
                 glBindVertexArray(cubeVao_.id());
                 boundEntityShader = true;
             }
@@ -653,6 +751,61 @@ RenderStats Renderer::renderFrame(
         }
 
         if (boundEntityShader) {
+            glUseProgram(voxelProgram_.id());
+        }
+    }
+
+    // ---------------- Pass 1.75: distant Horizon LOD terrain ----------------
+    if (drawHorizonLod && nearMaskTexture_) {
+        const auto lodView = registry.view<const LodTileTag, const LodGpuMesh>();
+        bool boundLodShader = false;
+
+        for (const auto [entity, tag, lodMesh] : lodView.each()) {
+            if (lodMesh.empty()) {
+                continue;
+            }
+            const f32 x0 = static_cast<f32>(tag.coord.x * kLodTileBlocks);
+            const f32 z0 = static_cast<f32>(tag.coord.z * kLodTileBlocks);
+            const glm::vec3 minPt{x0, tag.minY, z0};
+            const glm::vec3 maxPt{
+                x0 + static_cast<f32>(kLodTileBlocks),
+                tag.maxY,
+                z0 + static_cast<f32>(kLodTileBlocks),
+            };
+            if (!frustum.intersectsAabb(minPt, maxPt)) {
+                continue;
+            }
+
+            if (!boundLodShader) {
+                glUseProgram(lodProgram_.id());
+                glProgramUniformMatrix4fv(
+                    lodProgram_.id(), locLodViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                glProgramUniform3fv(
+                    lodProgram_.id(), locLodCameraPos_, 1, glm::value_ptr(camTransform.position));
+                glProgramUniform3fv(
+                    lodProgram_.id(), locLodSkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                glProgramUniform3fv(
+                    lodProgram_.id(), locLodSunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(lodProgram_.id(), locLodSunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(lodProgram_.id(), locLodFogStart_, daylight.fogStart);
+                glProgramUniform1f(lodProgram_.id(), locLodFogEnd_, daylight.fogEnd);
+                glProgramUniform2i(
+                    lodProgram_.id(), locLodMaskOrigin_, nearMaskOriginX_, nearMaskOriginZ_);
+                glProgramUniform1i(lodProgram_.id(), locLodMaskSize_, nearMaskSize_);
+                glBindTextureUnit(0, nearMaskTexture_.id());
+                boundLodShader = true;
+            }
+
+            glBindVertexArray(lodMesh.vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(lodMesh.indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+            stats.trianglesDrawn += lodMesh.indexCount / 3U;
+        }
+
+        if (boundLodShader) {
             glUseProgram(voxelProgram_.id());
         }
     }
@@ -1026,6 +1179,130 @@ RenderStats Renderer::renderFrame(
                     glm::vec4{1.0f, 1.0f, 0.92f, 1.0f});
             }
         }
+    }
+
+    // 3. World Gen Sliders Panel (top-right, toggled via [G])
+    if (worldGenUi != nullptr && worldGenUi->isOpen()) {
+        const WorldGenPanelLayout layout = worldGenUi->computeLayout(safeWidth, safeHeight);
+        const UiRect& pr = layout.panelRect;
+
+        // Outer border & background
+        appendTextQuad(
+            uiVerts, pr.x - 2.0f, pr.y - 2.0f, pr.w + 4.0f, pr.h + 4.0f,
+            kFontSolidGlyph, glm::vec4{0.30f, 0.54f, 0.85f, 0.85f});
+        appendTextQuad(
+            uiVerts, pr.x, pr.y, pr.w, pr.h,
+            kFontSolidGlyph, glm::vec4{0.05f, 0.07f, 0.11f, 0.90f});
+
+        // Header
+        appendTextString(
+            uiVerts, pr.x + 14.0f, pr.y + 16.0f, 1.75f,
+            "WORLD GEN [G]", glm::vec4{0.62f, 0.88f, 1.0f, 1.0f});
+
+        // Close button [X]
+        const bool hoverClose = (worldGenUi->hoveredButton() == 3);
+        appendTextQuad(
+            uiVerts,
+            layout.closeButtonRect.x, layout.closeButtonRect.y,
+            layout.closeButtonRect.w, layout.closeButtonRect.h,
+            kFontSolidGlyph,
+            hoverClose ? glm::vec4{0.82f, 0.25f, 0.25f, 0.95f}
+                       : glm::vec4{0.20f, 0.16f, 0.20f, 0.90f});
+        appendTextString(
+            uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f,
+            "X", glm::vec4{1.0f, 0.92f, 0.92f, 1.0f});
+
+        // Seed display + [Random Seed] button
+        char seedBuf[40]{};
+        std::snprintf(seedBuf, sizeof(seedBuf), "Seed: %d", worldGenUi->draft().seed);
+        appendTextString(
+            uiVerts, pr.x + 14.0f, layout.seedButtonRect.y + 5.0f, 1.5f,
+            seedBuf, glm::vec4{0.94f, 0.95f, 0.98f, 1.0f});
+
+        const bool hoverSeed = (worldGenUi->hoveredButton() == 0);
+        appendTextQuad(
+            uiVerts,
+            layout.seedButtonRect.x, layout.seedButtonRect.y,
+            layout.seedButtonRect.w, layout.seedButtonRect.h,
+            kFontSolidGlyph,
+            hoverSeed ? glm::vec4{0.28f, 0.46f, 0.72f, 0.95f}
+                      : glm::vec4{0.16f, 0.26f, 0.42f, 0.92f});
+        appendTextString(
+            uiVerts, layout.seedButtonRect.x + 12.0f, layout.seedButtonRect.y + 6.0f, 1.5f,
+            "New Seed", glm::vec4{0.96f, 0.98f, 1.0f, 1.0f});
+
+        // 8 Parameter Sliders
+        for (std::size_t i = 0; i < WorldGenPanelLayout::kSliderCount; ++i) {
+            const SliderVisualInfo& s = layout.sliders[i];
+            const bool active = (worldGenUi->activeSlider() == static_cast<int>(i));
+
+            // Label on left, formatted value on right
+            appendTextString(
+                uiVerts, s.trackRect.x, s.trackRect.y - 16.0f, 1.5f,
+                s.label, glm::vec4{0.86f, 0.90f, 0.96f, 1.0f});
+
+            const f32 valW = static_cast<f32>(s.valueText.size()) *
+                             static_cast<f32>(kFontGlyphSize) * 1.5f;
+            appendTextString(
+                uiVerts, s.trackRect.x + s.trackRect.w - valW, s.trackRect.y - 16.0f, 1.5f,
+                s.valueText,
+                active ? glm::vec4{1.0f, 0.90f, 0.45f, 1.0f}
+                       : glm::vec4{0.58f, 0.92f, 0.72f, 1.0f});
+
+            // Track background
+            appendTextQuad(
+                uiVerts, s.trackRect.x, s.trackRect.y, s.trackRect.w, s.trackRect.h,
+                kFontSolidGlyph, glm::vec4{0.14f, 0.17f, 0.24f, 1.0f});
+
+            // Active fill
+            const f32 fillW = s.trackRect.w * s.normalized;
+            if (fillW > 0.5f) {
+                appendTextQuad(
+                    uiVerts, s.trackRect.x, s.trackRect.y, fillW, s.trackRect.h,
+                    kFontSolidGlyph,
+                    active ? glm::vec4{1.0f, 0.78f, 0.30f, 1.0f}
+                           : glm::vec4{0.32f, 0.68f, 0.96f, 1.0f});
+            }
+
+            // Knob handle
+            constexpr f32 kKnobW = 10.0f;
+            constexpr f32 kKnobH = 16.0f;
+            const f32 knobX = std::clamp(
+                s.trackRect.x + fillW - kKnobW * 0.5f,
+                s.trackRect.x,
+                s.trackRect.x + s.trackRect.w - kKnobW);
+            const f32 knobY = s.trackRect.y + (s.trackRect.h - kKnobH) * 0.5f;
+            appendTextQuad(
+                uiVerts, knobX, knobY, kKnobW, kKnobH,
+                kFontSolidGlyph,
+                active ? glm::vec4{1.0f, 0.96f, 0.75f, 1.0f}
+                       : glm::vec4{0.92f, 0.95f, 1.0f, 1.0f});
+        }
+
+        // Bottom buttons: [Apply & Regen] [Reset]
+        const bool hoverApply = (worldGenUi->hoveredButton() == 1);
+        appendTextQuad(
+            uiVerts,
+            layout.applyButtonRect.x, layout.applyButtonRect.y,
+            layout.applyButtonRect.w, layout.applyButtonRect.h,
+            kFontSolidGlyph,
+            hoverApply ? glm::vec4{0.24f, 0.66f, 0.40f, 0.98f}
+                       : glm::vec4{0.16f, 0.48f, 0.30f, 0.95f});
+        appendTextString(
+            uiVerts, layout.applyButtonRect.x + 28.0f, layout.applyButtonRect.y + 8.0f, 1.5f,
+            "Apply & Regen", glm::vec4{0.96f, 1.0f, 0.96f, 1.0f});
+
+        const bool hoverReset = (worldGenUi->hoveredButton() == 2);
+        appendTextQuad(
+            uiVerts,
+            layout.resetButtonRect.x, layout.resetButtonRect.y,
+            layout.resetButtonRect.w, layout.resetButtonRect.h,
+            kFontSolidGlyph,
+            hoverReset ? glm::vec4{0.46f, 0.36f, 0.24f, 0.98f}
+                       : glm::vec4{0.30f, 0.24f, 0.18f, 0.95f});
+        appendTextString(
+            uiVerts, layout.resetButtonRect.x + 36.0f, layout.resetButtonRect.y + 8.0f, 1.5f,
+            "Reset", glm::vec4{1.0f, 0.94f, 0.88f, 1.0f});
     }
 
     if (!uiVerts.empty()) {

@@ -32,6 +32,7 @@ float lightCurve(uint level) {
 vec3 blockColor(uint blockId, uint face) {
     // 1:Grass, 2:Dirt, 3:Stone, 4:Sand, 5:Water, 6:Wood, 7:Leaves, 8:Snow
     // 9:LampWarm, 10:LampBlue, 11:LampGreen, 12:LampPurple, 13:LampRed
+    // 14:DeepStone, 15:Gravel, 16:Ice
     if (blockId == 1u) {
         return (face == 2u) ? vec3(0.32, 0.66, 0.26) : vec3(0.49, 0.35, 0.22);
     }
@@ -47,6 +48,9 @@ vec3 blockColor(uint blockId, uint face) {
     if (blockId == 11u) return vec3(0.35, 1.00, 0.48); // Green Lamp
     if (blockId == 12u) return vec3(0.86, 0.42, 1.00); // Purple Lamp
     if (blockId == 13u) return vec3(1.00, 0.34, 0.32); // Red Lamp
+    if (blockId == 14u) return vec3(0.30, 0.32, 0.37); // Deep Stone
+    if (blockId == 15u) return vec3(0.57, 0.55, 0.52); // Gravel
+    if (blockId == 16u) return vec3(0.66, 0.86, 0.96); // Ice
     return vec3(1.0, 0.0, 1.0);
 }
 

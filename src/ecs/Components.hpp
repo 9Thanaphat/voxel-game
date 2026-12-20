@@ -2,6 +2,7 @@
 
 #include "core/Types.hpp"
 #include "gfx/GlHandle.hpp"
+#include "world/HorizonLod.hpp"
 #include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
 
@@ -45,7 +46,7 @@ struct Transform {
 struct Camera {
     f32 fovDeg = 70.0f;
     f32 nearPlane = 0.1f;
-    f32 farPlane = 400.0f;
+    f32 farPlane = 1600.0f;
 
     [[nodiscard]] glm::mat4 viewMatrix(const Transform& t) const noexcept {
         return glm::lookAt(t.position, t.position + t.forward(), glm::vec3{0.0f, 1.0f, 0.0f});
@@ -73,7 +74,7 @@ struct PlayerController {
     PlayerBody body{};
     PhysicsParams physics{};
     bool flyMode = false;
-    f32 flySpeed = 16.0f;
+    f32 flySpeed = 24.0f;
     f32 flyFastMultiplier = 2.5f;
     f32 mouseSensitivity = 0.12f;
     f32 reachDistance = 6.5f;
@@ -106,5 +107,13 @@ struct ChunkGpuMesh {
 
     [[nodiscard]] bool empty() const noexcept { return opaque.empty() && water.empty(); }
 };
+
+struct LodTileTag {
+    LodCoord coord{};
+    f32 minY = -64.0f;
+    f32 maxY = 256.0f;
+};
+
+using LodGpuMesh = GpuSubMesh;
 
 } // namespace voxel

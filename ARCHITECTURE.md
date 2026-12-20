@@ -17,6 +17,7 @@ src/
 │   ├── Types.hpp               # Fixed-width aliases, BlockId, LightSample (16-bit), ChunkCoord/ColumnCoord
 │   ├── SdlContext.hpp          # Move-only RAII SDL3 handles
 │   ├── ChatSystem.hpp/.cpp     # Pure CPU chat feed, history, and slash-command parser
+│   ├── WorldGenUi.hpp/.cpp     # Pure CPU interactive World Gen sliders layout & hit-testing
 │   └── App.hpp/.cpp            # Lifecycle, input, fixed RAII destruction order, HUD/commands
 ├── ecs/
 │   └── Components.hpp          # EnTT components (Transform, Camera, PlayerController, ChunkGpuMesh, kHotbarBlocks)
@@ -29,7 +30,8 @@ src/
 │   └── Renderer.hpp/.cpp       # Opaque chunks, cube mobs, translucent water, overlays, map, batched HUD
 └── world/                      # Pure CPU library (`voxel_world`, zero OpenGL/SDL headers)
     ├── Chunk.hpp/.cpp          # 16x16x16 block + light storage with Uniform Compaction & CoW clone()
-    ├── TerrainGenerator.hpp/.cpp # Thread-safe FastNoiseLite 2D heightmap + 3D cave generator + ColumnMeta
+    ├── TerrainGenerator.hpp/.cpp # Domain-warped Multi-Noise + Splines, 3D overhangs, caves, slope biomes
+    ├── HorizonLod.hpp/.cpp     # Coarse 64x64 distant horizon LOD tile builder (pure CPU)
     ├── VoxelLight.hpp/.cpp     # 4-channel (R, G, B, Sky) BFS light propagation & removal
     ├── ChunkMesher.hpp/.cpp    # Lock-free AO-preserving Greedy Mesher (opaque + 80% translucent water)
     ├── ChunkWorkerPool.hpp/.cpp # Versioned std::jthread + stop_token worker pool
@@ -62,13 +64,15 @@ src/
 | `16..31` | 16 | Reserved (future texture/UV/biome flags) | — |
 
 ## Implemented Systems
-- [x] **3D Cubic Chunk Streaming & Uniform Compaction** (`16×16×16` chunks + `ColumnMeta` cache)
+- [x] **3D Cubic Chunk Streaming & Uniform Compaction** (`16×16×16` chunks, `worldY ∈ [-128, +239]`, `ColumnMeta` cache)
+- [x] **Realistic Multi-Noise Terrain & Giant Mountains** (Domain Warping, Continentalness/Erosion/Ridged Splines, Rivers, 3D Overhangs, Dual-Noise Caves, Slope Materials)
+- [x] **Distant Horizon LOD (`F4`)** (`64×64` coarse horizon tiles out to ~512 blocks + `GL_R8` near-column coverage mask)
 - [x] **Versioned `std::jthread` Worker Pool** with queue backpressure & immutable 27-chunk snapshots
 - [x] **AO-Preserving Greedy Meshing** (opaque + 80% translucent water pass)
 - [x] **3D View-Frustum Culling** (Gribb-Hartmann + p-vertex AABB)
 - [x] **4-Channel Colored Voxel Lighting** (`Sky + RGB` BFS propagation/removal + Day/Sunset/Night)
 - [x] **3D DDA Raycast & CoW Block Editing** + **Sub-Stepped AABB Player Physics** (Walk/Swim/Fly)
-- [x] **In-Game HUD**: 10-Slot Hotbar, Top-Down Map (`M`), Chat & Slash Commands (`Enter`/`/`)
+- [x] **In-Game HUD**: 10-Slot Hotbar, Top-Down Map (`M`), Chat & Slash Commands (`Enter`/`/`), Live World Gen Sliders (`G`)
 - [x] **Autonomous Wandering Cube Mobs** with terrain-following path visualization (`F3`)
 
 ## Next Milestones

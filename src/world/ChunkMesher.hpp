@@ -31,9 +31,6 @@ static_assert(sizeof(PackedVoxelVertex) == 8, "PackedVoxelVertex must remain 8 b
 
 constexpr u32 kVertexFlagLoweredLiquid = 1U;
 
-/// Water surface height relative to a full block (top sits at y + 0.8).
-constexpr f32 kWaterSurfaceHeight = 0.8f;
-
 [[nodiscard]] constexpr PackedVoxelVertex packVoxelVertex(
     u32 x,
     u32 y,

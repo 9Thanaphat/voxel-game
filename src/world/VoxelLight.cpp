@@ -208,9 +208,9 @@ void updateChannelAtEdit(
 void initChunkLight(Chunk& chunk, const ColumnMeta& column, i32 waterLevel) {
     const i32 chunkMinY = chunk.coord().y * kChunkSize;
 
-    // Fast path: uniform air chunk entirely above terrain & water -> full skylight (0 heap alloc)
+    // Fast path: uniform air chunk entirely above highest solid terrain & water -> full skylight
     if (chunk.isUniformAir() &&
-        chunkMinY > static_cast<i32>(column.maxSurfaceHeight) &&
+        chunkMinY > static_cast<i32>(column.maxPossibleSolidY) &&
         chunkMinY > waterLevel) {
         chunk = Chunk(chunk.coord(), BlockId::Air, packLight(0, 0, 0, 15));
         return;
@@ -227,12 +227,24 @@ void initChunkLight(Chunk& chunk, const ColumnMeta& column, i32 waterLevel) {
     for (i32 lz = 0; lz < kChunkSize; ++lz) {
         for (i32 lx = 0; lx < kChunkSize; ++lx) {
             const i32 surfaceY = static_cast<i32>(column.heightAt(lx, lz));
+            const i32 overhangMargin = static_cast<i32>(std::ceil(column.overhangAt(lx, lz))) + 1;
+            const i32 clearSkyY = surfaceY + overhangMargin;
+            const i32 chunkTopY = chunkMinY + (kChunkSize - 1);
+
+            // Track open sky downward if this chunk reaches above the column's overhang band.
+            bool columnOpen = (chunkTopY >= clearSkyY - 1);
 
             for (i32 ly = kChunkSize - 1; ly >= 0; --ly) {
                 const i32 wy = chunkMinY + ly;
                 const BlockId block = chunk.get(lx, ly, lz);
 
-                if (wy > surfaceY && lightOpacity(block) < 15) {
+                if (wy >= clearSkyY) {
+                    columnOpen = true;
+                }
+
+                if (lightOpacity(block) >= 15) {
+                    columnOpen = false;
+                } else if (columnOpen && (wy > surfaceY || block == BlockId::Water)) {
                     u8 sky = 15;
                     if (block == BlockId::Water) {
                         const i32 depth = std::max(0, waterLevel - wy);

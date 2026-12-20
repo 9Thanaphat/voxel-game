@@ -1,9 +1,11 @@
 #include "core/ChatSystem.hpp"
 #include "core/Types.hpp"
+#include "core/WorldGenUi.hpp"
 #include "gfx/Frustum.hpp"
 #include "world/Chunk.hpp"
 #include "world/ChunkMesher.hpp"
 #include "world/ChunkWorkerPool.hpp"
+#include "world/HorizonLod.hpp"
 #include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
 #include "world/TerrainGenerator.hpp"
@@ -103,11 +105,11 @@ void testTerrainGeneratorDeterminismAndCaves() {
         }
     }
 
-    // High sky chunk should fast-path to uniform Air
-    const auto skyChunk = genA.generateChunk(ChunkCoord{0, 3, 0}, *metaA);
+    // High sky chunk above maxPossibleSolidY should fast-path to uniform Air
+    const auto skyChunk = genA.generateChunk(ChunkCoord{0, cfg.maxChunkY, 0}, *metaA);
     CHECK(skyChunk->isUniformAir());
 
-    // Sample underground chunks across a 3x3 area to confirm both Stone and 3D carved caves (Air)
+    // Sample underground chunks across a 3x3 area to confirm both Stone/DeepStone and 3D carved caves (Air)
     std::size_t stoneCount = 0;
     std::size_t caveAirCount = 0;
     for (i32 cz = -1; cz <= 1; ++cz) {
@@ -118,7 +120,7 @@ void testTerrainGeneratorDeterminismAndCaves() {
                 for (i32 z = 0; z < kChunkSize; ++z) {
                     for (i32 x = 0; x < kChunkSize; ++x) {
                         const BlockId id = under->get(x, y, z);
-                        if (id == BlockId::Stone) {
+                        if (id == BlockId::Stone || id == BlockId::DeepStone) {
                             ++stoneCount;
                         } else if (id == BlockId::Air) {
                             ++caveAirCount;
@@ -856,6 +858,128 @@ void testMobWanderAiAndStepJump() {
     }
 }
 
+void testRealisticMountainsAndHorizonLod() {
+    using namespace voxel;
+
+    TerrainConfig cfg{};
+    cfg.seed = 1337;
+    auto gen = std::make_shared<const TerrainGenerator>(cfg);
+
+    // 1. Sample macro world over ~1500x1500 blocks to verify big elevation range (valleys/oceans + tall peaks)
+    f32 minH = 1e6f;
+    f32 maxH = -1e6f;
+    bool sawSteepCliff = false;
+    bool sawSnowOrIcePeak = false;
+
+    for (i32 wz = -768; wz <= 768; wz += 24) {
+        for (i32 wx = -768; wx <= 768; wx += 24) {
+            f32 h = 0.0f;
+            f32 slope = 0.0f;
+            const BlockId top = gen->sampleLodSurfaceBlock(
+                static_cast<f32>(wx), static_cast<f32>(wz), h, slope);
+            minH = std::min(minH, h);
+            maxH = std::max(maxH, h);
+            if (slope >= 2.6f && top == BlockId::Stone) {
+                sawSteepCliff = true;
+            }
+            if (top == BlockId::Snow || top == BlockId::Ice) {
+                sawSnowOrIcePeak = true;
+            }
+        }
+    }
+    CHECK(minH <= static_cast<f32>(cfg.waterLevel));
+    CHECK(maxH >= 75.0f);
+    CHECK(sawSteepCliff);
+    CHECK(sawSnowOrIcePeak);
+
+    // 2. Horizon LOD tile generation (pure CPU + worker pool async task)
+    {
+        const LodMeshData tile = buildLodTileMesh(*gen, LodCoord{0, 0});
+        CHECK(!tile.empty());
+        CHECK(tile.vertices.size() >= static_cast<std::size_t>(kLodCells * kLodCells * 4));
+        for (const LodVertex& v : tile.vertices) {
+            const f32 nLen = glm::length(v.normal);
+            CHECK(std::abs(nLen - 1.0f) < 1e-3f);
+        }
+
+        ChunkWorkerPool pool(gen, 2);
+        pool.enqueueLod(GenerateLodTask{LodCoord{1, -1}, 99U});
+        std::vector<GenerateLodResult> results;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (results.empty() && std::chrono::steady_clock::now() < deadline) {
+            results = pool.drainLodResults(4);
+            if (results.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        CHECK(results.size() == 1U);
+        if (!results.empty()) {
+            CHECK(results[0].coord == (LodCoord{1, -1}));
+            CHECK(results[0].version == 99U);
+            CHECK(!results[0].mesh.empty());
+        }
+    }
+}
+
+void testWorldGenUiSlidersAndActions() {
+    using namespace voxel;
+
+    WorldGenUi ui;
+    TerrainConfig initial{};
+    initial.seed = 2026;
+    initial.minChunkY = -8;
+    initial.maxChunkY = 14;
+    ui.setDraft(initial);
+    ui.setOpen(true);
+
+    const WorldGenPanelLayout layout = ui.computeLayout(1280, 720);
+    CHECK(layout.sliders.size() == WorldGenPanelLayout::kSliderCount);
+    CHECK(layout.panelRect.w > 300.0f && layout.panelRect.h > 300.0f);
+
+    // 1. Dragging Slider 0 ("Mountain Height") to right edge sets max (2.20x) and requests Regen on mouse up
+    const SliderVisualInfo& s0 = layout.sliders[0];
+    const f32 s0MidY = s0.trackRect.y + s0.trackRect.h * 0.5f;
+    CHECK(ui.onMouseDown(s0.trackRect.x, s0MidY, 1280, 720) == WorldGenUiAction::None);
+    CHECK(ui.activeSlider() == 0);
+    ui.onMouseMove(s0.trackRect.x + s0.trackRect.w, s0MidY, 1280, 720);
+    CHECK(std::abs(ui.draft().mountainScale - 2.20f) < 1e-3f);
+    CHECK(ui.onMouseUp() == WorldGenUiAction::Regenerate);
+    CHECK(ui.activeSlider() == -1);
+
+    // 2. Dragging Slider 4 ("Water Level") to left edge snaps integer min (-16)
+    const SliderVisualInfo& s4 = layout.sliders[4];
+    const f32 s4MidY = s4.trackRect.y + s4.trackRect.h * 0.5f;
+    CHECK(ui.onMouseDown(s4.trackRect.x + s4.trackRect.w * 0.5f, s4MidY, 1280, 720) == WorldGenUiAction::None);
+    ui.onMouseMove(s4.trackRect.x - 20.0f, s4MidY, 1280, 720);
+    CHECK(ui.draft().waterLevel == -16);
+    CHECK(ui.onMouseUp() == WorldGenUiAction::Regenerate);
+
+    // 3. Clicking "New Seed" changes seed and requests Regenerate
+    const i32 prevSeed = ui.draft().seed;
+    const f32 seedCx = layout.seedButtonRect.x + layout.seedButtonRect.w * 0.5f;
+    const f32 seedCy = layout.seedButtonRect.y + layout.seedButtonRect.h * 0.5f;
+    CHECK(ui.onMouseDown(seedCx, seedCy, 1280, 720) == WorldGenUiAction::Regenerate);
+    CHECK(ui.draft().seed != prevSeed);
+
+    // 4. Clicking "Reset" restores defaults while preserving vertical chunk bounds
+    const f32 resetCx = layout.resetButtonRect.x + layout.resetButtonRect.w * 0.5f;
+    const f32 resetCy = layout.resetButtonRect.y + layout.resetButtonRect.h * 0.5f;
+    CHECK(ui.onMouseDown(resetCx, resetCy, 1280, 720) == WorldGenUiAction::Regenerate);
+    CHECK(std::abs(ui.draft().mountainScale - 1.0f) < 1e-4f);
+    CHECK(ui.draft().waterLevel == 8);
+    CHECK(ui.draft().minChunkY == -8);
+    CHECK(ui.draft().maxChunkY == 14);
+
+    // 5. Clicking "Apply & Regen" and "[X]" close button return expected actions
+    const f32 applyCx = layout.applyButtonRect.x + layout.applyButtonRect.w * 0.5f;
+    const f32 applyCy = layout.applyButtonRect.y + layout.applyButtonRect.h * 0.5f;
+    CHECK(ui.onMouseDown(applyCx, applyCy, 1280, 720) == WorldGenUiAction::Regenerate);
+
+    const f32 closeCx = layout.closeButtonRect.x + layout.closeButtonRect.w * 0.5f;
+    const f32 closeCy = layout.closeButtonRect.y + layout.closeButtonRect.h * 0.5f;
+    CHECK(ui.onMouseDown(closeCx, closeCy, 1280, 720) == WorldGenUiAction::Close);
+}
+
 } // namespace
 
 int main() {
@@ -874,6 +998,8 @@ int main() {
     testCrossChunkLightOnNewChunkLoad();
     testChatAndSlashCommands();
     testMobWanderAiAndStepJump();
+    testRealisticMountainsAndHorizonLod();
+    testWorldGenUiSlidersAndActions();
 
     if (gFailures > 0) {
         std::fprintf(stderr, "Tests FAILED: %d assertion(s) failed.\n", gFailures);

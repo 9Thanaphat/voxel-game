@@ -107,8 +107,10 @@ endfunction()
 # ---------------------------------------------------------------------------
 add_library(voxel_world STATIC
     src/core/ChatSystem.cpp
+    src/core/WorldGenUi.cpp
     src/world/Chunk.cpp
     src/world/ChunkMesher.cpp
+    src/world/HorizonLod.cpp
     src/world/TerrainGenerator.cpp
     src/world/ChunkWorkerPool.cpp
     src/world/Physics.cpp

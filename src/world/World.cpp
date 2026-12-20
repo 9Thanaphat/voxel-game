@@ -11,7 +11,7 @@ namespace voxel {
 namespace {
 
 [[nodiscard]] TerrainConfig makeTerrainConfig(const WorldConfig& cfg) noexcept {
-    TerrainConfig tc{};
+    TerrainConfig tc = cfg.terrain;
     tc.seed = cfg.seed;
     tc.minChunkY = cfg.minChunkY;
     tc.maxChunkY = cfg.maxChunkY;
@@ -30,8 +30,10 @@ namespace {
 World::World(const WorldConfig& config)
     : config_(config),
       generator_(std::make_shared<const TerrainGenerator>(makeTerrainConfig(config))),
-      workers_(generator_, config.workerThreads) {
+      workers_(generator_, config.workerThreads),
+      nearMaskPixels_(static_cast<std::size_t>(kNearMaskSize * kNearMaskSize), 0U) {
     rebuildStreamingOffsets();
+    rebuildLodOffsets();
 }
 
 void World::rebuildStreamingOffsets() {
@@ -56,6 +58,26 @@ void World::rebuildStreamingOffsets() {
         [](const ChunkCoord& a, const ChunkCoord& b) noexcept {
             const i32 da = a.x * a.x + a.y * a.y + a.z * a.z;
             const i32 db = b.x * b.x + b.y * b.y + b.z * b.z;
+            return da < db;
+        });
+}
+
+void World::rebuildLodOffsets() {
+    lodOffsets_.clear();
+    const i32 r = config_.lodRadiusTiles;
+    for (i32 dz = -r; dz <= r; ++dz) {
+        for (i32 dx = -r; dx <= r; ++dx) {
+            if (dx * dx + dz * dz <= r * r + r) {
+                lodOffsets_.push_back(LodCoord{dx, dz});
+            }
+        }
+    }
+    std::sort(
+        lodOffsets_.begin(),
+        lodOffsets_.end(),
+        [](const LodCoord& a, const LodCoord& b) noexcept {
+            const i32 da = a.x * a.x + a.z * a.z;
+            const i32 db = b.x * b.x + b.z * b.z;
             return da < db;
         });
 }
@@ -307,6 +329,9 @@ void World::buildTopDownMapPixels(
             case BlockId::LampGreen:  return {90, 255, 122};
             case BlockId::LampPurple: return {220, 108, 255};
             case BlockId::LampRed:    return {255, 86, 82};
+            case BlockId::DeepStone:  return {76, 82, 94};
+            case BlockId::Gravel:     return {145, 140, 132};
+            case BlockId::Ice:        return {168, 219, 245};
             case BlockId::Air:        return {18, 22, 30};
         }
         return {255, 0, 255};
@@ -343,8 +368,8 @@ void World::buildTopDownMapPixels(
                 }
             }
 
-            // Subtle height gradient so elevated terrain reads clearly
-            const f32 heightBias = std::clamp(static_cast<f32>(heights[idx]) * 0.004f, -0.10f, 0.12f);
+            // Height gradient scaled for tall mountains ([-128..+239])
+            const f32 heightBias = std::clamp(static_cast<f32>(heights[idx]) * 0.0020f, -0.12f, 0.24f);
             shade += heightBias;
 
             // Very faint chunk grid line every 16 blocks at 1x zoom
@@ -389,6 +414,7 @@ void World::applyUploadedMesh(
         }
         slot.entity = entt::null;
         slot.hasMesh = false;
+        nearMaskDirty_ = true;
         return;
     }
 
@@ -401,6 +427,7 @@ void World::applyUploadedMesh(
         registry.replace<ChunkGpuMesh>(slot.entity, std::move(gpuMesh));
     }
     slot.hasMesh = true;
+    nearMaskDirty_ = true;
 }
 
 void World::propagateLightIntoNewChunk(ChunkCoord coord) {
@@ -575,6 +602,7 @@ void World::unloadOutOfRangeChunks(ChunkCoord center, entt::registry& registry) 
 
     if (anyRemoved) {
         pruneUnusedColumns();
+        nearMaskDirty_ = true;
     }
 }
 
@@ -735,10 +763,142 @@ void World::uploadReadyMeshes(entt::registry& registry, const Renderer& renderer
     }
 }
 
+void World::updateHorizonLod(ChunkCoord center, entt::registry& registry, Renderer& renderer) {
+    // 1. Drain completed LOD results even if toggled off, to keep worker results clean
+    auto results = workers_.drainLodResults(config_.maxLodUploadsPerFrame);
+    for (GenerateLodResult& res : results) {
+        const auto it = lodSlots_.find(res.coord);
+        if (it == lodSlots_.end()) {
+            continue;
+        }
+        LodSlot& slot = it->second;
+        if (!slot.inFlight || res.version != slot.version) {
+            continue;
+        }
+        slot.inFlight = false;
+        slot.ready = true;
+
+        if (res.mesh.empty()) {
+            if (slot.entity != entt::null && registry.valid(slot.entity)) {
+                registry.destroy(slot.entity);
+            }
+            slot.entity = entt::null;
+            continue;
+        }
+
+        LodGpuMesh gpuMesh = renderer.uploadLodMesh(res.mesh);
+        if (slot.entity == entt::null || !registry.valid(slot.entity)) {
+            slot.entity = registry.create();
+            registry.emplace<LodTileTag>(
+                slot.entity,
+                res.coord,
+                static_cast<f32>(config_.minChunkY * kChunkSize),
+                static_cast<f32>((config_.maxChunkY + 1) * kChunkSize));
+            registry.emplace<LodGpuMesh>(slot.entity, std::move(gpuMesh));
+        } else {
+            registry.replace<LodGpuMesh>(slot.entity, std::move(gpuMesh));
+        }
+    }
+
+    if (!config_.enableHorizonLod) {
+        return;
+    }
+
+    const i32 centerWorldX = center.x * kChunkSize;
+    const i32 centerWorldZ = center.z * kChunkSize;
+    auto floorDivTile = [](i32 v) noexcept -> i32 {
+        const i32 q = v / kLodTileBlocks;
+        const i32 r = v % kLodTileBlocks;
+        return (r < 0) ? (q - 1) : q;
+    };
+    const LodCoord centerTile{floorDivTile(centerWorldX), floorDivTile(centerWorldZ)};
+
+    // 2. Unload out-of-range LOD tiles with +1 hysteresis
+    const i32 unloadR = config_.lodRadiusTiles + 1;
+    for (auto it = lodSlots_.begin(); it != lodSlots_.end();) {
+        const LodCoord c = it->first;
+        if (std::abs(c.x - centerTile.x) > unloadR || std::abs(c.z - centerTile.z) > unloadR) {
+            if (it->second.entity != entt::null && registry.valid(it->second.entity)) {
+                registry.destroy(it->second.entity);
+            }
+            it = lodSlots_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // 3. Dispatch new LOD tile builds respecting worker backpressure
+    std::size_t pending = workers_.pendingTaskCount();
+    u32 dispatched = 0;
+    for (const LodCoord& off : lodOffsets_) {
+        if (dispatched >= config_.maxLodDispatchPerFrame ||
+            pending >= config_.maxPendingWorkerTasks) {
+            break;
+        }
+        const LodCoord coord{centerTile.x + off.x, centerTile.z + off.z};
+        if (lodSlots_.contains(coord)) {
+            continue;
+        }
+        LodSlot& slot = lodSlots_[coord];
+        slot.inFlight = true;
+        slot.version = nextLodVersion_++;
+        workers_.enqueueLod(GenerateLodTask{coord, slot.version});
+        ++dispatched;
+        ++pending;
+    }
+}
+
+void World::updateNearMask(ChunkCoord center, Renderer& renderer) {
+    const i32 originX = center.x - kNearMaskSize / 2;
+    const i32 originZ = center.z - kNearMaskSize / 2;
+
+    if (!nearMaskDirty_ && originX == lastMaskOriginX_ && originZ == lastMaskOriginZ_) {
+        return;
+    }
+
+    std::fill(nearMaskPixels_.begin(), nearMaskPixels_.end(), u8{0});
+    const i32 waterLevel = generator_->config().waterLevel;
+
+    for (const auto& [colCoord, colMeta] : columns_) {
+        const i32 mx = colCoord.x - originX;
+        const i32 mz = colCoord.z - originZ;
+        if (mx < 0 || mz < 0 || mx >= kNearMaskSize || mz >= kNearMaskSize) {
+            continue;
+        }
+
+        const i32 surfMinCY = std::max(
+            config_.minChunkY,
+            floorDivChunk(static_cast<i32>(colMeta->minSurfaceHeight) - 8));
+        const i32 surfMaxCY = std::min(
+            config_.maxChunkY,
+            floorDivChunk(std::max(static_cast<i32>(colMeta->maxPossibleSolidY), waterLevel)));
+
+        bool allSurfaceMeshed = true;
+        for (i32 cy = surfMinCY; cy <= surfMaxCY; ++cy) {
+            const auto slIt = slots_.find(ChunkCoord{colCoord.x, cy, colCoord.z});
+            if (slIt == slots_.end() || !slIt->second.data ||
+                slIt->second.meshDirty || slIt->second.meshInFlight || slIt->second.urgentMesh) {
+                allSurfaceMeshed = false;
+                break;
+            }
+        }
+
+        if (allSurfaceMeshed) {
+            nearMaskPixels_[static_cast<std::size_t>(mx) +
+                            static_cast<std::size_t>(mz) * static_cast<std::size_t>(kNearMaskSize)] = 255U;
+        }
+    }
+
+    renderer.updateNearMaskTexture(originX, originZ, kNearMaskSize, nearMaskPixels_.data());
+    lastMaskOriginX_ = originX;
+    lastMaskOriginZ_ = originZ;
+    nearMaskDirty_ = false;
+}
+
 WorldStats World::update(
     const glm::vec3& cameraPos,
     entt::registry& registry,
-    const Renderer& renderer) {
+    Renderer& renderer) {
     const ChunkCoord center = worldToChunkCoord(cameraPos.x, cameraPos.y, cameraPos.z);
 
     drainGeneratedChunks();
@@ -747,9 +907,12 @@ WorldStats World::update(
     remeshUrgentChunks(center, registry, renderer);
     dispatchMeshTasks(center);
     uploadReadyMeshes(registry, renderer);
+    updateHorizonLod(center, registry, renderer);
+    updateNearMask(center, renderer);
 
     WorldStats stats{};
     stats.cachedColumns = static_cast<u32>(columns_.size());
+    stats.loadedLodTiles = static_cast<u32>(lodSlots_.size());
     for (const auto& [coord, slot] : slots_) {
         if (slot.data) {
             ++stats.loadedChunks;

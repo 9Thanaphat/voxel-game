@@ -1,9 +1,11 @@
 #pragma once
 
 #include "core/ChatSystem.hpp"
+#include "core/WorldGenUi.hpp"
 #include "ecs/Components.hpp"
 #include "gfx/GlHandle.hpp"
 #include "world/ChunkMesher.hpp"
+#include "world/HorizonLod.hpp"
 
 #include <entt/entt.hpp>
 #include <glm/vec3.hpp>
@@ -24,6 +26,8 @@ struct DaylightState {
     glm::vec3 skyColor{0.56f, 0.78f, 0.96f};
     glm::vec3 sunDir{0.55f, 0.80f, 0.35f};
     f32 sunIntensity = 1.0f;
+    f32 fogStart = 280.0f;
+    f32 fogEnd = 510.0f;
 };
 
 /// Main-thread OpenGL 4.6 DSA renderer with 3D view-frustum culling,
@@ -35,6 +39,12 @@ public:
 
     /// Uploads CPU-generated chunk mesh data into immutable GPU buffers (DSA).
     [[nodiscard]] ChunkGpuMesh uploadChunkMesh(const ChunkMeshData& meshData) const;
+
+    /// Uploads a distant Horizon LOD tile mesh into immutable GPU buffers (DSA).
+    [[nodiscard]] LodGpuMesh uploadLodMesh(const LodMeshData& meshData) const;
+
+    /// Updates the near-chunk coverage mask texture used by the Horizon LOD shader.
+    void updateNearMaskTexture(i32 originChunkX, i32 originChunkZ, i32 size, const u8* maskData);
 
     /// Uploads or updates the 2D RGBA8 top-down map texture on the main thread.
     void updateMapTexture(i32 width, i32 height, const u8* rgbaPixels);
@@ -52,7 +62,9 @@ public:
         const DaylightState& daylight = {},
         const ChatSystem* chat = nullptr,
         f64 nowSec = 0.0,
-        bool drawMobPaths = true) const;
+        bool drawMobPaths = true,
+        bool drawHorizonLod = true,
+        const WorldGenUi* worldGenUi = nullptr) const;
 
 private:
     static void uploadSubMesh(
@@ -67,6 +79,8 @@ private:
     GLint locSkyColor_ = -1;
     GLint locSunDir_ = -1;
     GLint locSunIntensity_ = -1;
+    GLint locFogStart_ = -1;
+    GLint locFogEnd_ = -1;
     GLint locAlpha_ = -1;
     f32 waterAlpha_ = 0.6f;
 
@@ -102,12 +116,29 @@ private:
     GLint locEntitySkyColor_ = -1;
     GLint locEntitySunDir_ = -1;
     GLint locEntitySunIntensity_ = -1;
+    GLint locEntityFogStart_ = -1;
+    GLint locEntityFogEnd_ = -1;
     GLint locEntityBlockLight_ = -1;
     GLint locEntitySkyLight_ = -1;
     gl::VertexArray cubeVao_;
     gl::Buffer cubeVbo_;
     gl::VertexArray pathVao_;
     gl::Buffer pathVbo_;
+
+    gl::Program lodProgram_;
+    GLint locLodViewProj_ = -1;
+    GLint locLodCameraPos_ = -1;
+    GLint locLodSkyColor_ = -1;
+    GLint locLodSunDir_ = -1;
+    GLint locLodSunIntensity_ = -1;
+    GLint locLodFogStart_ = -1;
+    GLint locLodFogEnd_ = -1;
+    GLint locLodMaskOrigin_ = -1;
+    GLint locLodMaskSize_ = -1;
+    gl::Texture nearMaskTexture_;
+    i32 nearMaskOriginX_ = 0;
+    i32 nearMaskOriginZ_ = 0;
+    i32 nearMaskSize_ = 0;
 
     glm::vec3 skyColor_{0.56f, 0.78f, 0.96f};
 };

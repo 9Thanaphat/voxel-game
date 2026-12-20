@@ -133,27 +133,58 @@ App::App(const AppConfig& config)
 
     renderer_ = std::make_unique<Renderer>(resolveShaderDir());
     world_ = std::make_unique<World>(config_.world);
+    showHorizonLod_ = config_.world.enableHorizonLod;
+    {
+        TerrainConfig initialDraft = config_.world.terrain;
+        initialDraft.seed = config_.world.seed;
+        initialDraft.minChunkY = config_.world.minChunkY;
+        initialDraft.maxChunkY = config_.world.maxChunkY;
+        worldGenUi_.setDraft(initialDraft);
+    }
 
-    const i32 surfaceY = world_->surfaceHeightAt(8, 8);
-    const f32 spawnY = static_cast<f32>(std::max(surfaceY, 4) + 2);
+    // Pick a scenic dry-land starting spot above sea level (spiral search if (8,8) is ocean)
+    i32 spawnX = 8;
+    i32 spawnZ = 8;
+    i32 spawnSurfaceY = world_->surfaceHeightAt(spawnX, spawnZ);
+    const i32 waterLvl = world_->waterLevel();
+    if (spawnSurfaceY <= waterLvl + 1) {
+        bool foundLand = false;
+        for (i32 ring = 16; ring <= 320 && !foundLand; ring += 16) {
+            for (i32 dz = -ring; dz <= ring && !foundLand; dz += 16) {
+                for (i32 dx = -ring; dx <= ring && !foundLand; dx += 16) {
+                    const i32 h = world_->surfaceHeightAt(8 + dx, 8 + dz);
+                    if (h > waterLvl + 2 && h < 85) {
+                        spawnX = 8 + dx;
+                        spawnZ = 8 + dz;
+                        spawnSurfaceY = h;
+                        foundLand = true;
+                    }
+                }
+            }
+        }
+    }
+    const f32 spawnY = static_cast<f32>(std::max(spawnSurfaceY, waterLvl) + 4);
 
     playerEntity_ = registry_.create();
     auto& controller = registry_.emplace<PlayerController>(playerEntity_);
-    controller.body.position = glm::vec3{8.5f, spawnY, 8.5f};
+    controller.body.position = glm::vec3{static_cast<f32>(spawnX) + 0.5f, spawnY, static_cast<f32>(spawnZ) + 0.5f};
 
-    registry_.emplace<Transform>(playerEntity_, controller.body.eyePosition(), -90.0f, -20.0f);
+    registry_.emplace<Transform>(playerEntity_, controller.body.eyePosition(), -90.0f, -15.0f);
     registry_.emplace<Camera>(playerEntity_);
 
     std::printf(
-        "World streaming ready: seed=%d, radius=(%dH, %dV), workers=%u, spawnY=%.1f\n",
+        "World streaming ready: seed=%d, radius=(%dH, %dV, lod=%s), workers=%u, spawn=(%d, %.1f, %d)\n",
         config_.world.seed,
         config_.world.horizontalRadius,
         config_.world.verticalRadius,
+        showHorizonLod_ ? "ON" : "OFF",
         world_->workerCount(),
-        static_cast<f64>(spawnY));
+        spawnX,
+        static_cast<f64>(spawnY),
+        spawnZ);
 
     chat_.addMessage(
-        "Press Enter or / to chat. Type /help for commands.",
+        "Press Enter or / to chat. Press G for World Gen sliders.",
         glm::vec3{0.55f, 0.88f, 1.0f},
         0.0);
 
@@ -163,9 +194,9 @@ App::App(const AppConfig& config)
         { 2, -10}, {-9, -2}, {10, -4}, {-3,  8},
     }};
     for (const auto& [ox, oz] : kInitialMobOffsets) {
-        const i32 mx = 8 + ox;
-        const i32 mz = 8 + oz;
-        const i32 my = std::max(world_->surfaceHeightAt(mx, mz), 4) + 2;
+        const i32 mx = spawnX + ox;
+        const i32 mz = spawnZ + oz;
+        const i32 my = std::max(world_->surfaceHeightAt(mx, mz), waterLvl) + 4;
         spawnCubeMob(glm::vec3{static_cast<f32>(mx) + 0.5f, static_cast<f32>(my), static_cast<f32>(mz) + 0.5f});
     }
 }
@@ -237,6 +268,71 @@ void App::closeChat() {
     SDL_StopTextInput(window_.get());
     if (restoreMouseAfterChat_) {
         setMouseCaptured(true);
+    }
+}
+
+void App::toggleWorldGenUi() {
+    if (worldGenUi_.isOpen()) {
+        worldGenUi_.setOpen(false);
+        if (restoreMouseAfterGenUi_) {
+            setMouseCaptured(true);
+        }
+    } else {
+        mapOpen_ = false;
+        restoreMouseAfterGenUi_ = mouseCaptured_;
+        if (mouseCaptured_) {
+            setMouseCaptured(false);
+        }
+        worldGenUi_.setOpen(true);
+    }
+}
+
+void App::regenerateWorld(const TerrainConfig& newTerrain) {
+    config_.world.seed = newTerrain.seed;
+    config_.world.terrain = newTerrain;
+
+    // 1. Stop & join all worker threads first before releasing GPU entities
+    world_.reset();
+
+    // 2. Destroy old Chunk & Horizon LOD GPU resources while GL context is alive
+    for (const entt::entity e : registry_.view<ChunkTag>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<LodTileTag>()) {
+        registry_.destroy(e);
+    }
+
+    // 3. Spin up fresh World with updated TerrainConfig
+    world_ = std::make_unique<World>(config_.world);
+    mapDirty_ = true;
+
+    // Keep player above new terrain if buried underground or underwater in Walk mode
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    auto& transform = registry_.get<Transform>(playerEntity_);
+    const i32 px = static_cast<i32>(std::floor(ctrl.body.position.x));
+    const i32 pz = static_cast<i32>(std::floor(ctrl.body.position.z));
+    const i32 surfY = world_->surfaceHeightAt(px, pz);
+    const i32 safeY = std::max(surfY, world_->waterLevel()) + 3;
+    if (ctrl.body.position.y < static_cast<f32>(surfY + 1) ||
+        (!ctrl.flyMode && ctrl.body.position.y < static_cast<f32>(world_->waterLevel() + 1))) {
+        ctrl.body.position.y = static_cast<f32>(safeY);
+        ctrl.body.velocity = glm::vec3{0.0f};
+        ctrl.body.onGround = false;
+        transform.position = ctrl.body.eyePosition();
+    }
+
+    // Lift wandering mobs above the regenerated surface as well
+    const auto mobView = registry_.view<MobBody>();
+    for (const auto [e, mob] : mobView.each()) {
+        const i32 mx = static_cast<i32>(std::floor(mob.body.position.x));
+        const i32 mz = static_cast<i32>(std::floor(mob.body.position.z));
+        const i32 mSurf = world_->surfaceHeightAt(mx, mz);
+        const i32 mSafe = std::max(mSurf, world_->waterLevel()) + 2;
+        if (mob.body.position.y < static_cast<f32>(mSafe)) {
+            mob.body.position.y = static_cast<f32>(mSafe);
+            mob.body.velocity = glm::vec3{0.0f};
+            mob.body.onGround = false;
+        }
     }
 }
 
@@ -363,6 +459,18 @@ void App::processEvents() {
                 if (chat_.isOpen()) {
                     break;
                 }
+                if (worldGenUi_.isOpen()) {
+                    if (event.button.button == SDL_BUTTON_LEFT) {
+                        const WorldGenUiAction action = worldGenUi_.onMouseDown(
+                            event.button.x, event.button.y, viewportWidth_, viewportHeight_);
+                        if (action == WorldGenUiAction::Regenerate) {
+                            regenerateWorld(worldGenUi_.draft());
+                        } else if (action == WorldGenUiAction::Close) {
+                            toggleWorldGenUi();
+                        }
+                    }
+                    break;
+                }
                 if (!mouseCaptured_) {
                     if (event.button.button == SDL_BUTTON_LEFT) {
                         setMouseCaptured(true);
@@ -381,6 +489,10 @@ void App::processEvents() {
             case SDL_EVENT_MOUSE_BUTTON_UP:
                 if (event.button.button == SDL_BUTTON_LEFT) {
                     leftMouseHeld_ = false;
+                    if (worldGenUi_.isOpen() &&
+                        worldGenUi_.onMouseUp() == WorldGenUiAction::Regenerate) {
+                        regenerateWorld(worldGenUi_.draft());
+                    }
                 } else if (event.button.button == SDL_BUTTON_RIGHT) {
                     rightMouseHeld_ = false;
                 }
@@ -413,7 +525,10 @@ void App::processEvents() {
             }
 
             case SDL_EVENT_MOUSE_MOTION:
-                if (mouseCaptured_) {
+                if (worldGenUi_.isOpen()) {
+                    worldGenUi_.onMouseMove(
+                        event.motion.x, event.motion.y, viewportWidth_, viewportHeight_);
+                } else if (mouseCaptured_) {
                     auto& transform = registry_.get<Transform>(playerEntity_);
                     const auto& controller = registry_.get<PlayerController>(playerEntity_);
                     transform.yawDeg += event.motion.xrel * controller.mouseSensitivity;
@@ -446,13 +561,17 @@ void App::processEvents() {
                     break;
                 }
                 if (sc == SDL_SCANCODE_ESCAPE) {
-                    if (mapOpen_) {
+                    if (worldGenUi_.isOpen()) {
+                        toggleWorldGenUi();
+                    } else if (mapOpen_) {
                         mapOpen_ = false;
                     } else if (mouseCaptured_) {
                         setMouseCaptured(false);
                     } else {
                         running_ = false;
                     }
+                } else if (sc == SDL_SCANCODE_G) {
+                    toggleWorldGenUi();
                 } else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
                     openChat("");
                 } else if (sc == SDL_SCANCODE_SLASH) {
@@ -473,6 +592,8 @@ void App::processEvents() {
                     ctrl.body.onGround = false;
                 } else if (sc == SDL_SCANCODE_F3) {
                     showMobPaths_ = !showMobPaths_;
+                } else if (sc == SDL_SCANCODE_F4) {
+                    showHorizonLod_ = !showHorizonLod_;
                 } else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) {
                     auto& ctrl = registry_.get<PlayerController>(playerEntity_);
                     ctrl.hotbarIndex = static_cast<u32>(sc - SDL_SCANCODE_1);
@@ -494,7 +615,7 @@ void App::update(f32 dt) {
     auto& transform = registry_.get<Transform>(playerEntity_);
     auto& ctrl = registry_.get<PlayerController>(playerEntity_);
 
-    const bool allowInput = !chat_.isOpen();
+    const bool allowInput = !chat_.isOpen() && !worldGenUi_.isOpen();
 
     if (ctrl.flyMode) {
         if (allowInput) {
@@ -600,7 +721,7 @@ void App::handleBlockEditing(f32 dt) {
 
 void App::updateWindowTitle(
     f32 fps,
-    const WorldStats& /*worldStats*/,
+    const WorldStats& worldStats,
     const RenderStats& renderStats) {
     const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
     const auto& pos = ctrl.body.position;
@@ -610,11 +731,12 @@ void App::updateWindowTitle(
     std::snprintf(
         title,
         sizeof(title),
-        "Voxel Game | %.0f FPS | [%s/%s] Block: %s | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u (culled %u) | Tris %u",
+        "Voxel Game | %.0f FPS | [%s/%s] LOD:%s (%u) | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u (culled %u) | Tris %u",
         static_cast<f64>(fps),
         modeStr,
         timePresetName(timePreset_),
-        blockName(ctrl.selectedBlock()),
+        showHorizonLod_ ? "ON" : "OFF",
+        worldStats.loadedLodTiles,
         static_cast<f64>(pos.x),
         static_cast<f64>(pos.y),
         static_cast<f64>(pos.z),
@@ -658,12 +780,24 @@ int App::run() {
         } else if (config_.smokeTest && smokeRenderedFrames == 7 && chat_.isOpen()) {
             chat_.submit(elapsedSec_, makeCommandCallbacks());
             closeChat();
+        } else if (config_.smokeTest && smokeRenderedFrames == 8) {
+            worldGenUi_.setOpen(true);
+        } else if (config_.smokeTest && smokeRenderedFrames == 9) {
+            worldGenUi_.setOpen(false);
         }
 
         std::optional<glm::ivec3> selectedBlock;
-        if (targetedHit_.has_value() && !mapOpen_ && !chat_.isOpen()) {
+        if (targetedHit_.has_value() && !mapOpen_ && !chat_.isOpen() && !worldGenUi_.isOpen()) {
             selectedBlock = glm::ivec3{targetedHit_->x, targetedHit_->y, targetedHit_->z};
         }
+
+        DaylightState daylight = daylightForPreset(timePreset_);
+        const f32 nearEdge = static_cast<f32>(world_->config().horizontalRadius * kChunkSize);
+        const f32 maxViewDist = showHorizonLod_
+            ? static_cast<f32>(world_->config().lodRadiusTiles * kLodTileBlocks)
+            : nearEdge;
+        daylight.fogStart = maxViewDist * 0.58f;
+        daylight.fogEnd = maxViewDist * 0.96f;
 
         const bool showMapNow = mapOpen_ || (config_.smokeTest && smokeRenderedFrames == 5);
         const RenderStats renderStats = renderer_->renderFrame(
@@ -673,12 +807,14 @@ int App::run() {
             viewportHeight_,
             wireframe_,
             selectedBlock,
-            !config_.smokeTest && !chat_.isOpen(),
+            !config_.smokeTest && !chat_.isOpen() && !worldGenUi_.isOpen(),
             showMapNow,
-            daylightForPreset(timePreset_),
+            daylight,
             &chat_,
             elapsedSec_,
-            showMobPaths_);
+            showMobPaths_,
+            showHorizonLod_,
+            &worldGenUi_);
         SDL_GL_SwapWindow(window_.get());
 
         ++fpsFrames;
@@ -702,10 +838,11 @@ int App::run() {
                     return 1;
                 }
                 std::printf(
-                    "Smoke test passed (%.2fs, loaded=%u, meshed=%u, drawn=%u, culled=%u, tris=%u, GL_NO_ERROR)\n",
+                    "Smoke test passed (%.2fs, loaded=%u, meshed=%u, lod=%u, drawn=%u, culled=%u, tris=%u, GL_NO_ERROR)\n",
                     elapsedSec,
                     worldStats.loadedChunks,
                     worldStats.meshedChunks,
+                    worldStats.loadedLodTiles,
                     renderStats.chunksDrawn,
                     renderStats.chunksCulled,
                     renderStats.trianglesDrawn);

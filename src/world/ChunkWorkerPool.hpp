@@ -2,6 +2,7 @@
 
 #include "core/Types.hpp"
 #include "world/ChunkMesher.hpp"
+#include "world/HorizonLod.hpp"
 #include "world/TerrainGenerator.hpp"
 
 #include <condition_variable>
@@ -39,6 +40,17 @@ struct MeshResult {
     ChunkMeshData mesh;
 };
 
+struct GenerateLodTask {
+    LodCoord coord{};
+    u64 version = 0;
+};
+
+struct GenerateLodResult {
+    LodCoord coord{};
+    u64 version = 0;
+    LodMeshData mesh;
+};
+
 /// Background std::jthread pool for pure CPU chunk generation and meshing.
 /// Strictly zero OpenGL or EnTT usage on worker threads.
 class ChunkWorkerPool {
@@ -56,12 +68,16 @@ public:
 
     void enqueueGenerate(GenerateTask task);
     void enqueueMesh(MeshTask task);
+    void enqueueLod(GenerateLodTask task);
 
     /// Drains all completed generation results (non-blocking).
     [[nodiscard]] std::vector<GenerateResult> drainGenerateResults();
 
     /// Drains up to maxCount completed mesh results (non-blocking).
     [[nodiscard]] std::vector<MeshResult> drainMeshResults(std::size_t maxCount);
+
+    /// Drains up to maxCount completed Horizon LOD tile results (non-blocking).
+    [[nodiscard]] std::vector<GenerateLodResult> drainLodResults(std::size_t maxCount);
 
     [[nodiscard]] u32 workerCount() const noexcept {
         return static_cast<u32>(workers_.size());
@@ -73,7 +89,7 @@ public:
     void shutdown() noexcept;
 
 private:
-    using Task = std::variant<GenerateTask, MeshTask>;
+    using Task = std::variant<GenerateTask, MeshTask, GenerateLodTask>;
 
     void workerLoop(std::stop_token stopToken);
 
@@ -86,6 +102,7 @@ private:
     std::mutex resultMutex_;
     std::deque<GenerateResult> genResults_;
     std::deque<MeshResult> meshResults_;
+    std::deque<GenerateLodResult> lodResults_;
 
     std::vector<std::jthread> workers_;
 };

@@ -12,6 +12,8 @@ uniform vec3 u_CameraPos;
 uniform vec3 u_SkyColor;
 uniform vec3 u_SunDir;
 uniform float u_SunIntensity;
+uniform float u_FogStart;
+uniform float u_FogEnd;
 uniform float u_Alpha;
 
 out vec4 o_FragColor;
@@ -37,9 +39,10 @@ void main() {
     // Self-illuminated lamp blocks stay bright and vibrant
     lit = mix(lit, v_Color * 1.15, v_Emissive * 0.85);
 
-    // Gentle distance fog blending into current sky color
+    // Distance fog blending smoothly into current sky color
     float dist = length(u_CameraPos - v_WorldPos);
-    float fogFactor = clamp((dist - 55.0) / 140.0, 0.0, 1.0);
+    float fogSpan = max(u_FogEnd - u_FogStart, 1.0);
+    float fogFactor = clamp((dist - u_FogStart) / fogSpan, 0.0, 1.0);
     vec3 finalColor = mix(lit, u_SkyColor, fogFactor * fogFactor);
 
     o_FragColor = vec4(finalColor, u_Alpha);

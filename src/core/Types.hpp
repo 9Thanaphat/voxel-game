@@ -21,6 +21,9 @@ constexpr i32 kChunkSize = 16;
 constexpr i32 kChunkArea = kChunkSize * kChunkSize;
 constexpr i32 kChunkVolume = kChunkSize * kChunkSize * kChunkSize;
 
+/// Water surface height relative to a full block (top sits at y + 0.8).
+constexpr f32 kWaterSurfaceHeight = 0.8f;
+
 enum class BlockId : u8 {
     Air = 0,
     Grass = 1,
@@ -36,6 +39,9 @@ enum class BlockId : u8 {
     LampGreen = 11,
     LampPurple = 12,
     LampRed = 13,
+    DeepStone = 14,
+    Gravel = 15,
+    Ice = 16,
 };
 
 /// 16-bit 4-channel voxel light:
@@ -138,6 +144,9 @@ struct LightChannels {
         case BlockId::LampGreen:  return "Green Lamp";
         case BlockId::LampPurple: return "Purple Lamp";
         case BlockId::LampRed:    return "Red Lamp";
+        case BlockId::DeepStone:  return "Deep Stone";
+        case BlockId::Gravel:     return "Gravel";
+        case BlockId::Ice:        return "Ice";
     }
     return "Unknown";
 }

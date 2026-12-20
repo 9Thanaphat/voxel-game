@@ -49,6 +49,14 @@ void ChunkWorkerPool::enqueueMesh(MeshTask task) {
     taskCv_.notify_one();
 }
 
+void ChunkWorkerPool::enqueueLod(GenerateLodTask task) {
+    {
+        std::lock_guard lock(taskMutex_);
+        tasks_.emplace_back(std::move(task));
+    }
+    taskCv_.notify_one();
+}
+
 std::vector<GenerateResult> ChunkWorkerPool::drainGenerateResults() {
     std::vector<GenerateResult> out;
     std::lock_guard lock(resultMutex_);
@@ -68,6 +76,18 @@ std::vector<MeshResult> ChunkWorkerPool::drainMeshResults(std::size_t maxCount) 
     for (std::size_t i = 0; i < count; ++i) {
         out.push_back(std::move(meshResults_.front()));
         meshResults_.pop_front();
+    }
+    return out;
+}
+
+std::vector<GenerateLodResult> ChunkWorkerPool::drainLodResults(std::size_t maxCount) {
+    std::vector<GenerateLodResult> out;
+    std::lock_guard lock(resultMutex_);
+    const std::size_t count = std::min(maxCount, lodResults_.size());
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        out.push_back(std::move(lodResults_.front()));
+        lodResults_.pop_front();
     }
     return out;
 }
@@ -101,6 +121,11 @@ void ChunkWorkerPool::workerLoop(std::stop_token stopToken) {
             std::lock_guard lock(resultMutex_);
             meshResults_.push_back(
                 MeshResult{meshTask->coord, meshTask->version, std::move(mesh)});
+        } else if (auto* lodTask = std::get_if<GenerateLodTask>(&task)) {
+            LodMeshData mesh = buildLodTileMesh(*generator_, lodTask->coord);
+            std::lock_guard lock(resultMutex_);
+            lodResults_.push_back(
+                GenerateLodResult{lodTask->coord, lodTask->version, std::move(mesh)});
         }
     }
 }

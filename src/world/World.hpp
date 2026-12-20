@@ -4,6 +4,7 @@
 #include "gfx/Renderer.hpp"
 #include "world/Chunk.hpp"
 #include "world/ChunkWorkerPool.hpp"
+#include "world/HorizonLod.hpp"
 #include "world/TerrainGenerator.hpp"
 
 #include <entt/entt.hpp>
@@ -18,15 +19,20 @@ namespace voxel {
 
 struct WorldConfig {
     i32 seed = 1337;
-    i32 horizontalRadius = 6;
-    i32 verticalRadius = 4;
-    i32 minChunkY = -4;
-    i32 maxChunkY = 3;
-    u32 maxGenDispatchPerFrame = 16;
-    u32 maxMeshDispatchPerFrame = 16;
-    u32 maxGpuUploadsPerFrame = 8;
+    i32 horizontalRadius = 8;
+    i32 verticalRadius = 6;
+    i32 minChunkY = -8;
+    i32 maxChunkY = 14;
+    TerrainConfig terrain{};
+    u32 maxGenDispatchPerFrame = 24;
+    u32 maxMeshDispatchPerFrame = 24;
+    u32 maxGpuUploadsPerFrame = 10;
     u32 maxUrgentRemeshPerFrame = 4;
-    u32 maxPendingWorkerTasks = 96;
+    u32 maxPendingWorkerTasks = 144;
+    bool enableHorizonLod = true;
+    i32 lodRadiusTiles = 8; // 8 * 64 = 512 blocks horizon view distance
+    u32 maxLodDispatchPerFrame = 8;
+    u32 maxLodUploadsPerFrame = 4;
     u32 workerThreads = 0; // 0 = auto (hardware_concurrency - 2)
 };
 
@@ -36,6 +42,7 @@ struct WorldStats {
     u32 pendingGen = 0;
     u32 pendingMesh = 0;
     u32 cachedColumns = 0;
+    u32 loadedLodTiles = 0;
 };
 
 struct TopBlockSample {
@@ -55,11 +62,11 @@ public:
     World(World&&) = delete;
     World& operator=(World&&) = delete;
 
-    /// Advances 3D streaming, dispatches worker tasks, and uploads ready GPU meshes.
+    /// Advances 3D streaming, Horizon LOD tiles, worker tasks, and bounded GPU uploads.
     WorldStats update(
         const glm::vec3& cameraPos,
         entt::registry& registry,
-        const Renderer& renderer);
+        Renderer& renderer);
 
     /// Returns the block at world integer coordinates (Air if chunk not yet loaded).
     [[nodiscard]] BlockId getBlock(i32 wx, i32 wy, i32 wz) const noexcept;
@@ -88,6 +95,7 @@ public:
         std::vector<u8>& outRgba) const;
 
     [[nodiscard]] const WorldConfig& config() const noexcept { return config_; }
+    [[nodiscard]] i32 waterLevel() const noexcept { return generator_->config().waterLevel; }
     [[nodiscard]] u32 workerCount() const noexcept { return workers_.workerCount(); }
 
 private:
@@ -103,6 +111,13 @@ private:
         bool hasMesh = false;
     };
 
+    struct LodSlot {
+        entt::entity entity{entt::null};
+        u64 version = 0;
+        bool inFlight = false;
+        bool ready = false;
+    };
+
     [[nodiscard]] std::shared_ptr<const ColumnMeta> getOrCreateColumn(ColumnCoord col);
     [[nodiscard]] ChunkNeighborhood buildNeighborhood(ChunkCoord coord) const;
     void applyUploadedMesh(
@@ -112,6 +127,7 @@ private:
         entt::registry& registry,
         const Renderer& renderer);
     void rebuildStreamingOffsets();
+    void rebuildLodOffsets();
     void drainGeneratedChunks();
     void propagateLightIntoNewChunk(ChunkCoord coord);
     void unloadOutOfRangeChunks(ChunkCoord center, entt::registry& registry);
@@ -119,7 +135,11 @@ private:
     void remeshUrgentChunks(ChunkCoord center, entt::registry& registry, const Renderer& renderer);
     void dispatchMeshTasks(ChunkCoord center);
     void uploadReadyMeshes(entt::registry& registry, const Renderer& renderer);
+    void updateHorizonLod(ChunkCoord center, entt::registry& registry, Renderer& renderer);
+    void updateNearMask(ChunkCoord center, Renderer& renderer);
     void pruneUnusedColumns();
+
+    static constexpr i32 kNearMaskSize = 64;
 
     WorldConfig config_{};
     std::shared_ptr<const TerrainGenerator> generator_;
@@ -129,6 +149,15 @@ private:
     std::unordered_map<ChunkCoord, ChunkSlot, ChunkCoordHash> slots_;
     std::vector<ChunkCoord> streamingOffsets_;
     u64 nextGenVersion_ = 1;
+
+    std::unordered_map<LodCoord, LodSlot, LodCoordHash> lodSlots_;
+    std::vector<LodCoord> lodOffsets_;
+    u64 nextLodVersion_ = 1;
+
+    std::vector<u8> nearMaskPixels_;
+    i32 lastMaskOriginX_ = 0x7FFFFFFF;
+    i32 lastMaskOriginZ_ = 0x7FFFFFFF;
+    bool nearMaskDirty_ = true;
 };
 
 } // namespace voxel

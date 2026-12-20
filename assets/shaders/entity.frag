@@ -8,6 +8,8 @@ uniform vec3 u_CameraPos;
 uniform vec3 u_SkyColor;
 uniform vec3 u_SunDir;
 uniform float u_SunIntensity;
+uniform float u_FogStart;
+uniform float u_FogEnd;
 uniform vec3 u_BlockLight;
 uniform float u_SkyLight;
 
@@ -31,7 +33,8 @@ void main() {
     vec3 lit = u_Color * combinedLight;
 
     float dist = length(u_CameraPos - v_WorldPos);
-    float fogFactor = clamp((dist - 55.0) / 140.0, 0.0, 1.0);
+    float fogSpan = max(u_FogEnd - u_FogStart, 1.0);
+    float fogFactor = clamp((dist - u_FogStart) / fogSpan, 0.0, 1.0);
     vec3 finalColor = mix(lit, u_SkyColor, fogFactor * fogFactor);
 
     o_FragColor = vec4(finalColor, 1.0);
