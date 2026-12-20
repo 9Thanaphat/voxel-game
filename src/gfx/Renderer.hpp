@@ -1,17 +1,21 @@
 #pragma once
 
 #include "core/ChatSystem.hpp"
+#include "core/CraftUi.hpp"
 #include "core/WorldGenUi.hpp"
 #include "ecs/Components.hpp"
 #include "gfx/GlHandle.hpp"
+#include "gfx/TextureLoader.hpp"
 #include "world/ChunkMesher.hpp"
-#include "world/HorizonLod.hpp"
+#include "world/HeightmapMesher.hpp"
+#include "world/RiverSystem.hpp"
 
 #include <entt/entt.hpp>
 #include <glm/vec3.hpp>
 
 #include <filesystem>
 #include <optional>
+#include <vector>
 
 namespace voxel {
 
@@ -28,6 +32,25 @@ struct DaylightState {
     f32 sunIntensity = 1.0f;
     f32 fogStart = 280.0f;
     f32 fogEnd = 510.0f;
+    f32 waterLevel = 9.0f;
+    f32 snowLevel = 106.0f;
+};
+
+struct BrushRingOverlay {
+    glm::vec3 center{0.0f};
+    f32 radius = 2.5f;
+    glm::vec3 color{1.0f, 0.88f, 0.35f};
+};
+
+struct BuildGhostOverlay {
+    BuildPieceData piece{};
+    bool valid = false;
+};
+
+struct HotbarHudState {
+    std::array<i32, 4> buildCounts{};
+    i32 woodCount = 0;
+    bool isHeightmap = false;
 };
 
 /// Main-thread OpenGL 4.6 DSA renderer with 3D view-frustum culling,
@@ -35,16 +58,21 @@ struct DaylightState {
 /// All methods MUST be called on the thread owning the OpenGL context.
 class Renderer {
 public:
-    explicit Renderer(const std::filesystem::path& shaderDir);
+    explicit Renderer(
+        const std::filesystem::path& shaderDir,
+        const std::filesystem::path& textureDir);
+
+    /// Re-reads assets/textures/foliage_*.png and re-uploads the texture array (F5).
+    void reloadFoliageTextures();
 
     /// Uploads CPU-generated chunk mesh data into immutable GPU buffers (DSA).
     [[nodiscard]] ChunkGpuMesh uploadChunkMesh(const ChunkMeshData& meshData) const;
 
-    /// Uploads a distant Horizon LOD tile mesh into immutable GPU buffers (DSA).
-    [[nodiscard]] LodGpuMesh uploadLodMesh(const LodMeshData& meshData) const;
+    /// Uploads CPU-generated Valheim-style heightmap terrain mesh into GPU buffers (DSA).
+    [[nodiscard]] TerrainChunkGpuMesh uploadTerrainMesh(const TerrainMeshData& meshData) const;
 
-    /// Updates the near-chunk coverage mask texture used by the Horizon LOD shader.
-    void updateNearMaskTexture(i32 originChunkX, i32 originChunkZ, i32 size, const u8* maskData);
+    /// Uploads a flowing river/waterfall ribbon mesh into GPU buffers (DSA).
+    [[nodiscard]] RiverGpuMesh uploadRiverMesh(const RiverRibbonMeshData& meshData) const;
 
     /// Uploads or updates the 2D RGBA8 top-down map texture on the main thread.
     void updateMapTexture(i32 width, i32 height, const u8* rgbaPixels);
@@ -63,14 +91,54 @@ public:
         const ChatSystem* chat = nullptr,
         f64 nowSec = 0.0,
         bool drawMobPaths = true,
-        bool drawHorizonLod = true,
-        const WorldGenUi* worldGenUi = nullptr) const;
+        const WorldGenUi* worldGenUi = nullptr,
+        std::optional<BrushRingOverlay> brushRing = std::nullopt,
+        const CraftUi* craftUi = nullptr,
+        std::optional<BuildGhostOverlay> buildGhost = std::nullopt,
+        const HotbarHudState* hotbarHud = nullptr) const;
 
 private:
+    struct WaterDraw {
+        const GpuSubMesh* mesh;
+        glm::vec3 origin;
+        f32 distSq;
+    };
+
+    struct BranchInstanceData {
+        glm::vec4 startRadius{0.0f}; // xyz = world start, w = start radius
+        glm::vec4 endRadius{0.0f};   // xyz = world end, w = end radius
+        glm::vec4 colorPhase{1.0f};  // rgb = bark color, a = wind phase
+        glm::vec4 light{0.0f};       // rgb = block light, a = sky light
+    };
+
+    struct FoliageInstanceData {
+        glm::vec4 centerRadius{0.0f};   // xyz = world cluster center, w = radius
+        glm::vec4 crownRotation{0.0f};  // xyz = world crown center, w = yaw rotation
+        glm::vec4 colorShade{1.0f};     // rgb = optional painted tint, a = inner AO shade
+        glm::vec4 light{0.0f};          // rgb = block light, a = sky light
+        glm::vec4 misc{0.0f};           // x = wind phase, y = species layer, z = variant
+    };
+
+    struct InstancedTreeMesh {
+        gl::VertexArray vao;
+        gl::Buffer vbo;
+        gl::Buffer ebo;
+        gl::Buffer instanceVbo;
+        u32 indexCount = 0;
+        u32 instanceCapacity = 0;
+    };
+
     static void uploadSubMesh(
         GpuSubMesh& out,
         const std::vector<PackedVoxelVertex>& vertices,
         const std::vector<u32>& indices);
+
+    static void uploadTerrainSubMesh(
+        GpuSubMesh& out,
+        const std::vector<TerrainVertex>& vertices,
+        const std::vector<u32>& indices);
+
+    [[nodiscard]] gl::Texture buildFoliageArray() const;
 
     gl::Program voxelProgram_;
     GLint locViewProj_ = -1;
@@ -82,6 +150,8 @@ private:
     GLint locFogStart_ = -1;
     GLint locFogEnd_ = -1;
     GLint locAlpha_ = -1;
+    GLint locVoxelLightSpace_ = -1;
+    GLint locVoxelShadowsEnabled_ = -1;
     f32 waterAlpha_ = 0.6f;
 
     gl::Program overlayProgram_;
@@ -120,25 +190,86 @@ private:
     GLint locEntityFogEnd_ = -1;
     GLint locEntityBlockLight_ = -1;
     GLint locEntitySkyLight_ = -1;
+    GLint locEntityLightSpace_ = -1;
+    GLint locEntityShadowsEnabled_ = -1;
     gl::VertexArray cubeVao_;
     gl::Buffer cubeVbo_;
     gl::VertexArray pathVao_;
     gl::Buffer pathVbo_;
 
-    gl::Program lodProgram_;
-    GLint locLodViewProj_ = -1;
-    GLint locLodCameraPos_ = -1;
-    GLint locLodSkyColor_ = -1;
-    GLint locLodSunDir_ = -1;
-    GLint locLodSunIntensity_ = -1;
-    GLint locLodFogStart_ = -1;
-    GLint locLodFogEnd_ = -1;
-    GLint locLodMaskOrigin_ = -1;
-    GLint locLodMaskSize_ = -1;
-    gl::Texture nearMaskTexture_;
-    i32 nearMaskOriginX_ = 0;
-    i32 nearMaskOriginZ_ = 0;
-    i32 nearMaskSize_ = 0;
+    mutable std::vector<WaterDraw> waterDraws_;
+    mutable std::vector<WaterDraw> terrainWaterDraws_;
+
+    gl::Program terrainProgram_;
+    GLint locTerrainViewProj_ = -1;
+    GLint locTerrainChunkOrigin_ = -1;
+    GLint locTerrainCameraPos_ = -1;
+    GLint locTerrainSkyColor_ = -1;
+    GLint locTerrainSunDir_ = -1;
+    GLint locTerrainSunIntensity_ = -1;
+    GLint locTerrainFogStart_ = -1;
+    GLint locTerrainFogEnd_ = -1;
+    GLint locTerrainWaterLevel_ = -1;
+    GLint locTerrainSnowLevel_ = -1;
+    GLint locTerrainTimeSec_ = -1;
+    GLint locTerrainIsWaterPass_ = -1;
+    GLint locTerrainLightSpace_ = -1;
+    GLint locTerrainShadowsEnabled_ = -1;
+
+    gl::Program shadowTerrainProgram_;
+    GLint locShadowTerrainLightSpace_ = -1;
+    GLint locShadowTerrainChunkOrigin_ = -1;
+
+    gl::VertexArray brushRingVao_;
+    gl::Buffer brushRingVbo_;
+    u32 brushRingVertCount_ = 0;
+
+    struct BuildUnitMesh {
+        gl::VertexArray vao;
+        gl::Buffer vbo;
+        u32 vertexCount = 0;
+    };
+    std::array<BuildUnitMesh, 4> buildMeshes_;
+
+    gl::Program riverProgram_;
+    GLint locRiverViewProj_ = -1;
+    GLint locRiverCameraPos_ = -1;
+    GLint locRiverSkyColor_ = -1;
+    GLint locRiverSunDir_ = -1;
+    GLint locRiverSunIntensity_ = -1;
+    GLint locRiverFogStart_ = -1;
+    GLint locRiverFogEnd_ = -1;
+    GLint locRiverTimeSec_ = -1;
+
+    std::filesystem::path foliageTextureDir_;
+    gl::Texture foliageArray_;
+    gl::Program treeProgram_;
+    GLint locTreeViewProj_ = -1;
+    GLint locTreeTimeSec_ = -1;
+    GLint locTreeCameraPos_ = -1;
+    GLint locTreeSkyColor_ = -1;
+    GLint locTreeSunDir_ = -1;
+    GLint locTreeSunIntensity_ = -1;
+    GLint locTreeFogStart_ = -1;
+    GLint locTreeFogEnd_ = -1;
+    GLint locTreeLightSpace_ = -1;
+    GLint locTreeShadowsEnabled_ = -1;
+    GLint locTreeIsFoliage_ = -1;
+    mutable InstancedTreeMesh branchMesh_;
+    mutable InstancedTreeMesh foliageMesh_;
+    mutable std::vector<BranchInstanceData> branchInstances_;
+    mutable std::vector<FoliageInstanceData> foliageInstances_;
+
+    static constexpr i32 kShadowMapSize = 2048;
+    gl::Program shadowProgram_;
+    GLint locShadowLightSpace_ = -1;
+    GLint locShadowChunkOrigin_ = -1;
+    gl::Program shadowTreeProgram_;
+    GLint locShadowTreeLightSpace_ = -1;
+    GLint locShadowTreeTimeSec_ = -1;
+    GLint locShadowTreeIsFoliage_ = -1;
+    gl::Framebuffer shadowFbo_;
+    gl::Texture shadowDepthTex_;
 
     glm::vec3 skyColor_{0.56f, 0.78f, 0.96f};
 };

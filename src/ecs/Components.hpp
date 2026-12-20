@@ -2,15 +2,18 @@
 
 #include "core/Types.hpp"
 #include "gfx/GlHandle.hpp"
-#include "world/HorizonLod.hpp"
+#include "world/BuildSystem.hpp"
 #include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
+#include "world/RiverSystem.hpp"
+#include "world/TreeSystem.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/vec3.hpp>
 
 #include <array>
 #include <cmath>
+#include <vector>
 
 namespace voxel {
 
@@ -58,16 +61,16 @@ struct Camera {
 };
 
 inline constexpr std::array<BlockId, 10> kHotbarBlocks = {{
-    BlockId::Grass,
-    BlockId::Dirt,
-    BlockId::Stone,
-    BlockId::Sand,
-    BlockId::Wood,
-    BlockId::LampWarm,
-    BlockId::LampBlue,
-    BlockId::LampGreen,
-    BlockId::LampPurple,
-    BlockId::LampRed,
+    BlockId::Air,
+    BlockId::Air,
+    BlockId::Air,
+    BlockId::Air,
+    BlockId::Air,
+    BlockId::Air,
+    BlockId::Air,
+    BlockId::Air,
+    BlockId::Air,
+    BlockId::Air,
 }};
 
 struct PlayerController {
@@ -78,7 +81,7 @@ struct PlayerController {
     f32 flyFastMultiplier = 2.5f;
     f32 mouseSensitivity = 0.12f;
     f32 reachDistance = 6.5f;
-    u32 hotbarIndex = 2; // Default: Stone
+    u32 hotbarIndex = 0;
 
     [[nodiscard]] BlockId selectedBlock() const noexcept {
         return kHotbarBlocks[hotbarIndex % kHotbarBlocks.size()];
@@ -87,6 +90,14 @@ struct PlayerController {
 
 struct ChunkTag {
     ChunkCoord coord{};
+};
+
+/// Tag for an Overworld Valheim-style heightmap chunk entity.
+struct TerrainChunkTag {
+    ColumnCoord coord{};
+    f32 minHeight = 0.0f;
+    f32 maxHeight = 0.0f;
+    std::vector<glm::vec3> springHeads; // World positions of visible riverhead water springs
 };
 
 /// Move-only GPU buffers for one draw (VAO + VBO + EBO).
@@ -108,12 +119,68 @@ struct ChunkGpuMesh {
     [[nodiscard]] bool empty() const noexcept { return opaque.empty() && water.empty(); }
 };
 
-struct LodTileTag {
-    LodCoord coord{};
-    f32 minY = -64.0f;
-    f32 maxY = 256.0f;
+/// Move-only GPU mesh owned by an Overworld heightmap chunk entity.
+struct TerrainChunkGpuMesh {
+    GpuSubMesh terrain;
+    GpuSubMesh water;
+
+    [[nodiscard]] bool empty() const noexcept { return terrain.empty() && water.empty(); }
 };
 
-using LodGpuMesh = GpuSubMesh;
+/// Move-only GPU ribbon mesh for flowing mountain rivers & waterfalls in one 512x512 region.
+struct RiverRegionTag {
+    RegionCoord coord{};
+    glm::vec3 boundsMin{0.0f};
+    glm::vec3 boundsMax{0.0f};
+};
+
+struct RiverGpuMesh {
+    gl::VertexArray vao;
+    gl::Buffer vbo;
+    gl::Buffer ebo;
+    u32 indexCount = 0;
+
+    [[nodiscard]] bool empty() const noexcept { return indexCount == 0; }
+};
+
+struct TreeEntity {
+    u64 key = 0;
+    u64 treeSeed = 0;
+    ColumnCoord column{};
+    TreeSpecies species = TreeSpecies::Oak;
+    glm::vec3 basePos{0.0f};
+    f32 scale = 1.0f;
+    f32 yawRad = 0.0f;
+
+    // Continuous procedural growth state. The skeleton is rebuilt in stages and
+    // cached on the main thread; workers never see this component.
+    f32 growth = 1.0f;
+    f32 growthRate = 0.012f;
+    f32 skeletonGrowth = -1.0f;
+    TreeSkeleton skeleton{};
+
+    i32 hp = 3;
+    i32 maxHp = 3;
+    i32 woodYield = 3;
+    f32 shakeTimer = 0.0f;
+    bool falling = false;
+    f32 fallProgress = 0.0f;
+    glm::vec2 fallDir{1.0f, 0.0f};
+    LightSample light = packLight(0, 0, 0, 15);
+};
+
+struct DroppedItem {
+    BlockId block = BlockId::Wood;
+    i32 amount = 1;
+    glm::vec3 position{0.0f};
+    glm::vec3 velocity{0.0f};
+    f32 bobPhase = 0.0f;
+    f32 ageSec = 0.0f;
+    LightSample light = packLight(0, 0, 0, 15);
+};
+
+struct BuildPieceEntity {
+    BuildPieceData data{};
+};
 
 } // namespace voxel

@@ -32,12 +32,18 @@ struct SurfaceSample {
 struct ColumnMeta {
     ColumnCoord coord{};
     std::array<i16, static_cast<std::size_t>(kChunkArea)> surfaceHeight{};
+    std::array<i16, static_cast<std::size_t>(kChunkArea)> localMinHeight{};
     std::array<f32, static_cast<std::size_t>(kChunkArea)> slope{};
     std::array<f32, static_cast<std::size_t>(kChunkArea)> overhangStrength{};
+    std::array<f32, static_cast<std::size_t>(kChunkArea)> temperature{};
     std::array<BiomeId, static_cast<std::size_t>(kChunkArea)> biome{};
+    std::array<u8, static_cast<std::size_t>(kChunkArea)> halfStep{};
     i16 minSurfaceHeight = 0;
     i16 maxSurfaceHeight = 0;
     i16 maxPossibleSolidY = 0;
+    i16 skirtMinY = 0;       // Minimum surface height across column + 1-block neighbor border
+    i16 shellMinChunkY = 0;  // Lowest chunk Y needed for watertight surface shell / mine band
+    i16 shellMaxChunkY = 0;  // Highest chunk Y needed for surface shell / mine band
 
     [[nodiscard]] static constexpr std::size_t index(i32 lx, i32 lz) noexcept {
         return static_cast<std::size_t>(lx + lz * kChunkSize);
@@ -55,23 +61,32 @@ struct ColumnMeta {
         return overhangStrength[index(lx, lz)];
     }
 
+    [[nodiscard]] f32 temperatureAt(i32 lx, i32 lz) const noexcept {
+        return temperature[index(lx, lz)];
+    }
+
     [[nodiscard]] BiomeId biomeAt(i32 lx, i32 lz) const noexcept {
         return biome[index(lx, lz)];
     }
 };
 
 struct TerrainConfig {
+    WorldLayerType layerType = WorldLayerType::Overworld;
     i32 seed = 1337;
-    i32 minChunkY = -8;
+    i32 mineFloor = 1;
+    i32 crustDepth = 6; // Diggable surface depth on Overworld before hitting Bedrock
+    i32 minChunkY = -2;
     i32 maxChunkY = 14;
     i32 waterLevel = 8;
     i32 snowLevel = 105;
-    f32 continentFreq = 0.0018f;
-    f32 ridgeFreq = 0.0046f;
-    f32 warpAmp = 42.0f;
-    f32 mountainScale = 1.0f;
-    f32 overhangScale = 1.0f;
-    f32 caveDensity = 0.013f;
+    f32 continentFreq = 0.0014f; // Wider continents & RimWorld colony basins
+    f32 ridgeFreq = 0.0042f;
+    f32 warpAmp = 44.0f;
+    f32 mountainScale = 0.70f;
+    f32 overhangScale = 0.85f;
+    f32 caveDensity = 0.028f; // Used by Mine Layer (Overworld is heightmap)
+    i32 riverCount = 3;       // Mountain rivers per 512x512 region (0..8)
+    f32 riverWidthScale = 1.0f; // Channel width multiplier (0.50..2.20)
 };
 
 /// Immutable, thread-safe 3D voxel terrain generator powered by FastNoiseLite.
@@ -86,8 +101,8 @@ public:
     /// Samples macro surface height & biome at world (wx, wz). Thread-safe.
     [[nodiscard]] SurfaceSample sampleSurface(f32 wx, f32 wz) const noexcept;
 
-    /// Samples macro surface height, finite-diff slope, and top block ID for Distant LOD.
-    [[nodiscard]] BlockId sampleLodSurfaceBlock(
+    /// Samples macro surface height, finite-diff slope, and top block ID at world (wx, wz).
+    [[nodiscard]] BlockId sampleSurfaceBlock(
         f32 wx,
         f32 wz,
         f32& outHeight,
@@ -120,6 +135,8 @@ private:
     FastNoiseLite caveCheeseNoise_{};
     FastNoiseLite caveSpaghettiA_{};
     FastNoiseLite caveSpaghettiB_{};
+    FastNoiseLite oreCopperNoise_{};
+    FastNoiseLite oreIronNoise_{};
 };
 
 } // namespace voxel

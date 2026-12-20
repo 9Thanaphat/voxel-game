@@ -2,13 +2,16 @@
 #include "ecs/Components.hpp"
 #include "gfx/DebugCallback.hpp"
 #include "world/MobSystem.hpp"
+#include "world/RegionMeta.hpp"
 #include "world/Physics.hpp"
+#include "world/SmoothTerrain.hpp"
 
 #include <glad/gl.h>
 #include <glm/glm.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
@@ -20,22 +23,22 @@ namespace {
 
 [[nodiscard]] DaylightState daylightForPreset(i32 preset) noexcept {
     switch (preset % 3) {
-        case 1: // Sunset
+        case 1: // Sunset (Among Trees coral-peach & deep indigo)
             return DaylightState{
-                glm::vec3{0.78f, 0.44f, 0.34f},
-                glm::normalize(glm::vec3{0.92f, 0.22f, 0.30f}),
-                0.55f,
+                glm::vec3{0.26f, 0.56f, 0.68f},
+                glm::normalize(glm::vec3{0.92f, 0.18f, 0.34f}),
+                0.78f,
             };
-        case 2: // Night
+        case 2: // Night (Moonlit teal-indigo)
             return DaylightState{
-                glm::vec3{0.05f, 0.07f, 0.14f},
-                glm::normalize(glm::vec3{-0.35f, 0.70f, -0.45f}),
-                0.10f,
+                glm::vec3{0.04f, 0.09f, 0.18f},
+                glm::normalize(glm::vec3{-0.35f, 0.65f, -0.45f}),
+                0.14f,
             };
-        default: // Day
+        default: // Day (Among Trees misty cyan horizon + warm golden sun)
             return DaylightState{
-                glm::vec3{0.56f, 0.78f, 0.96f},
-                glm::normalize(glm::vec3{0.55f, 0.80f, 0.35f}),
+                glm::vec3{0.34f, 0.72f, 0.84f},
+                glm::normalize(glm::vec3{0.76f, 0.42f, 0.48f}),
                 1.00f,
             };
     }
@@ -71,6 +74,71 @@ namespace {
 #endif
 
     throw std::runtime_error("Could not locate assets/shaders/voxel.vert");
+}
+
+[[nodiscard]] std::filesystem::path resolveTextureDir() {
+    const std::filesystem::path localDir = std::filesystem::current_path() / "assets" / "textures";
+    if (std::filesystem::is_directory(localDir)) {
+        return localDir;
+    }
+
+    if (const char* basePath = SDL_GetBasePath()) {
+        const std::filesystem::path exeDir =
+            std::filesystem::path(basePath) / "assets" / "textures";
+        if (std::filesystem::is_directory(exeDir)) {
+            return exeDir;
+        }
+    }
+
+#ifdef VOXEL_ASSETS_DIR
+    const std::filesystem::path sourceDir = std::filesystem::path(VOXEL_ASSETS_DIR) / "textures";
+    if (std::filesystem::is_directory(sourceDir)) {
+        return sourceDir;
+    }
+#endif
+
+    // Renderer creates the editable mock PNGs here on first launch.
+    return localDir;
+}
+
+/// Rebuilds the cached CPU skeleton when continuous growth crossed a small
+/// threshold. The renderer only reads the cache; no OpenGL is involved here.
+void refreshTreeGrowth(TreeEntity& tree, bool force = false) {
+    const f32 g = clampTreeGrowth(tree.growth);
+    if (!force && tree.skeletonGrowth >= 0.0f &&
+        std::abs(g - tree.skeletonGrowth) < 0.006f) {
+        return;
+    }
+
+    tree.skeleton = buildDynamicTreeSkeleton(
+        tree.species,
+        static_cast<u32>(tree.treeSeed),
+        g,
+        tree.scale);
+    tree.skeletonGrowth = g;
+
+    const i32 oldMaxHp = tree.maxHp;
+    tree.maxHp = treeMaxHpForGrowth(tree.species, g);
+    tree.hp = std::clamp(tree.hp + std::max(0, tree.maxHp - oldMaxHp), 1, tree.maxHp);
+    tree.woodYield = treeWoodYieldForGrowth(tree.species, g, tree.scale);
+}
+
+[[nodiscard]] f32 growthRateForSeed(u64 seed) noexcept {
+    return 0.008f + static_cast<f32>(seed % 1000U) * 0.000012f;
+}
+
+[[nodiscard]] TreePlacement placementFromTree(const TreeEntity& tree) noexcept {
+    TreePlacement p{};
+    p.key = tree.key;
+    p.treeSeed = tree.treeSeed;
+    p.species = tree.species;
+    p.basePos = tree.basePos;
+    p.scale = tree.scale;
+    p.yawRad = tree.yawRad;
+    p.initialGrowth = clampTreeGrowth(tree.growth);
+    p.maxHp = tree.maxHp;
+    p.woodYield = tree.woodYield;
+    return p;
 }
 
 [[nodiscard]] SdlSession initSdlWithGlAttributes() {
@@ -131,9 +199,8 @@ App::App(const AppConfig& config)
         GLAD_VERSION_MAJOR(glVersion),
         GLAD_VERSION_MINOR(glVersion));
 
-    renderer_ = std::make_unique<Renderer>(resolveShaderDir());
+    renderer_ = std::make_unique<Renderer>(resolveShaderDir(), resolveTextureDir());
     world_ = std::make_unique<World>(config_.world);
-    showHorizonLod_ = config_.world.enableHorizonLod;
     {
         TerrainConfig initialDraft = config_.world.terrain;
         initialDraft.seed = config_.world.seed;
@@ -173,18 +240,17 @@ App::App(const AppConfig& config)
     registry_.emplace<Camera>(playerEntity_);
 
     std::printf(
-        "World streaming ready: seed=%d, radius=(%dH, %dV, lod=%s), workers=%u, spawn=(%d, %.1f, %d)\n",
+        "World streaming ready: seed=%d, radius=(%dH, %dV), workers=%u, spawn=(%d, %.1f, %d)\n",
         config_.world.seed,
         config_.world.horizontalRadius,
         config_.world.verticalRadius,
-        showHorizonLod_ ? "ON" : "OFF",
         world_->workerCount(),
         spawnX,
         static_cast<f64>(spawnY),
         spawnZ);
 
     chat_.addMessage(
-        "Press Enter or / to chat. Press G for World Gen sliders.",
+        "C: Craft Build | 1-4: Floor/Wall/Ramp/Roof | R: Rot | X: Demolish | 5-7: Brush | G: World Gen",
         glm::vec3{0.55f, 0.88f, 1.0f},
         0.0);
 
@@ -210,7 +276,74 @@ void App::setMouseCaptured(bool captured) noexcept {
     SDL_SetWindowRelativeMouseMode(window_.get(), captured);
 }
 
+bool App::tryChopTargetedTree() {
+    if (activeLayer_.type != WorldLayerType::Overworld) {
+        return false;
+    }
+
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    const glm::vec3 rayOrigin = transform.position;
+    const glm::vec3 rayDir = transform.forward();
+
+    f32 bestDist = ctrl.reachDistance;
+    if (world_->isHeightmapMode()) {
+        if (terrainHit_.has_value()) {
+            bestDist = std::min(bestDist, terrainHit_->distance + 0.25f);
+        }
+    } else if (targetedHit_.has_value()) {
+        const glm::vec3 blockCenter{
+            static_cast<f32>(targetedHit_->x) + 0.5f,
+            static_cast<f32>(targetedHit_->y) + 0.5f,
+            static_cast<f32>(targetedHit_->z) + 0.5f,
+        };
+        bestDist = std::min(bestDist, glm::length(blockCenter - rayOrigin) + 0.35f);
+    }
+
+    entt::entity hitEntity{entt::null};
+    auto treeView = registry_.view<TreeEntity>();
+    for (const auto [e, tree] : treeView.each()) {
+        if (tree.falling) {
+            continue;
+        }
+        if (const auto hit = raycastTreeTrunk(
+                rayOrigin,
+                rayDir,
+                bestDist,
+                tree.basePos,
+                tree.skeleton.trunkColliderRadius,
+                tree.skeleton.trunkColliderHeight)) {
+            bestDist = hit->distance;
+            hitEntity = e;
+        }
+    }
+
+    if (hitEntity == entt::null) {
+        return false;
+    }
+
+    TreeEntity& tree = registry_.get<TreeEntity>(hitEntity);
+    --tree.hp;
+    tree.shakeTimer = 0.22f;
+    breakCooldown_ = 0.28f;
+
+    if (tree.hp <= 0) {
+        tree.falling = true;
+        tree.fallProgress = 0.0f;
+        glm::vec2 dir{tree.basePos.x - rayOrigin.x, tree.basePos.z - rayOrigin.z};
+        const f32 len = glm::length(dir);
+        tree.fallDir = (len > 1e-4f) ? (dir / len) : glm::vec2{1.0f, 0.0f};
+        choppedTreeKeys_.insert(tree.key);
+        pendingTreeRegrowth_.push_back(
+            PendingTreeRegrowth{tree.key, tree.column, placementFromTree(tree), 14.0f});
+    }
+    return true;
+}
+
 void App::tryBreakBlock() {
+    if (tryChopTargetedTree()) {
+        return;
+    }
     if (!targetedHit_.has_value()) {
         return;
     }
@@ -279,6 +412,9 @@ void App::toggleWorldGenUi() {
         }
     } else {
         mapOpen_ = false;
+        if (craftUi_.isOpen()) {
+            craftUi_.setOpen(false);
+        }
         restoreMouseAfterGenUi_ = mouseCaptured_;
         if (mouseCaptured_) {
             setMouseCaptured(false);
@@ -287,20 +423,152 @@ void App::toggleWorldGenUi() {
     }
 }
 
+void App::toggleCraftUi() {
+    if (craftUi_.isOpen()) {
+        craftUi_.setOpen(false);
+        if (restoreMouseAfterCraft_) {
+            setMouseCaptured(true);
+        }
+    } else {
+        mapOpen_ = false;
+        if (worldGenUi_.isOpen()) {
+            worldGenUi_.setOpen(false);
+        }
+        restoreMouseAfterCraft_ = mouseCaptured_;
+        if (mouseCaptured_) {
+            setMouseCaptured(false);
+        }
+        craftUi_.setOpen(true);
+    }
+}
+
+void App::clearBuildPieces() {
+    for (const entt::entity e : registry_.view<BuildPieceEntity>()) {
+        registry_.destroy(e);
+    }
+    buildPieces_.clear();
+    buildPieceEntities_.clear();
+    buildPreview_.reset();
+}
+
+void App::tryPlaceBuildPiece() {
+    if (!world_->isHeightmapMode() || !buildPreview_.has_value()) {
+        return;
+    }
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    if (ctrl.hotbarIndex >= 4U) {
+        return;
+    }
+    const i32 owned = buildPieceCounts_[ctrl.hotbarIndex];
+    if (owned <= 0) {
+        chat_.addMessage(
+            "Out of pieces! Press C to craft from Wood.",
+            glm::vec3{1.0f, 0.62f, 0.42f},
+            elapsedSec_);
+        placeCooldown_ = 0.28f;
+        return;
+    }
+    if (!buildPreview_->valid) {
+        return;
+    }
+
+    const BuildPieceData piece = buildPreview_->piece;
+    const entt::entity e = registry_.create();
+    registry_.emplace<BuildPieceEntity>(e, BuildPieceEntity{piece});
+    buildPieces_.emplace(piece.key, piece);
+    buildPieceEntities_.emplace(piece.key, e);
+    --buildPieceCounts_[ctrl.hotbarIndex];
+    placeCooldown_ = 0.20f;
+}
+
+void App::tryDemolishBuildPiece() {
+    if (!world_->isHeightmapMode() || buildPieces_.empty()) {
+        return;
+    }
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const auto hitKey = raycastBuildPieces(
+        transform.position, transform.forward(), 14.0f, buildPieces_);
+    if (!hitKey.has_value()) {
+        return;
+    }
+
+    auto it = buildPieces_.find(*hitKey);
+    if (it == buildPieces_.end()) {
+        return;
+    }
+    i32 refunded = it->second.woodCost;
+    i32 collapsedCount = 0;
+
+    if (auto eIt = buildPieceEntities_.find(*hitKey); eIt != buildPieceEntities_.end()) {
+        registry_.destroy(eIt->second);
+        buildPieceEntities_.erase(eIt);
+    }
+    buildPieces_.erase(it);
+
+    // Fortnite-style structural collapse BFS: any pieces no longer connected to terrain fall & refund wood!
+    const std::vector<BuildCellKey> unsupported = findUnsupportedPieces(
+        buildPieces_,
+        [this](f32 wx, f32 wz) noexcept {
+            return world_->sampleHeightmapY(wx, wz);
+        });
+    for (const BuildCellKey& uKey : unsupported) {
+        if (auto uIt = buildPieces_.find(uKey); uIt != buildPieces_.end()) {
+            refunded += uIt->second.woodCost;
+            buildPieces_.erase(uIt);
+            ++collapsedCount;
+        }
+        if (auto eIt = buildPieceEntities_.find(uKey); eIt != buildPieceEntities_.end()) {
+            registry_.destroy(eIt->second);
+            buildPieceEntities_.erase(eIt);
+        }
+    }
+
+    woodCount_ += refunded;
+    breakCooldown_ = 0.22f;
+
+    char buf[128]{};
+    if (collapsedCount > 0) {
+        std::snprintf(
+            buf, sizeof(buf),
+            "Demolished! %d unsupported piece(s) collapsed (+%d Wood, Total: %d)",
+            collapsedCount, refunded, woodCount_);
+    } else {
+        std::snprintf(
+            buf, sizeof(buf),
+            "Demolished (+%d Wood, Total: %d)", refunded, woodCount_);
+    }
+    chat_.addMessage(buf, glm::vec3{1.0f, 0.86f, 0.45f}, elapsedSec_);
+}
+
 void App::regenerateWorld(const TerrainConfig& newTerrain) {
     config_.world.seed = newTerrain.seed;
     config_.world.terrain = newTerrain;
+    config_.world.layer = WorldLayerId{WorldLayerType::Overworld, 0, 0};
+    activeLayer_ = config_.world.layer;
 
     // 1. Stop & join all worker threads first before releasing GPU entities
     world_.reset();
 
-    // 2. Destroy old Chunk & Horizon LOD GPU resources while GL context is alive
+    // 2. Destroy old Chunk, TerrainChunk & Tree GPU/ECS resources while GL context is alive
     for (const entt::entity e : registry_.view<ChunkTag>()) {
         registry_.destroy(e);
     }
-    for (const entt::entity e : registry_.view<LodTileTag>()) {
+    for (const entt::entity e : registry_.view<TerrainChunkTag>()) {
         registry_.destroy(e);
     }
+    for (const entt::entity e : registry_.view<RiverRegionTag>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<TreeEntity>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<DroppedItem>()) {
+        registry_.destroy(e);
+    }
+    clearBuildPieces();
+    spawnedTreeColumns_.clear();
+    choppedTreeKeys_.clear();
+    pendingTreeRegrowth_.clear();
 
     // 3. Spin up fresh World with updated TerrainConfig
     world_ = std::make_unique<World>(config_.world);
@@ -333,6 +601,110 @@ void App::regenerateWorld(const TerrainConfig& newTerrain) {
             mob.body.velocity = glm::vec3{0.0f};
             mob.body.onGround = false;
         }
+    }
+}
+
+void App::switchWorldLayer(WorldLayerId targetLayer, const glm::vec3& spawnPos) {
+    activeLayer_ = targetLayer;
+    WorldConfig layerCfg = config_.world;
+    layerCfg.layer = targetLayer;
+
+    // 1. Stop & join all worker threads first before releasing GPU entities
+    world_.reset();
+
+    // 2. Destroy old Chunk, TerrainChunk, Mob, Tree & Drop GPU/ECS resources while GL context is alive
+    for (const entt::entity e : registry_.view<ChunkTag>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<TerrainChunkTag>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<RiverRegionTag>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<MobBody>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<TreeEntity>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<DroppedItem>()) {
+        registry_.destroy(e);
+    }
+    clearBuildPieces();
+    spawnedTreeColumns_.clear();
+    choppedTreeKeys_.clear();
+    pendingTreeRegrowth_.clear();
+
+    // 3. Spin up fresh World for the target layer (Overworld or Mine)
+    world_ = std::make_unique<World>(layerCfg);
+    mapDirty_ = true;
+
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    auto& transform = registry_.get<Transform>(playerEntity_);
+    ctrl.body.position = spawnPos;
+    ctrl.body.velocity = glm::vec3{0.0f};
+    ctrl.body.onGround = false;
+    transform.position = ctrl.body.eyePosition();
+
+    if (targetLayer.type == WorldLayerType::Mine) {
+        char buf[128]{};
+        std::snprintf(
+            buf,
+            sizeof(buf),
+            "Entered Underground Mine (Floor %d). Press E on Mine Shaft to return to Overworld.",
+            targetLayer.floor);
+        chat_.addMessage(buf, glm::vec3{1.0f, 0.85f, 0.40f}, elapsedSec_);
+    } else {
+        chat_.addMessage(
+            "Returned to Overworld.",
+            glm::vec3{0.55f, 0.95f, 0.65f},
+            elapsedSec_);
+    }
+}
+
+void App::tryInteractTargetedBlock() {
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    if (world_->isHeightmapMode()) {
+        // In Valheim-style Overworld, pressing E while aiming at the ground (or holding MineShaft slot) enters the Voxel Mine!
+        if (terrainHit_.has_value() || ctrl.selectedBlock() == BlockId::MineShaft) {
+            overworldReturnPos_ = ctrl.body.position + glm::vec3{0.0f, 1.0f, 0.0f};
+            const i32 shaftX = terrainHit_.has_value()
+                ? static_cast<i32>(std::floor(terrainHit_->point.x))
+                : static_cast<i32>(std::floor(ctrl.body.position.x));
+            const i32 shaftZ = terrainHit_.has_value()
+                ? static_cast<i32>(std::floor(terrainHit_->point.z))
+                : static_cast<i32>(std::floor(ctrl.body.position.z));
+            const i32 shaftId = static_cast<i32>(
+                (static_cast<u32>(shaftX) * 73856093U) ^
+                (static_cast<u32>(shaftZ) * 83492791U));
+            switchWorldLayer(
+                WorldLayerId{WorldLayerType::Mine, shaftId & 0xFFFF, 1},
+                glm::vec3{2.5f, 20.1f, 0.5f});
+        }
+        return;
+    }
+
+    if (!targetedHit_.has_value()) {
+        return;
+    }
+    const BlockId hitBlock = world_->getBlock(targetedHit_->x, targetedHit_->y, targetedHit_->z);
+    if (baseBlock(hitBlock) != BlockId::MineShaft) {
+        return;
+    }
+
+    if (activeLayer_.type == WorldLayerType::Overworld) {
+        overworldReturnPos_ = ctrl.body.position + glm::vec3{0.0f, 0.5f, 0.0f};
+        const i32 shaftId = static_cast<i32>(
+            (static_cast<u32>(targetedHit_->x) * 73856093U) ^
+            (static_cast<u32>(targetedHit_->z) * 83492791U));
+        switchWorldLayer(
+            WorldLayerId{WorldLayerType::Mine, shaftId & 0xFFFF, 1},
+            glm::vec3{2.5f, 20.1f, 0.5f});
+    } else {
+        switchWorldLayer(
+            WorldLayerId{WorldLayerType::Overworld, 0, 0},
+            overworldReturnPos_);
     }
 }
 
@@ -369,6 +741,8 @@ CommandCallbacks App::makeCommandCallbacks() {
             spawnCubeMob(pos);
         }
     };
+    cb.growTrees = [this](f32 amount) { growTreesBy(amount); };
+    cb.reloadTextures = [this]() { reloadFoliageTextures(); };
     return cb;
 }
 
@@ -399,8 +773,26 @@ void App::spawnCubeMob(const glm::vec3& feetPos) {
 }
 
 void App::updateMobs(f32 dt) {
+    const bool heightmapMode = world_->isHeightmapMode();
     const auto view = registry_.view<MobBody, WanderAi, MobVisual>();
     for (const auto [entity, mob, ai, vis] : view.each()) {
+        if (heightmapMode) {
+            if (!world_->isHeightmapLoaded(mob.body.position.x, mob.body.position.z)) {
+                mob.body.velocity = glm::vec3{0.0f};
+                continue;
+            }
+            stepMobAiAndPhysicsHeightmap(
+                mob,
+                ai,
+                dt,
+                [this](f32 wx, f32 wz) noexcept {
+                    return world_->sampleHeightmapY(wx, wz);
+                },
+                world_->waterLevelY());
+            vis.light = packLight(0, 0, 0, 15);
+            continue;
+        }
+
         const ChunkCoord feetChunk = worldToChunkCoord(
             mob.body.position.x,
             mob.body.position.y - 0.1f,
@@ -471,12 +863,46 @@ void App::processEvents() {
                     }
                     break;
                 }
+                if (craftUi_.isOpen()) {
+                    if (event.button.button == SDL_BUTTON_LEFT) {
+                        bool closeClicked = false;
+                        const auto crafted = craftUi_.onMouseDown(
+                            event.button.x, event.button.y,
+                            viewportWidth_, viewportHeight_,
+                            woodCount_, buildPieceCounts_, closeClicked);
+                        if (closeClicked) {
+                            toggleCraftUi();
+                        } else if (crafted.has_value()) {
+                            const i32 cost = buildPieceWoodCost(*crafted);
+                            if (woodCount_ >= cost) {
+                                woodCount_ -= cost;
+                                const auto idx = static_cast<std::size_t>(*crafted);
+                                ++buildPieceCounts_[idx];
+                                char buf[96]{};
+                                std::snprintf(
+                                    buf, sizeof(buf), "Crafted 1x %s (Owned: %d, Wood: %d)",
+                                    buildPieceName(*crafted), buildPieceCounts_[idx], woodCount_);
+                                chat_.addMessage(buf, glm::vec3{0.58f, 0.96f, 0.68f}, elapsedSec_);
+                            }
+                        }
+                    }
+                    break;
+                }
                 if (!mouseCaptured_) {
                     if (event.button.button == SDL_BUTTON_LEFT) {
                         setMouseCaptured(true);
                     }
                 } else {
-                    if (event.button.button == SDL_BUTTON_LEFT) {
+                    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+                    if (world_->isHeightmapMode() && ctrl.hotbarIndex < 4U) {
+                        if (event.button.button == SDL_BUTTON_LEFT) {
+                            leftMouseHeld_ = true;
+                            tryPlaceBuildPiece();
+                        } else if (event.button.button == SDL_BUTTON_RIGHT) {
+                            rightMouseHeld_ = true;
+                            tryDemolishBuildPiece();
+                        }
+                    } else if (event.button.button == SDL_BUTTON_LEFT) {
                         leftMouseHeld_ = true;
                         tryBreakBlock();
                     } else if (event.button.button == SDL_BUTTON_RIGHT) {
@@ -528,6 +954,10 @@ void App::processEvents() {
                 if (worldGenUi_.isOpen()) {
                     worldGenUi_.onMouseMove(
                         event.motion.x, event.motion.y, viewportWidth_, viewportHeight_);
+                } else if (craftUi_.isOpen()) {
+                    craftUi_.onMouseMove(
+                        event.motion.x, event.motion.y, viewportWidth_, viewportHeight_,
+                        woodCount_, buildPieceCounts_);
                 } else if (mouseCaptured_) {
                     auto& transform = registry_.get<Transform>(playerEntity_);
                     const auto& controller = registry_.get<PlayerController>(playerEntity_);
@@ -561,7 +991,9 @@ void App::processEvents() {
                     break;
                 }
                 if (sc == SDL_SCANCODE_ESCAPE) {
-                    if (worldGenUi_.isOpen()) {
+                    if (craftUi_.isOpen()) {
+                        toggleCraftUi();
+                    } else if (worldGenUi_.isOpen()) {
                         toggleWorldGenUi();
                     } else if (mapOpen_) {
                         mapOpen_ = false;
@@ -570,6 +1002,14 @@ void App::processEvents() {
                     } else {
                         running_ = false;
                     }
+                } else if (sc == SDL_SCANCODE_C) {
+                    toggleCraftUi();
+                } else if (sc == SDL_SCANCODE_R) {
+                    buildRotOffset_ = static_cast<u8>((buildRotOffset_ + 1U) & 3U);
+                } else if (sc == SDL_SCANCODE_X) {
+                    tryDemolishBuildPiece();
+                } else if (sc == SDL_SCANCODE_E) {
+                    tryInteractTargetedBlock();
                 } else if (sc == SDL_SCANCODE_G) {
                     toggleWorldGenUi();
                 } else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
@@ -592,8 +1032,12 @@ void App::processEvents() {
                     ctrl.body.onGround = false;
                 } else if (sc == SDL_SCANCODE_F3) {
                     showMobPaths_ = !showMobPaths_;
-                } else if (sc == SDL_SCANCODE_F4) {
-                    showHorizonLod_ = !showHorizonLod_;
+                } else if (sc == SDL_SCANCODE_F5) {
+                    reloadFoliageTextures();
+                    chat_.addMessage(
+                        "Foliage textures reloaded from assets/textures",
+                        glm::vec3{0.52f, 0.96f, 0.58f},
+                        elapsedSec_);
                 } else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) {
                     auto& ctrl = registry_.get<PlayerController>(playerEntity_);
                     ctrl.hotbarIndex = static_cast<u32>(sc - SDL_SCANCODE_1);
@@ -615,7 +1059,7 @@ void App::update(f32 dt) {
     auto& transform = registry_.get<Transform>(playerEntity_);
     auto& ctrl = registry_.get<PlayerController>(playerEntity_);
 
-    const bool allowInput = !chat_.isOpen() && !worldGenUi_.isOpen();
+    const bool allowInput = !chat_.isOpen() && !worldGenUi_.isOpen() && !craftUi_.isOpen();
 
     if (ctrl.flyMode) {
         if (allowInput) {
@@ -641,18 +1085,13 @@ void App::update(f32 dt) {
             }
         }
     } else {
-        // Freeze physics until chunks around the player's feet have streamed in
-        const ChunkCoord feetChunk = worldToChunkCoord(
-            ctrl.body.position.x,
-            ctrl.body.position.y - 0.1f,
-            ctrl.body.position.z);
-        const ChunkCoord bodyChunk = worldToChunkCoord(
-            ctrl.body.position.x,
-            ctrl.body.position.y + 0.5f,
-            ctrl.body.position.z);
-
-        const bool terrainReady =
-            world_->isChunkLoaded(feetChunk) && world_->isChunkLoaded(bodyChunk);
+        const bool heightmapMode = world_->isHeightmapMode();
+        const bool terrainReady = heightmapMode
+            ? world_->isHeightmapLoaded(ctrl.body.position.x, ctrl.body.position.z)
+            : (world_->isChunkLoaded(worldToChunkCoord(
+                   ctrl.body.position.x, ctrl.body.position.y - 0.1f, ctrl.body.position.z)) &&
+               world_->isChunkLoaded(worldToChunkCoord(
+                   ctrl.body.position.x, ctrl.body.position.y + 0.5f, ctrl.body.position.z)));
 
         if (terrainReady) {
             MoveInput moveInput{};
@@ -676,28 +1115,402 @@ void App::update(f32 dt) {
                 moveInput.sprint = keys[SDL_SCANCODE_LCTRL];
             }
 
-            stepPlayerPhysics(
-                ctrl.body,
-                moveInput,
-                dt,
-                [this](i32 wx, i32 wy, i32 wz) noexcept {
-                    return world_->getBlock(wx, wy, wz);
-                },
-                ctrl.physics);
+            if (heightmapMode) {
+                const glm::vec3 prevPos = ctrl.body.position;
+                stepPlayerPhysicsHeightmap(
+                    ctrl.body,
+                    moveInput,
+                    dt,
+                    [this, prevY = prevPos.y](f32 wx, f32 wz) noexcept -> std::optional<f32> {
+                        const auto hmY = world_->sampleHeightmapY(wx, wz);
+                        const auto buildY = sampleBuildSupportY(wx, prevY, wz, buildPieces_);
+                        if (hmY.has_value() && buildY.has_value()) {
+                            return std::max(*hmY, *buildY);
+                        }
+                        return buildY.has_value() ? buildY : hmY;
+                    },
+                    world_->waterLevelY(),
+                    ctrl.physics);
+
+                if (!buildPieces_.empty() &&
+                    collidesWithBuildWalls(
+                        ctrl.body.position.x,
+                        ctrl.body.position.y,
+                        ctrl.body.position.z,
+                        ctrl.body.halfWidth,
+                        ctrl.body.height,
+                        buildPieces_)) {
+                    // Slide along X or Z axis independently against solid build walls
+                    const bool blockX = collidesWithBuildWalls(
+                        ctrl.body.position.x,
+                        ctrl.body.position.y,
+                        prevPos.z,
+                        ctrl.body.halfWidth,
+                        ctrl.body.height,
+                        buildPieces_);
+                    const bool blockZ = collidesWithBuildWalls(
+                        prevPos.x,
+                        ctrl.body.position.y,
+                        ctrl.body.position.z,
+                        ctrl.body.halfWidth,
+                        ctrl.body.height,
+                        buildPieces_);
+                    if (blockX) {
+                        ctrl.body.position.x = prevPos.x;
+                        ctrl.body.velocity.x = 0.0f;
+                    }
+                    if (blockZ) {
+                        ctrl.body.position.z = prevPos.z;
+                        ctrl.body.velocity.z = 0.0f;
+                    }
+                    if (!blockX && !blockZ) {
+                        ctrl.body.position.x = prevPos.x;
+                        ctrl.body.position.z = prevPos.z;
+                        ctrl.body.velocity.x = 0.0f;
+                        ctrl.body.velocity.z = 0.0f;
+                    }
+                }
+            } else {
+                stepPlayerPhysics(
+                    ctrl.body,
+                    moveInput,
+                    dt,
+                    [this](i32 wx, i32 wy, i32 wz) noexcept {
+                        return world_->getBlock(wx, wy, wz);
+                    },
+                    ctrl.physics);
+            }
         } else {
             ctrl.body.velocity = glm::vec3{0.0f};
         }
     }
 
     transform.position = ctrl.body.eyePosition();
+    syncTreesWithWorld();
+    updateTrees(dt);
+    updateDroppedItems(dt);
     updateMobs(dt);
     handleBlockEditing(dt);
+}
+
+void App::syncTreesWithWorld() {
+    if (activeLayer_.type != WorldLayerType::Overworld) {
+        return;
+    }
+
+    const auto& loadedCols = world_->columns();
+
+    // Remove trees belonging to unloaded columns
+    std::vector<entt::entity> toDestroy;
+    auto view = registry_.view<const TreeEntity>();
+    for (const auto [e, tree] : view.each()) {
+        if (!loadedCols.contains(tree.column)) {
+            toDestroy.push_back(e);
+        }
+    }
+    for (const entt::entity e : toDestroy) {
+        registry_.destroy(e);
+    }
+
+    for (auto it = spawnedTreeColumns_.begin(); it != spawnedTreeColumns_.end();) {
+        if (!loadedCols.contains(*it)) {
+            it = spawnedTreeColumns_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Spawn deterministic trees for newly loaded Overworld columns
+    const i32 seed = config_.world.seed;
+    const i32 waterLvl = world_->waterLevel();
+    const i32 snowLvl = world_->snowLevel();
+    for (const auto& [colCoord, colMeta] : loadedCols) {
+        if (spawnedTreeColumns_.contains(colCoord)) {
+            continue;
+        }
+        if (world_->isHeightmapMode() &&
+            !world_->isHeightmapLoaded(
+                static_cast<f32>(colCoord.x * kChunkSize + 8),
+                static_cast<f32>(colCoord.z * kChunkSize + 8))) {
+            continue;
+        }
+        spawnedTreeColumns_.insert(colCoord);
+
+        const std::vector<TreePlacement> placements =
+            generateColumnTrees(seed, *colMeta, waterLvl, snowLvl);
+        for (TreePlacement p : placements) {
+            if (choppedTreeKeys_.contains(p.key)) {
+                continue;
+            }
+            if (world_->isHeightmapMode()) {
+                if (world_->isInRiverChannel(p.basePos.x, p.basePos.z)) {
+                    continue; // Never spawn trees inside flowing mountain rivers
+                }
+                if (const auto h = world_->sampleHeightmapY(p.basePos.x, p.basePos.z);
+                    h.has_value()) {
+                    // Seat roots slightly below the heightmap surface so slopes never show floating trunks
+                    p.basePos.y = *h - 0.14f;
+                }
+            }
+            spawnTreeEntity(p, colCoord, p.initialGrowth);
+        }
+    }
+
+    // Sapling regrowth is delayed after chopping and survives column unloads.
+    for (auto it = pendingTreeRegrowth_.begin(); it != pendingTreeRegrowth_.end();) {
+        if (it->timerSec > 0.0f || !loadedCols.contains(it->column)) {
+            ++it;
+            continue;
+        }
+        spawnTreeEntity(it->placement, it->column, 0.15f);
+        choppedTreeKeys_.erase(it->key);
+        it = pendingTreeRegrowth_.erase(it);
+    }
+}
+
+void App::spawnTreeEntity(
+    const TreePlacement& placement,
+    const ColumnCoord& column,
+    f32 growth) {
+    const entt::entity e = registry_.create();
+    TreeEntity tree{};
+    tree.key = placement.key;
+    tree.treeSeed = placement.treeSeed;
+    tree.column = column;
+    tree.species = placement.species;
+    tree.basePos = placement.basePos;
+    tree.scale = placement.scale;
+    tree.yawRad = placement.yawRad;
+    tree.growth = clampTreeGrowth(growth);
+    tree.growthRate = growthRateForSeed(placement.treeSeed);
+    tree.hp = placement.maxHp;
+    tree.maxHp = placement.maxHp;
+    tree.woodYield = placement.woodYield;
+    tree.light = packLight(0, 0, 0, 15);
+    refreshTreeGrowth(tree, true);
+    registry_.emplace<TreeEntity>(e, tree);
+}
+
+void App::spawnWoodDrops(const glm::vec3& basePos, const glm::vec2& fallDir, i32 count) {
+    for (i32 i = 0; i < count; ++i) {
+        const f32 along = 1.2f + static_cast<f32>(i) * 1.15f;
+        const f32 sideJitter = (static_cast<f32>(i % 2) - 0.5f) * 0.65f;
+        const glm::vec3 spawnPos{
+            basePos.x + fallDir.x * along - fallDir.y * sideJitter,
+            basePos.y + 0.9f,
+            basePos.z + fallDir.y * along + fallDir.x * sideJitter,
+        };
+        const entt::entity e = registry_.create();
+        DroppedItem drop{};
+        drop.block = BlockId::Wood;
+        drop.amount = 1;
+        drop.position = spawnPos;
+        drop.velocity = glm::vec3{fallDir.x * 1.2f, 2.8f + static_cast<f32>(i) * 0.3f, fallDir.y * 1.2f};
+        drop.bobPhase = static_cast<f32>(i) * 1.7f;
+        drop.light = packLight(0, 0, 0, 15);
+        registry_.emplace<DroppedItem>(e, drop);
+    }
+}
+
+void App::updateTrees(f32 dt) {
+    std::vector<entt::entity> finished;
+    auto view = registry_.view<TreeEntity>();
+    for (const auto [e, tree] : view.each()) {
+        if (tree.shakeTimer > 0.0f) {
+            tree.shakeTimer = std::max(0.0f, tree.shakeTimer - dt);
+        }
+        if (tree.falling) {
+            tree.fallProgress += dt * 1.25f;
+            if (tree.fallProgress >= 1.0f) {
+                spawnWoodDrops(tree.basePos, tree.fallDir, tree.woodYield);
+                finished.push_back(e);
+            }
+            continue;
+        }
+
+        if (tree.growth < 1.0f) {
+            tree.growth = std::min(1.0f, tree.growth + tree.growthRate * dt);
+            refreshTreeGrowth(tree);
+        }
+    }
+    for (const entt::entity e : finished) {
+        registry_.destroy(e);
+    }
+
+    for (PendingTreeRegrowth& pending : pendingTreeRegrowth_) {
+        if (pending.timerSec > 0.0f) {
+            pending.timerSec = std::max(0.0f, pending.timerSec - dt);
+        }
+    }
+}
+
+void App::growTreesBy(f32 amount) {
+    const f32 bonus = std::clamp(amount, 0.01f, 1.0f);
+    for (auto [e, tree] : registry_.view<TreeEntity>().each()) {
+        (void)e;
+        if (tree.falling) {
+            continue;
+        }
+        tree.growth = std::min(1.0f, tree.growth + bonus);
+        refreshTreeGrowth(tree, true);
+    }
+}
+
+void App::reloadFoliageTextures() {
+    renderer_->reloadFoliageTextures();
+}
+
+void App::updateDroppedItems(f32 dt) {
+    const glm::vec3 playerPos = registry_.get<PlayerController>(playerEntity_).body.position +
+                                glm::vec3{0.0f, 0.9f, 0.0f};
+    std::vector<entt::entity> pickedUp;
+
+    auto view = registry_.view<DroppedItem>();
+    for (const auto [e, drop] : view.each()) {
+        drop.ageSec += dt;
+        drop.velocity.y = std::max(drop.velocity.y - 16.0f * dt, -18.0f);
+        drop.position += drop.velocity * dt;
+
+        // Heightmap / Smooth terrain / Crisp block floor resting collision
+        if (drop.velocity.y <= 0.0f) {
+            if (world_->isHeightmapMode()) {
+                const auto hmFloor = world_->sampleHeightmapY(drop.position.x, drop.position.z);
+                if (hmFloor.has_value() && (drop.position.y - 0.16f) <= *hmFloor) {
+                    drop.position.y = *hmFloor + 0.16f;
+                    drop.velocity.y = 0.0f;
+                    drop.velocity.x *= 0.82f;
+                    drop.velocity.z *= 0.82f;
+                }
+            } else {
+                const auto smoothFloor = sampleSmoothSurfaceY(
+                    drop.position.x,
+                    drop.position.y - 0.16f,
+                    drop.position.z,
+                    [this](i32 wx, i32 wy, i32 wz) noexcept {
+                        return world_->getBlock(wx, wy, wz);
+                    },
+                    2);
+                if (smoothFloor.has_value() && (drop.position.y - 0.16f) <= *smoothFloor) {
+                    drop.position.y = *smoothFloor + 0.16f;
+                    drop.velocity.y = 0.0f;
+                    drop.velocity.x *= 0.82f;
+                    drop.velocity.z *= 0.82f;
+                } else {
+                    const i32 bx = static_cast<i32>(std::floor(drop.position.x));
+                    const i32 by = static_cast<i32>(std::floor(drop.position.y - 0.16f));
+                    const i32 bz = static_cast<i32>(std::floor(drop.position.z));
+                    const BlockId floorBlock = world_->getBlock(bx, by, bz);
+                    if (isCollidable(floorBlock) && !isSmoothTerrain(floorBlock)) {
+                        const f32 topY = static_cast<f32>(by) + blockTopHeight(floorBlock);
+                        if ((drop.position.y - 0.16f) <= topY) {
+                            drop.position.y = topY + 0.16f;
+                            drop.velocity.y = 0.0f;
+                            drop.velocity.x *= 0.82f;
+                            drop.velocity.z *= 0.82f;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Auto-pickup magnet when player is close
+        const glm::vec3 toPlayer = playerPos - drop.position;
+        const f32 dist = glm::length(toPlayer);
+        if (dist < 2.8f && drop.ageSec > 0.25f) {
+            if (dist < 0.95f) {
+                woodCount_ += drop.amount;
+                pickedUp.push_back(e);
+            } else {
+                drop.position += (toPlayer / dist) * (7.5f * dt);
+            }
+        }
+    }
+
+    if (!pickedUp.empty()) {
+        for (const entt::entity e : pickedUp) {
+            registry_.destroy(e);
+        }
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf), "+%zu Wood (Total: %d)", pickedUp.size(), woodCount_);
+        chat_.addMessage(buf, glm::vec3{0.82f, 0.95f, 0.55f}, elapsedSec_);
+    }
 }
 
 void App::handleBlockEditing(f32 dt) {
     const auto& transform = registry_.get<Transform>(playerEntity_);
     const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
 
+    if (world_->isHeightmapMode()) {
+        targetedHit_.reset();
+        terrainHit_ = raycastHeightmap(
+            transform.position,
+            transform.forward(),
+            std::max(ctrl.reachDistance, 14.0f),
+            [this](f32 wx, f32 wz) noexcept {
+                return world_->sampleHeightmapY(wx, wz);
+            });
+
+        breakCooldown_ = std::max(0.0f, breakCooldown_ - dt);
+        placeCooldown_ = std::max(0.0f, placeCooldown_ - dt);
+
+        if (ctrl.hotbarIndex < 4U) {
+            buildPreview_ = computeBuildPlacement(
+                transform.position,
+                transform.forward(),
+                14.0f,
+                static_cast<BuildPieceType>(ctrl.hotbarIndex),
+                buildRotOffset_,
+                [this](f32 wx, f32 wz) noexcept {
+                    return world_->sampleHeightmapY(wx, wz);
+                },
+                buildPieces_);
+        } else {
+            buildPreview_.reset();
+        }
+
+        if (mouseCaptured_ && ctrl.hotbarIndex >= 4U && ctrl.hotbarIndex <= 6U) {
+            if (leftMouseHeld_ && breakCooldown_ <= 0.0f) {
+                if (!tryChopTargetedTree() && terrainHit_.has_value()) {
+                    const TerraformMode mode = (ctrl.hotbarIndex == 4U)
+                        ? TerraformMode::Raise
+                        : ((ctrl.hotbarIndex == 5U) ? TerraformMode::Lower : TerraformMode::Flatten);
+                    const f32 strength = (mode == TerraformMode::Flatten) ? 0.35f : 0.28f;
+                    if (world_->applyTerraformBrush(
+                            terrainHit_->point.x,
+                            terrainHit_->point.z,
+                            terraformBrushRadius_,
+                            mode,
+                            strength,
+                            ctrl.body.position.y,
+                            registry_,
+                            *renderer_)) {
+                        mapDirty_ = true;
+                        breakCooldown_ = 0.06f;
+                    }
+                }
+            }
+            if (rightMouseHeld_ && placeCooldown_ <= 0.0f && terrainHit_.has_value()) {
+                if (world_->applyTerraformBrush(
+                        terrainHit_->point.x,
+                        terrainHit_->point.z,
+                        terraformBrushRadius_,
+                        TerraformMode::Raise,
+                        0.28f,
+                        ctrl.body.position.y,
+                        registry_,
+                        *renderer_)) {
+                    mapDirty_ = true;
+                    placeCooldown_ = 0.06f;
+                }
+            }
+        } else if (mouseCaptured_ && ctrl.hotbarIndex > 6U && leftMouseHeld_ && breakCooldown_ <= 0.0f) {
+            static_cast<void>(tryChopTargetedTree());
+        }
+        return;
+    }
+    buildPreview_.reset();
+
+    terrainHit_.reset();
     targetedHit_ = raycastVoxels(
         transform.position,
         transform.forward(),
@@ -721,29 +1534,49 @@ void App::handleBlockEditing(f32 dt) {
 
 void App::updateWindowTitle(
     f32 fps,
-    const WorldStats& worldStats,
     const RenderStats& renderStats) {
     const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
     const auto& pos = ctrl.body.position;
     const char* modeStr = ctrl.flyMode ? "FLY" : (ctrl.body.inWater ? "SWIM" : "WALK");
 
     char title[256]{};
-    std::snprintf(
-        title,
-        sizeof(title),
-        "Voxel Game | %.0f FPS | [%s/%s] LOD:%s (%u) | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u (culled %u) | Tris %u",
-        static_cast<f64>(fps),
-        modeStr,
-        timePresetName(timePreset_),
-        showHorizonLod_ ? "ON" : "OFF",
-        worldStats.loadedLodTiles,
-        static_cast<f64>(pos.x),
-        static_cast<f64>(pos.y),
-        static_cast<f64>(pos.z),
-        renderStats.chunksDrawn,
-        renderStats.chunksTotal,
-        renderStats.chunksCulled,
-        renderStats.trianglesDrawn);
+    if (activeLayer_.type == WorldLayerType::Mine) {
+        std::snprintf(
+            title,
+            sizeof(title),
+            "Voxel Game | %.0f FPS | [MINE F%d | %s] | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u | Tris %u",
+            static_cast<f64>(fps),
+            activeLayer_.floor,
+            modeStr,
+            static_cast<f64>(pos.x),
+            static_cast<f64>(pos.y),
+            static_cast<f64>(pos.z),
+            renderStats.chunksDrawn,
+            renderStats.chunksTotal,
+            renderStats.trianglesDrawn);
+    } else {
+        const RegionInfo reg = sampleRegion(
+            config_.world.seed,
+            static_cast<i32>(std::floor(pos.x)),
+            static_cast<i32>(std::floor(pos.z)));
+        std::snprintf(
+            title,
+            sizeof(title),
+            "Voxel Game | %.0f FPS | [%s Lv.%d-%d | %s/%s] | Wood:%d | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u | Tris %u",
+            static_cast<f64>(fps),
+            reg.name,
+            reg.levelMin,
+            reg.levelMax,
+            modeStr,
+            timePresetName(timePreset_),
+            woodCount_,
+            static_cast<f64>(pos.x),
+            static_cast<f64>(pos.y),
+            static_cast<f64>(pos.z),
+            renderStats.chunksDrawn,
+            renderStats.chunksTotal,
+            renderStats.trianglesDrawn);
+    }
     SDL_SetWindowTitle(window_.get(), title);
 }
 
@@ -765,8 +1598,11 @@ int App::run() {
         processEvents();
         update(dt);
 
-        const glm::vec3 camPos = registry_.get<Transform>(playerEntity_).position;
-        const WorldStats worldStats = world_->update(camPos, registry_, *renderer_);
+        const auto& camTransform = registry_.get<Transform>(playerEntity_);
+        const glm::vec3 camPos = camTransform.position;
+        const glm::vec3 camFwd = camTransform.forward();
+        [[maybe_unused]] const WorldStats worldStats = world_->update(camPos, registry_, *renderer_, camFwd);
+        world_->stepDynamicWater(dt, registry_, *renderer_);
 
         if (mapOpen_ || (config_.smokeTest && smokeRenderedFrames == 5)) {
             mapRefreshTimer_ -= dt;
@@ -792,12 +1628,45 @@ int App::run() {
         }
 
         DaylightState daylight = daylightForPreset(timePreset_);
+        daylight.waterLevel = world_->waterLevelY();
+        daylight.snowLevel = static_cast<f32>(world_->snowLevel());
         const f32 nearEdge = static_cast<f32>(world_->config().horizontalRadius * kChunkSize);
-        const f32 maxViewDist = showHorizonLod_
-            ? static_cast<f32>(world_->config().lodRadiusTiles * kLodTileBlocks)
-            : nearEdge;
-        daylight.fogStart = maxViewDist * 0.58f;
-        daylight.fogEnd = maxViewDist * 0.96f;
+        if (activeLayer_.type == WorldLayerType::Mine) {
+            daylight.skyColor = glm::vec3{0.02f, 0.02f, 0.03f};
+            daylight.sunIntensity = 0.04f;
+            daylight.fogStart = nearEdge * 0.25f;
+            daylight.fogEnd = nearEdge * 0.75f;
+        } else {
+            daylight.fogStart = nearEdge * 0.58f;
+            daylight.fogEnd = nearEdge * 0.96f;
+        }
+
+        std::optional<BrushRingOverlay> brushRing;
+        std::optional<BuildGhostOverlay> buildGhost;
+        const bool anyUiOpen = mapOpen_ || chat_.isOpen() || worldGenUi_.isOpen() || craftUi_.isOpen();
+        if (world_->isHeightmapMode() && !anyUiOpen) {
+            const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+            if (ctrl.hotbarIndex >= 4U && ctrl.hotbarIndex <= 6U && terrainHit_.has_value()) {
+                const glm::vec3 ringCol = (ctrl.hotbarIndex == 6U)
+                    ? glm::vec3{0.35f, 0.88f, 1.0f}   // Flatten (Cyan)
+                    : ((ctrl.hotbarIndex == 4U)
+                           ? glm::vec3{1.0f, 0.84f, 0.32f}  // Raise (Gold)
+                           : glm::vec3{0.96f, 0.56f, 0.30f}); // Lower (Amber)
+                brushRing = BrushRingOverlay{terrainHit_->point, terraformBrushRadius_, ringCol};
+            } else if (ctrl.hotbarIndex < 4U && buildPreview_.has_value()) {
+                const bool canAffordPiece = (buildPieceCounts_[ctrl.hotbarIndex] > 0);
+                buildGhost = BuildGhostOverlay{
+                    buildPreview_->piece,
+                    buildPreview_->valid && canAffordPiece,
+                };
+            }
+        }
+
+        const HotbarHudState hotbarHud{
+            buildPieceCounts_,
+            woodCount_,
+            world_->isHeightmapMode(),
+        };
 
         const bool showMapNow = mapOpen_ || (config_.smokeTest && smokeRenderedFrames == 5);
         const RenderStats renderStats = renderer_->renderFrame(
@@ -807,21 +1676,24 @@ int App::run() {
             viewportHeight_,
             wireframe_,
             selectedBlock,
-            !config_.smokeTest && !chat_.isOpen() && !worldGenUi_.isOpen(),
+            !config_.smokeTest && !chat_.isOpen() && !worldGenUi_.isOpen() && !craftUi_.isOpen(),
             showMapNow,
             daylight,
             &chat_,
             elapsedSec_,
             showMobPaths_,
-            showHorizonLod_,
-            &worldGenUi_);
+            &worldGenUi_,
+            brushRing,
+            &craftUi_,
+            buildGhost,
+            &hotbarHud);
         SDL_GL_SwapWindow(window_.get());
 
         ++fpsFrames;
         titleTimerSec += rawDt;
         if (!config_.smokeTest && titleTimerSec >= 0.25) {
             const f32 fps = static_cast<f32>(static_cast<f64>(fpsFrames) / titleTimerSec);
-            updateWindowTitle(fps, worldStats, renderStats);
+            updateWindowTitle(fps, renderStats);
             titleTimerSec = 0.0;
             fpsFrames = 0;
         }
@@ -838,11 +1710,10 @@ int App::run() {
                     return 1;
                 }
                 std::printf(
-                    "Smoke test passed (%.2fs, loaded=%u, meshed=%u, lod=%u, drawn=%u, culled=%u, tris=%u, GL_NO_ERROR)\n",
+                    "Smoke test passed (%.2fs, loaded=%u, meshed=%u, drawn=%u, culled=%u, tris=%u, GL_NO_ERROR)\n",
                     elapsedSec,
                     worldStats.loadedChunks,
                     worldStats.meshedChunks,
-                    worldStats.loadedLodTiles,
                     renderStats.chunksDrawn,
                     renderStats.chunksCulled,
                     renderStats.trianglesDrawn);

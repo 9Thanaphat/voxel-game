@@ -43,4 +43,12 @@ void stepMobAiAndPhysics(
     f32 dt,
     const WorldBlockQuery& queryBlock);
 
+/// Advances wandering AI + smooth Valheim-style heightmap physics for Overworld mobs.
+void stepMobAiAndPhysicsHeightmap(
+    MobBody& mob,
+    WanderAi& ai,
+    f32 dt,
+    const HeightmapQuery& queryHeight,
+    f32 waterLevelY);
+
 } // namespace voxel

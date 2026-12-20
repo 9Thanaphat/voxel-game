@@ -5,6 +5,7 @@
 #include <glm/vec3.hpp>
 
 #include <functional>
+#include <optional>
 
 namespace voxel {
 
@@ -49,6 +50,7 @@ struct PhysicsParams {
 };
 
 using WorldBlockQuery = std::function<BlockId(i32, i32, i32)>;
+using HeightmapQuery = std::function<std::optional<f32>(f32, f32)>;
 
 /// Returns true if the player's AABB overlaps the unit block [bx, bx+1] x [by, by+1] x [bz, bz+1].
 [[nodiscard]] bool aabbIntersectsBlock(
@@ -64,6 +66,16 @@ void stepPlayerPhysics(
     const MoveInput& input,
     f32 dt,
     const WorldBlockQuery& queryBlock,
+    const PhysicsParams& params = {});
+
+/// Advances player physics over a continuous Valheim-style heightmap terrain:
+/// zero stair-steps, smooth uphill/downhill glide, steep-cliff blocking, and swimming.
+void stepPlayerPhysicsHeightmap(
+    PlayerBody& body,
+    const MoveInput& input,
+    f32 dt,
+    const HeightmapQuery& queryHeight,
+    f32 waterLevelY,
     const PhysicsParams& params = {});
 
 } // namespace voxel

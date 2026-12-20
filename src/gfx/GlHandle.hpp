@@ -64,11 +64,16 @@ struct ShaderDeleter {
     void operator()(GLuint id) const noexcept { glDeleteShader(id); }
 };
 
+struct FramebufferDeleter {
+    void operator()(GLuint id) const noexcept { glDeleteFramebuffers(1, &id); }
+};
+
 using Buffer = UniqueHandle<BufferDeleter>;
 using VertexArray = UniqueHandle<VertexArrayDeleter>;
 using Texture = UniqueHandle<TextureDeleter>;
 using Program = UniqueHandle<ProgramDeleter>;
 using ShaderObj = UniqueHandle<ShaderDeleter>;
+using Framebuffer = UniqueHandle<FramebufferDeleter>;
 
 [[nodiscard]] inline Buffer createBuffer() noexcept {
     GLuint id = 0;
@@ -86,6 +91,12 @@ using ShaderObj = UniqueHandle<ShaderDeleter>;
     GLuint id = 0;
     glCreateTextures(target, 1, &id);
     return Texture{id};
+}
+
+[[nodiscard]] inline Framebuffer createFramebuffer() noexcept {
+    GLuint id = 0;
+    glCreateFramebuffers(1, &id);
+    return Framebuffer{id};
 }
 
 } // namespace voxel::gl

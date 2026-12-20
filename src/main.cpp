@@ -11,7 +11,7 @@ namespace {
 void printUsage(const char* program) {
     std::fprintf(
         stderr,
-        "Usage: %s [--smoke-test] [--seed <int>] [--radius <1..32>] [--no-lod] [--help]\n",
+        "Usage: %s [--smoke-test] [--seed <int>] [--radius <1..32>] [--help]\n",
         program);
 }
 
@@ -39,8 +39,6 @@ int main(int argc, char* argv[]) {
             const std::string_view arg(argv[i]);
             if (arg == "--smoke-test") {
                 config.smokeTest = true;
-            } else if (arg == "--no-lod") {
-                config.world.enableHorizonLod = false;
             } else if (arg == "--help" || arg == "-h") {
                 printUsage(argv[0]);
                 return 0;

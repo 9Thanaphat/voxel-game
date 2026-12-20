@@ -12,6 +12,35 @@ namespace {
 
 constexpr f32 kMaxOverhangBlocks = 7.0f;
 
+[[nodiscard]] constexpr f32 lerpF(f32 a, f32 b, f32 t) noexcept {
+    return a + (b - a) * t;
+}
+
+template <i32 G>
+[[nodiscard]] f32 sampleTrilinear(
+    const std::array<f32, static_cast<std::size_t>(G * G * G)>& grid,
+    i32 lx,
+    i32 ly,
+    i32 lz) noexcept {
+    constexpr i32 kStep = 4;
+    const i32 gx = lx >> 2;
+    const i32 gy = ly >> 2;
+    const i32 gz = lz >> 2;
+    const f32 tx = static_cast<f32>(lx & (kStep - 1)) * 0.25f;
+    const f32 ty = static_cast<f32>(ly & (kStep - 1)) * 0.25f;
+    const f32 tz = static_cast<f32>(lz & (kStep - 1)) * 0.25f;
+
+    auto at = [&](i32 x, i32 y, i32 z) noexcept -> f32 {
+        return grid[static_cast<std::size_t>(x + (z + y * G) * G)];
+    };
+
+    const f32 c00 = lerpF(at(gx, gy, gz), at(gx + 1, gy, gz), tx);
+    const f32 c10 = lerpF(at(gx, gy, gz + 1), at(gx + 1, gy, gz + 1), tx);
+    const f32 c01 = lerpF(at(gx, gy + 1, gz), at(gx + 1, gy + 1, gz), tx);
+    const f32 c11 = lerpF(at(gx, gy + 1, gz + 1), at(gx + 1, gy + 1, gz + 1), tx);
+    return lerpF(lerpF(c00, c10, tz), lerpF(c01, c11, tz), ty);
+}
+
 template <std::size_t N>
 [[nodiscard]] f32 evalSpline(
     const std::array<std::pair<f32, f32>, N>& pts,
@@ -34,25 +63,26 @@ template <std::size_t N>
     return pts[N - 1].second;
 }
 
-// Continentalness -> base elevation before mountains (ocean -> coast -> plains -> highlands)
+// Continentalness -> base elevation with broad flat colony plains (12m..18m shelf)
 constexpr std::array<std::pair<f32, f32>, 7> kContinentalSpline = {{
-    {-1.00f, -24.0f},
-    {-0.48f, -18.0f},
-    {-0.22f,  -4.0f},
-    {-0.10f,   9.5f},
-    { 0.12f,  17.0f},
-    { 0.45f,  34.0f},
-    { 1.00f,  52.0f},
+    {-1.00f, -20.0f},
+    {-0.52f, -14.0f},
+    {-0.26f,  -2.0f},
+    {-0.12f,  11.5f},
+    { 0.32f,  14.5f},
+    { 0.62f,  23.0f},
+    { 1.00f,  38.0f},
 }};
 
-// Erosion -> mountain height multiplier (low erosion = steep tall mountains; high = flat valleys)
+// Erosion -> mountain height multiplier (vast gentle plains across most of the map;
+// dramatic peaks reserved for rare low-erosion mountain backdrops).
 constexpr std::array<std::pair<f32, f32>, 6> kErosionAmpSpline = {{
-    {-1.00f, 145.0f},
-    {-0.35f, 118.0f},
-    {-0.05f,  62.0f},
-    { 0.25f,  22.0f},
-    { 0.60f,   9.0f},
-    { 1.00f,   5.0f},
+    {-1.00f, 165.0f},
+    {-0.55f, 108.0f},
+    {-0.22f,  14.0f},
+    { 0.10f,   5.0f},
+    { 0.50f,   2.5f},
+    { 1.00f,   1.5f},
 }};
 
 // Ridged Peaks/Valleys [-1..1] -> normalized mountain ridge factor [0..1]
@@ -136,6 +166,15 @@ TerrainGenerator::TerrainGenerator(const TerrainConfig& config)
     caveSpaghettiB_.SetFractalType(FastNoiseLite::FractalType_FBm);
     caveSpaghettiB_.SetFractalOctaves(2);
     caveSpaghettiB_.SetFrequency(0.024f);
+
+    const i32 floorSeed = config_.seed + config_.mineFloor * 10007;
+    oreCopperNoise_.SetSeed(floorSeed + 9551);
+    oreCopperNoise_.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+    oreCopperNoise_.SetFrequency(0.11f);
+
+    oreIronNoise_.SetSeed(floorSeed + 10663);
+    oreIronNoise_.SetNoiseType(FastNoiseLite::NoiseType_OpenSimplex2);
+    oreIronNoise_.SetFrequency(0.12f);
 }
 
 SurfaceSample TerrainGenerator::sampleSurface(f32 wx, f32 wz) const noexcept {
@@ -158,7 +197,14 @@ SurfaceSample TerrainGenerator::sampleSurface(f32 wx, f32 wz) const noexcept {
 
     // Suppress mountain amplification smoothly out in deep oceans/coastlines
     const f32 landWeight = std::clamp((cont + 0.16f) / 0.28f, 0.0f, 1.0f);
-    f32 height = baseContHeight + ridgeFactor * mountainAmp * landWeight + detail * 2.5f;
+    // Gentle RimWorld-style colony basin flattening in high-erosion inland plains
+    const f32 basinFlat = std::clamp((eros - 0.25f) / 0.45f, 0.0f, 1.0f) * landWeight;
+    const f32 detailAmp = lerpF(2.5f, 0.65f, basinFlat);
+    f32 height = baseContHeight + ridgeFactor * mountainAmp * landWeight + detail * detailAmp;
+    if (basinFlat > 0.01f) {
+        const f32 basinTarget = std::max(baseContHeight * 0.85f + 4.0f, static_cast<f32>(config_.waterLevel + 4));
+        height = lerpF(height, basinTarget, basinFlat * 0.55f);
+    }
 
     // Carve meandering river valleys across inland areas
     if (cont > -0.14f) {
@@ -237,7 +283,7 @@ BlockId TerrainGenerator::pickSurfaceBlock(
     return BlockId::Grass;
 }
 
-BlockId TerrainGenerator::sampleLodSurfaceBlock(
+BlockId TerrainGenerator::sampleSurfaceBlock(
     f32 wx,
     f32 wz,
     f32& outHeight,
@@ -265,21 +311,156 @@ std::shared_ptr<const ColumnMeta> TerrainGenerator::generateColumn(ColumnCoord c
     auto meta = std::make_shared<ColumnMeta>();
     meta->coord = coord;
 
-    // Sample an 18x18 grid so finite-difference slopes match seamlessly at chunk borders
+    if (config_.layerType == WorldLayerType::Mine) {
+        // Infinite horizontal mine layer: compact 3-chunk vertical band (Y = 0..47)
+        meta->surfaceHeight.fill(20);
+        meta->localMinHeight.fill(0);
+        meta->slope.fill(0.0f);
+        meta->overhangStrength.fill(0.0f);
+        meta->temperature.fill(0.0f);
+        meta->biome.fill(BiomeId::Alpine);
+        meta->minSurfaceHeight = 0;
+        meta->maxSurfaceHeight = 47;
+        meta->maxPossibleSolidY = 47;
+        meta->skirtMinY = 0;
+        meta->shellMinChunkY = 0;
+        meta->shellMaxChunkY = 2;
+        return meta;
+    }
+
+    // Sample low-frequency macro noises on a world-aligned coarse grid (step = 4 blocks).
+    // Grid covers local [-4 .. +20] so padded 18x18 [-1 .. +16] finite-difference slopes
+    // remain 100% seamless across chunk borders with ~6.6x fewer multi-octave evaluations.
+    constexpr i32 kMacroStep = 4;
+    constexpr i32 kMacroGrid = 7; // offsets: -4, 0, 4, 8, 12, 16, 20
+    struct MacroSample {
+        f32 cont = 0.0f;
+        f32 eros = 0.0f;
+        f32 pv = 0.0f;
+        f32 river = 0.0f;
+        f32 temp = 0.0f;
+    };
+    std::array<MacroSample, static_cast<std::size_t>(kMacroGrid * kMacroGrid)> macro{};
+
+    for (i32 gz = 0; gz < kMacroGrid; ++gz) {
+        const f32 wz = static_cast<f32>(coord.z * kChunkSize + (gz - 1) * kMacroStep);
+        for (i32 gx = 0; gx < kMacroGrid; ++gx) {
+            const f32 wx = static_cast<f32>(coord.x * kChunkSize + (gx - 1) * kMacroStep);
+            f32 warpedX = wx;
+            f32 warpedZ = wz;
+            if (config_.warpAmp > 0.01f) {
+                warpNoise_.DomainWarp(warpedX, warpedZ);
+            }
+            MacroSample& m = macro[static_cast<std::size_t>(gx + gz * kMacroGrid)];
+            m.cont = continentalNoise_.GetNoise(warpedX, warpedZ);
+            m.eros = erosionNoise_.GetNoise(warpedX, warpedZ);
+            m.pv = peaksValleysNoise_.GetNoise(warpedX, warpedZ);
+            m.river = riverNoise_.GetNoise(warpedX, warpedZ);
+            m.temp = temperatureNoise_.GetNoise(wx, wz);
+        }
+    }
+
+    auto sampleBilinearMacro = [&](i32 localX, i32 localZ) noexcept -> MacroSample {
+        const i32 sx = localX + kMacroStep; // shift [-4..20] -> [0..24]
+        const i32 sz = localZ + kMacroStep;
+        const i32 gx = sx >> 2;
+        const i32 gz = sz >> 2;
+        const f32 tx = static_cast<f32>(sx & (kMacroStep - 1)) * 0.25f;
+        const f32 tz = static_cast<f32>(sz & (kMacroStep - 1)) * 0.25f;
+
+        const MacroSample& a = macro[static_cast<std::size_t>(gx + gz * kMacroGrid)];
+        const MacroSample& b = macro[static_cast<std::size_t>((gx + 1) + gz * kMacroGrid)];
+        const MacroSample& c = macro[static_cast<std::size_t>(gx + (gz + 1) * kMacroGrid)];
+        const MacroSample& d = macro[static_cast<std::size_t>((gx + 1) + (gz + 1) * kMacroGrid)];
+
+        MacroSample out{};
+        out.cont = lerpF(lerpF(a.cont, b.cont, tx), lerpF(c.cont, d.cont, tx), tz);
+        out.eros = lerpF(lerpF(a.eros, b.eros, tx), lerpF(c.eros, d.eros, tx), tz);
+        out.pv = lerpF(lerpF(a.pv, b.pv, tx), lerpF(c.pv, d.pv, tx), tz);
+        out.river = lerpF(lerpF(a.river, b.river, tx), lerpF(c.river, d.river, tx), tz);
+        out.temp = lerpF(lerpF(a.temp, b.temp, tx), lerpF(c.temp, d.temp, tx), tz);
+        return out;
+    };
+
+    const i32 minAllowedY = config_.minChunkY * kChunkSize + 12;
+    const i32 maxAllowedY = (config_.maxChunkY + 1) * kChunkSize - 12;
+    const f32 minAllowedYF = static_cast<f32>(minAllowedY);
+    const f32 maxAllowedYF = static_cast<f32>(maxAllowedY);
+    const f32 riverBed = static_cast<f32>(config_.waterLevel - 4);
+    const f32 waterLevelMinus1 = static_cast<f32>(config_.waterLevel - 1);
+    const f32 waterLevelPlus2 = static_cast<f32>(config_.waterLevel + 2);
+    const f32 snowLevelF = static_cast<f32>(config_.snowLevel);
+
+    // Build an 18x18 padded grid so finite-difference slopes match seamlessly at chunk borders
     constexpr i32 kPadSize = kChunkSize + 2;
     std::array<SurfaceSample, static_cast<std::size_t>(kPadSize * kPadSize)> padded{};
 
     for (i32 pz = 0; pz < kPadSize; ++pz) {
-        const f32 wz = static_cast<f32>(coord.z * kChunkSize + (pz - 1));
+        const i32 lz = pz - 1;
+        const f32 wz = static_cast<f32>(coord.z * kChunkSize + lz);
         for (i32 px = 0; px < kPadSize; ++px) {
-            const f32 wx = static_cast<f32>(coord.x * kChunkSize + (px - 1));
-            padded[static_cast<std::size_t>(px + pz * kPadSize)] = sampleSurface(wx, wz);
+            const i32 lx = px - 1;
+            const f32 wx = static_cast<f32>(coord.x * kChunkSize + lx);
+            const MacroSample m = sampleBilinearMacro(lx, lz);
+            const f32 detail = detailNoise_.GetNoise(wx, wz);
+
+            const f32 baseContHeight = evalSpline(kContinentalSpline, m.cont);
+            const f32 mountainAmp = evalSpline(kErosionAmpSpline, m.eros) * config_.mountainScale;
+            const f32 ridgeFactor = evalSpline(kPeakRidgeSpline, m.pv);
+            const f32 landWeight = std::clamp((m.cont + 0.16f) / 0.28f, 0.0f, 1.0f);
+            const f32 basinFlat = std::clamp((m.eros - 0.25f) / 0.45f, 0.0f, 1.0f) * landWeight;
+            const f32 detailAmp = lerpF(2.5f, 0.65f, basinFlat);
+            f32 height = baseContHeight + ridgeFactor * mountainAmp * landWeight + detail * detailAmp;
+            if (basinFlat > 0.01f) {
+                const f32 basinTarget = std::max(
+                    baseContHeight * 0.85f + 4.0f,
+                    static_cast<f32>(config_.waterLevel + 4));
+                height = lerpF(height, basinTarget, basinFlat * 0.55f);
+            }
+
+            if (m.cont > -0.14f) {
+                const f32 riverDist = std::abs(m.river);
+                constexpr f32 kRiverHalfWidth = 0.072f;
+                if (riverDist < kRiverHalfWidth) {
+                    const f32 t = 1.0f - (riverDist / kRiverHalfWidth);
+                    const f32 carveBlend = std::clamp(t * t * 0.92f, 0.0f, 0.92f);
+                    height = height * (1.0f - carveBlend) + riverBed * carveBlend;
+                }
+            }
+            height = std::clamp(height, minAllowedYF, maxAllowedYF);
+
+            const f32 rugFactor = std::clamp((-m.eros + 0.1f) * 1.1f, 0.0f, 1.0f) * landWeight;
+            const f32 overhangStrength = rugFactor * kMaxOverhangBlocks * config_.overhangScale;
+
+            BiomeId biome = BiomeId::Plains;
+            if (height < waterLevelMinus1) {
+                biome = BiomeId::Ocean;
+            } else if (height <= waterLevelPlus2) {
+                biome = BiomeId::Beach;
+            } else if (height >= snowLevelF - m.temp * 18.0f) {
+                biome = BiomeId::Alpine;
+            } else if (m.temp > 0.30f) {
+                biome = BiomeId::Desert;
+            } else if (m.temp < -0.25f) {
+                biome = BiomeId::Taiga;
+            } else if (m.eros < 0.15f) {
+                biome = BiomeId::Forest;
+            }
+
+            padded[static_cast<std::size_t>(px + pz * kPadSize)] =
+                SurfaceSample{height, m.eros, overhangStrength, m.temp, biome};
         }
     }
 
     i16 minH = std::numeric_limits<i16>::max();
     i16 maxH = std::numeric_limits<i16>::min();
     i16 maxSolid = std::numeric_limits<i16>::min();
+    i16 skirtMin = std::numeric_limits<i16>::max();
+
+    for (const SurfaceSample& s : padded) {
+        const auto ph = static_cast<i16>(std::floor(s.baseHeight));
+        skirtMin = std::min(skirtMin, ph);
+    }
 
     for (i32 lz = 0; lz < kChunkSize; ++lz) {
         for (i32 lx = 0; lx < kChunkSize; ++lx) {
@@ -296,13 +477,23 @@ std::shared_ptr<const ColumnMeta> TerrainGenerator::generateColumn(ColumnCoord c
             const f32 slopeVal = std::max(slopeX, slopeZ);
 
             const auto h = static_cast<i16>(std::floor(s.baseHeight));
+            const f32 fracH = s.baseHeight - std::floor(s.baseHeight);
+            const f32 minNbrF = std::min({s.baseHeight, hL, hR, hD, hU});
+            const auto localMinH = static_cast<i16>(std::floor(minNbrF));
             const auto maxOverhang = static_cast<i16>(std::ceil(s.overhangStrength));
 
             const std::size_t idx = ColumnMeta::index(lx, lz);
             meta->surfaceHeight[idx] = h;
+            meta->localMinHeight[idx] = localMinH;
             meta->slope[idx] = slopeVal;
             meta->overhangStrength[idx] = s.overhangStrength;
+            meta->temperature[idx] = s.temperature;
             meta->biome[idx] = s.biome;
+            // Quantize fractional noise height into 4 smooth sub-steps (0=25%, 1=50%, 2=75%, 3=100%)
+            // across all terrain slopes so hillsides connect without stair-step transitions.
+            const auto subStep = static_cast<u8>(
+                std::clamp(static_cast<i32>(std::floor(fracH * 4.0f)), 0, 3));
+            meta->halfStep[idx] = subStep;
 
             minH = std::min(minH, h);
             maxH = std::max(maxH, h);
@@ -313,6 +504,15 @@ std::shared_ptr<const ColumnMeta> TerrainGenerator::generateColumn(ColumnCoord c
     meta->minSurfaceHeight = minH;
     meta->maxSurfaceHeight = maxH;
     meta->maxPossibleSolidY = maxSolid;
+    meta->skirtMinY = skirtMin;
+
+    const i32 crust = std::max(config_.crustDepth, 2);
+    const i32 minNeededY = std::min<i32>(static_cast<i32>(skirtMin), config_.waterLevel) - crust;
+    const i32 maxNeededY = std::max<i32>(static_cast<i32>(maxSolid), config_.waterLevel);
+    meta->shellMinChunkY = static_cast<i16>(
+        std::clamp(floorDivChunk(minNeededY), config_.minChunkY, config_.maxChunkY));
+    meta->shellMaxChunkY = static_cast<i16>(
+        std::clamp(floorDivChunk(maxNeededY), config_.minChunkY, config_.maxChunkY));
     return meta;
 }
 
@@ -320,29 +520,182 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
     ChunkCoord coord,
     const ColumnMeta& column) const {
     const i32 chunkMinY = coord.y * kChunkSize;
-    const i32 worldMinY = config_.minChunkY * kChunkSize;
+    const i32 chunkMaxY = chunkMinY + (kChunkSize - 1);
 
+    constexpr i32 kGridStep = 4;
+    constexpr i32 kGrid = (kChunkSize / kGridStep) + 1; // 5x5x5 = 125 samples instead of 4096
+    constexpr std::size_t kGridVol = static_cast<std::size_t>(kGrid * kGrid * kGrid);
+
+    // =========================================================================
+    // INSTANCED MINE LAYER (Infinite horizontal width, Y in [0..47], SkyLight=0)
+    // =========================================================================
+    if (config_.layerType == WorldLayerType::Mine) {
+        if (coord.y < 0 || coord.y > 2) {
+            return std::make_shared<const Chunk>(coord, BlockId::Bedrock, 0U);
+        }
+
+        std::array<f32, kGridVol> spAGrid{};
+        std::array<f32, kGridVol> spBGrid{};
+        std::array<f32, kGridVol> cheeseGrid{};
+        const f32 floorOffset = static_cast<f32>(config_.mineFloor * 137);
+
+        for (i32 gy = 0; gy < kGrid; ++gy) {
+            const f32 wy = static_cast<f32>(chunkMinY + gy * kGridStep) + floorOffset;
+            const f32 fyCave = wy * 1.35f;
+            for (i32 gz = 0; gz < kGrid; ++gz) {
+                const f32 wz = static_cast<f32>(coord.z * kChunkSize + gz * kGridStep);
+                for (i32 gx = 0; gx < kGrid; ++gx) {
+                    const f32 wx = static_cast<f32>(coord.x * kChunkSize + gx * kGridStep);
+                    const std::size_t gIdx =
+                        static_cast<std::size_t>(gx + (gz + gy * kGrid) * kGrid);
+                    spAGrid[gIdx] = caveSpaghettiA_.GetNoise(wx, fyCave, wz);
+                    spBGrid[gIdx] = caveSpaghettiB_.GetNoise(wx, fyCave, wz);
+                    cheeseGrid[gIdx] = caveCheeseNoise_.GetNoise(wx, fyCave, wz);
+                }
+            }
+        }
+
+        const f32 mineCaveDensity = std::max(config_.caveDensity, 0.022f);
+        const f32 cheeseThreshold = std::clamp(0.46f - 0.03f * static_cast<f32>(config_.mineFloor), 0.30f, 0.60f);
+        const f32 copperThresh = std::clamp(0.68f - 0.02f * static_cast<f32>(config_.mineFloor), 0.56f, 0.72f);
+        const f32 ironThresh = std::clamp(0.75f - 0.03f * static_cast<f32>(config_.mineFloor), 0.58f, 0.76f);
+
+        auto chunk = std::make_shared<Chunk>(coord, BlockId::Stone);
+
+        for (i32 lx = 0; lx < kChunkSize; ++lx) {
+            const i32 wx = coord.x * kChunkSize + lx;
+            for (i32 lz = 0; lz < kChunkSize; ++lz) {
+                const i32 wz = coord.z * kChunkSize + lz;
+                for (i32 ly = 0; ly < kChunkSize; ++ly) {
+                    const i32 wy = chunkMinY + ly;
+                    BlockId id = (wy < 18) ? BlockId::DeepStone : BlockId::Stone;
+
+                    // Unbreakable bedrock floor and ceiling
+                    if (wy <= 1 || wy >= 46) {
+                        chunk->set(lx, ly, lz, BlockId::Bedrock);
+                        continue;
+                    }
+
+                    // Safe central mine outpost chamber around (0, 20, 0) with MineShaft + lanterns
+                    const bool inHubXZ = (wx >= -4 && wx <= 4 && wz >= -4 && wz <= 4);
+                    if (inHubXZ && wy >= 19 && wy <= 25) {
+                        if (wy == 19) {
+                            id = BlockId::Stone;
+                        } else if (wx == 0 && wz == 0 && wy == 20) {
+                            id = BlockId::MineShaft;
+                        } else if (wy == 22 && (std::abs(wx) == 3 && std::abs(wz) == 3)) {
+                            id = BlockId::LampWarm;
+                        } else if (wy == 20 && (std::abs(wx) == 3 && std::abs(wz) == 3)) {
+                            id = BlockId::Wood;
+                        } else if (wy == 21 && (std::abs(wx) == 3 && std::abs(wz) == 3)) {
+                            id = BlockId::Wood;
+                        } else {
+                            id = BlockId::Air;
+                        }
+                        chunk->set(lx, ly, lz, id);
+                        continue;
+                    }
+
+                    // Carve branching mine tunnels & caverns (leave thick rock near bedrock)
+                    if (wy >= 4 && wy <= 43) {
+                        const f32 spA = sampleTrilinear<kGrid>(spAGrid, lx, ly, lz);
+                        const f32 spB = sampleTrilinear<kGrid>(spBGrid, lx, ly, lz);
+                        const f32 cheese = sampleTrilinear<kGrid>(cheeseGrid, lx, ly, lz);
+                        if (spA * spA + spB * spB < mineCaveDensity || cheese > cheeseThreshold) {
+                            id = BlockId::Air;
+                        }
+                    }
+
+                    // Embed copper & iron ore veins inside solid mine rock
+                    if (id == BlockId::Stone || id == BlockId::DeepStone) {
+                        const f32 fx = static_cast<f32>(wx);
+                        const f32 fy = static_cast<f32>(wy);
+                        const f32 fz = static_cast<f32>(wz);
+                        if (oreIronNoise_.GetNoise(fx, fy, fz) > ironThresh) {
+                            id = BlockId::OreIron;
+                        } else if (oreCopperNoise_.GetNoise(fx, fy, fz) > copperThresh) {
+                            id = BlockId::OreCopper;
+                        }
+                    }
+
+                    chunk->set(lx, ly, lz, id);
+                }
+            }
+        }
+
+        // Underground mine has zero skylight; only lamps / MineShaft emit colored light.
+        initChunkLight(*chunk, column, config_.waterLevel, false);
+        chunk->compact();
+        return chunk;
+    }
+
+    // =========================================================================
+    // SURFACE-ONLY OVERWORLD (Adaptive Shell + Watertight Mountain Skirt)
+    // =========================================================================
     // Fast path: entirely above highest terrain (incl. overhang margin) and water -> uniform Air
     if (chunkMinY > static_cast<i32>(column.maxPossibleSolidY) &&
         chunkMinY > config_.waterLevel) {
         return std::make_shared<const Chunk>(coord, BlockId::Air, packLight(0, 0, 0, 15));
     }
 
+    // Fast path: entirely below the watertight mountain skirt + crust depth -> uniform Bedrock
+    if (coord.y < static_cast<i32>(column.shellMinChunkY)) {
+        return std::make_shared<const Chunk>(coord, BlockId::Bedrock, 0U);
+    }
+
+    bool sampleOverhang = false;
+    if (chunkMaxY > config_.waterLevel + 2) {
+        for (i32 lz = 0; lz < kChunkSize && !sampleOverhang; ++lz) {
+            for (i32 lx = 0; lx < kChunkSize; ++lx) {
+                const std::size_t colIdx = ColumnMeta::index(lx, lz);
+                const f32 amp = column.overhangStrength[colIdx];
+                if (amp > 0.25f) {
+                    const i32 sy = static_cast<i32>(column.surfaceHeight[colIdx]);
+                    const i32 reach = static_cast<i32>(std::ceil(amp)) + 1;
+                    if (chunkMaxY >= sy - reach && chunkMinY <= sy + reach) {
+                        sampleOverhang = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    std::array<f32, kGridVol> overhangGrid{};
+
+    if (sampleOverhang) {
+        for (i32 gy = 0; gy < kGrid; ++gy) {
+            const f32 wy = static_cast<f32>(chunkMinY + gy * kGridStep);
+            const f32 fyOh = wy * 1.1f;
+            for (i32 gz = 0; gz < kGrid; ++gz) {
+                const f32 wz = static_cast<f32>(coord.z * kChunkSize + gz * kGridStep);
+                for (i32 gx = 0; gx < kGrid; ++gx) {
+                    const f32 wx = static_cast<f32>(coord.x * kChunkSize + gx * kGridStep);
+                    const std::size_t gIdx =
+                        static_cast<std::size_t>(gx + (gz + gy * kGrid) * kGrid);
+                    overhangGrid[gIdx] = overhangNoise_.GetNoise(wx, fyOh, wz);
+                }
+            }
+        }
+    }
+
+    const i32 crustDepth = std::max(config_.crustDepth, 2);
     auto chunk = std::make_shared<Chunk>(coord, BlockId::Air);
 
     for (i32 lx = 0; lx < kChunkSize; ++lx) {
         for (i32 lz = 0; lz < kChunkSize; ++lz) {
             const std::size_t colIdx = ColumnMeta::index(lx, lz);
             const i32 surfaceY = static_cast<i32>(column.surfaceHeight[colIdx]);
+            const i32 localMinH = static_cast<i32>(column.localMinHeight[colIdx]);
             const f32 slopeVal = column.slope[colIdx];
             const f32 overhangAmp = column.overhangStrength[colIdx];
+            const f32 temp = column.temperature[colIdx];
             const BiomeId biomeId = column.biome[colIdx];
 
-            const f32 wx = static_cast<f32>(coord.x * kChunkSize + lx);
-            const f32 wz = static_cast<f32>(coord.z * kChunkSize + lz);
-            const f32 temp = temperatureNoise_.GetNoise(wx, wz);
-
             const i32 overhangReach = static_cast<i32>(std::ceil(overhangAmp)) + 1;
+            // Bedrock starts crustDepth blocks below both this surface AND its 4 immediate neighbors,
+            // so steep exposed cliff faces remain Stone/Snow while digging down hits Bedrock safely.
+            const i32 bedrockTopY = localMinH - crustDepth;
 
             for (i32 ly = 0; ly < kChunkSize; ++ly) {
                 const i32 wy = chunkMinY + ly;
@@ -350,11 +703,11 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
 
                 // Evaluate 3D overhang density only near the terrain surface band
                 f32 density = static_cast<f32>(surfaceY - wy);
-                if (overhangAmp > 0.25f &&
+                if (sampleOverhang && overhangAmp > 0.25f &&
                     wy >= surfaceY - overhangReach &&
                     wy <= surfaceY + overhangReach &&
                     wy > config_.waterLevel + 2) {
-                    const f32 oh = overhangNoise_.GetNoise(wx, static_cast<f32>(wy) * 1.1f, wz);
+                    const f32 oh = sampleTrilinear<kGrid>(overhangGrid, lx, ly, lz);
                     density += oh * overhangAmp;
                 }
 
@@ -364,50 +717,31 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
                     if (wy <= config_.waterLevel) {
                         id = BlockId::Water;
                     }
+                } else if (wy <= bedrockTopY) {
+                    id = BlockId::Bedrock;
                 } else {
-                    const bool nearFloor = (wy <= worldMinY + 3);
-                    const bool inCaveZone = (!nearFloor) && (wy < surfaceY - 4);
-
-                    bool carvedByCave = false;
-                    if (inCaveZone && config_.caveDensity > 0.0005f) {
-                        const f32 fy = static_cast<f32>(wy) * 1.25f;
-                        // Spaghetti tunnels (connected 3D tubes where A^2 + B^2 is small)
-                        const f32 spA = caveSpaghettiA_.GetNoise(wx, fy, wz);
-                        const f32 spB = caveSpaghettiB_.GetNoise(wx, fy, wz);
-                        if (spA * spA + spB * spB < config_.caveDensity) {
-                            carvedByCave = true;
-                        } else if (wy < 4) {
-                            // Larger cheese caverns deeper underground
-                            const f32 cheese = caveCheeseNoise_.GetNoise(wx, fy, wz);
-                            const f32 cheeseRatio = config_.caveDensity / 0.013f;
-                            const f32 cheeseThreshold = std::clamp(0.62f - 0.16f * cheeseRatio, 0.25f, 0.85f);
-                            if (cheese > cheeseThreshold) {
-                                carvedByCave = true;
-                            }
-                        }
-                    }
-
-                    if (!carvedByCave) {
-                        const i32 depth = surfaceY - wy;
-                        if (wy > surfaceY || (depth == 0)) {
-                            // Overhang rock or surface top layer
-                            if (wy > surfaceY && slopeVal >= 2.0f) {
-                                id = BlockId::Stone;
-                            } else {
-                                id = pickSurfaceBlock(wy, slopeVal, biomeId, temp);
-                            }
-                        } else if (depth <= 3 && slopeVal < 2.6f) {
-                            if (wy <= config_.waterLevel + 1 || biomeId == BiomeId::Desert ||
-                                biomeId == BiomeId::Beach) {
-                                id = BlockId::Sand;
-                            } else if (wy >= config_.snowLevel + 18) {
-                                id = BlockId::Stone;
-                            } else {
-                                id = BlockId::Dirt;
-                            }
+                    const i32 depth = surfaceY - wy;
+                    if (wy > surfaceY || (depth == 0)) {
+                        // Overhang rock or surface top layer
+                        if (wy > surfaceY && slopeVal >= 2.0f) {
+                            id = BlockId::Stone;
                         } else {
-                            id = (wy < -24) ? BlockId::DeepStone : BlockId::Stone;
+                            id = pickSurfaceBlock(wy, slopeVal, biomeId, temp);
+                            const u8 subStep = (depth == 0) ? column.halfStep[colIdx] : 3U;
+                            id = makeSmoothTerrain(id, subStep);
                         }
+                    } else if (depth <= 3 && slopeVal < 2.6f) {
+                        if (wy <= config_.waterLevel + 1 || biomeId == BiomeId::Desert ||
+                            biomeId == BiomeId::Beach) {
+                            id = BlockId::Sand;
+                        } else if (wy >= config_.snowLevel + 18) {
+                            id = BlockId::Stone;
+                        } else {
+                            id = BlockId::Dirt;
+                        }
+                        id = makeSmoothTerrain(id, 3U);
+                    } else {
+                        id = makeSmoothTerrain(BlockId::Stone, 3U);
                     }
                 }
 
@@ -416,7 +750,7 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
         }
     }
 
-    initChunkLight(*chunk, column, config_.waterLevel);
+    initChunkLight(*chunk, column, config_.waterLevel, true);
     chunk->compact();
     return chunk;
 }

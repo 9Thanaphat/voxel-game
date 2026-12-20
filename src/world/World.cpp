@@ -1,8 +1,11 @@
 #include "world/World.hpp"
 #include "ecs/Components.hpp"
+#include "world/HeightmapMesher.hpp"
 #include "world/VoxelLight.hpp"
+#include "world/WaterSolver.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <unordered_set>
 
@@ -12,9 +15,16 @@ namespace {
 
 [[nodiscard]] TerrainConfig makeTerrainConfig(const WorldConfig& cfg) noexcept {
     TerrainConfig tc = cfg.terrain;
-    tc.seed = cfg.seed;
-    tc.minChunkY = cfg.minChunkY;
-    tc.maxChunkY = cfg.maxChunkY;
+    tc.layerType = cfg.layer.type;
+    tc.mineFloor = std::max(cfg.layer.floor, 1);
+    tc.seed = cfg.seed + cfg.layer.instanceId * 7919;
+    if (cfg.layer.type == WorldLayerType::Mine) {
+        tc.minChunkY = 0;
+        tc.maxChunkY = 2;
+    } else {
+        tc.minChunkY = cfg.minChunkY;
+        tc.maxChunkY = cfg.maxChunkY;
+    }
     return tc;
 }
 
@@ -31,51 +41,32 @@ World::World(const WorldConfig& config)
     : config_(config),
       generator_(std::make_shared<const TerrainGenerator>(makeTerrainConfig(config))),
       workers_(generator_, config.workerThreads),
-      nearMaskPixels_(static_cast<std::size_t>(kNearMaskSize * kNearMaskSize), 0U) {
-    rebuildStreamingOffsets();
-    rebuildLodOffsets();
+      skyAirChunk_(std::make_shared<const Chunk>(ChunkCoord{}, BlockId::Air, packLight(0, 0, 0, 15))),
+      deepBedrockChunk_(std::make_shared<const Chunk>(ChunkCoord{}, BlockId::Bedrock, 0U)) {
+    if (config_.layer.type == WorldLayerType::Mine) {
+        config_.minChunkY = 0;
+        config_.maxChunkY = 2;
+    }
+    rebuildColumnOffsets();
 }
 
-void World::rebuildStreamingOffsets() {
-    streamingOffsets_.clear();
+void World::rebuildColumnOffsets() {
+    columnOffsets_.clear();
     const i32 rx = config_.horizontalRadius;
-    const i32 ry = config_.verticalRadius;
 
-    for (i32 dy = -ry; dy <= ry; ++dy) {
-        for (i32 dz = -rx; dz <= rx; ++dz) {
-            for (i32 dx = -rx; dx <= rx; ++dx) {
-                if (dx * dx + dz * dz <= rx * rx + rx) {
-                    streamingOffsets_.push_back(ChunkCoord{dx, dy, dz});
-                }
+    for (i32 dz = -rx; dz <= rx; ++dz) {
+        for (i32 dx = -rx; dx <= rx; ++dx) {
+            if (dx * dx + dz * dz <= rx * rx + rx) {
+                columnOffsets_.push_back(ColumnCoord{dx, dz});
             }
         }
     }
 
-    // Closest chunks stream in first for responsive pop-in around the player
+    // Closest columns stream in first for responsive pop-in around the player
     std::sort(
-        streamingOffsets_.begin(),
-        streamingOffsets_.end(),
-        [](const ChunkCoord& a, const ChunkCoord& b) noexcept {
-            const i32 da = a.x * a.x + a.y * a.y + a.z * a.z;
-            const i32 db = b.x * b.x + b.y * b.y + b.z * b.z;
-            return da < db;
-        });
-}
-
-void World::rebuildLodOffsets() {
-    lodOffsets_.clear();
-    const i32 r = config_.lodRadiusTiles;
-    for (i32 dz = -r; dz <= r; ++dz) {
-        for (i32 dx = -r; dx <= r; ++dx) {
-            if (dx * dx + dz * dz <= r * r + r) {
-                lodOffsets_.push_back(LodCoord{dx, dz});
-            }
-        }
-    }
-    std::sort(
-        lodOffsets_.begin(),
-        lodOffsets_.end(),
-        [](const LodCoord& a, const LodCoord& b) noexcept {
+        columnOffsets_.begin(),
+        columnOffsets_.end(),
+        [](const ColumnCoord& a, const ColumnCoord& b) noexcept {
             const i32 da = a.x * a.x + a.z * a.z;
             const i32 db = b.x * b.x + b.z * b.z;
             return da < db;
@@ -108,7 +99,17 @@ LightSample World::getLight(i32 wx, i32 wy, i32 wz) const noexcept {
     const ChunkCoord c{floorDivChunk(wx), floorDivChunk(wy), floorDivChunk(wz)};
     const auto it = slots_.find(c);
     if (it == slots_.end() || !it->second.data) {
-        return (c.y > config_.maxChunkY) ? packLight(0, 0, 0, 15) : 0;
+        if (config_.layer.type == WorldLayerType::Mine) {
+            return 0;
+        }
+        if (c.y > config_.maxChunkY) {
+            return packLight(0, 0, 0, 15);
+        }
+        const auto colIt = columns_.find(ColumnCoord{c.x, c.z});
+        if (colIt != columns_.end() && c.y > static_cast<i32>(colIt->second->shellMaxChunkY)) {
+            return packLight(0, 0, 0, 15);
+        }
+        return 0;
     }
     const i32 lx = wx - c.x * kChunkSize;
     const i32 ly = wy - c.y * kChunkSize;
@@ -135,9 +136,19 @@ bool World::setBlock(i32 wx, i32 wy, i32 wz, BlockId id) {
         return false;
     }
 
-    const auto it = slots_.find(c);
+    auto it = slots_.find(c);
     if (it == slots_.end() || !it->second.data) {
-        return false;
+        // Allow building upwards into empty sky above the adaptive surface shell on Overworld
+        if (id == BlockId::Air || config_.layer.type != WorldLayerType::Overworld) {
+            return false;
+        }
+        const auto colIt = columns_.find(ColumnCoord{c.x, c.z});
+        if (colIt == columns_.end() || c.y <= static_cast<i32>(colIt->second->shellMaxChunkY)) {
+            return false;
+        }
+        ChunkSlot& newSlot = slots_[c];
+        newSlot.data = std::make_shared<const Chunk>(c, BlockId::Air, packLight(0, 0, 0, 15));
+        it = slots_.find(c);
     }
 
     const i32 lx = wx - c.x * kChunkSize;
@@ -147,6 +158,9 @@ bool World::setBlock(i32 wx, i32 wy, i32 wz, BlockId id) {
     ChunkSlot& slot = it->second;
     const BlockId oldBlock = slot.data->get(lx, ly, lz);
     if (oldBlock == id) {
+        return false;
+    }
+    if (id == BlockId::Air && !isBreakable(oldBlock)) {
         return false;
     }
 
@@ -298,7 +312,8 @@ void World::buildTopDownMapPixels(
     std::vector<i16> heights(pixelCount, static_cast<i16>(-32000));
     std::vector<BlockId> blocks(pixelCount, BlockId::Air);
 
-    // First pass: sample highest loaded block at each pixel (py=0 South/bottom, py=size-1 North/top)
+    // First pass: sample highest loaded block/heightmap at each pixel
+    const bool heightmapMode = isHeightmapMode();
     for (i32 py = 0; py < mapSize; ++py) {
         const i32 wz = centerZ - (py - half) * step;
         for (i32 px = 0; px < mapSize; ++px) {
@@ -306,16 +321,34 @@ void World::buildTopDownMapPixels(
             const std::size_t idx =
                 static_cast<std::size_t>(px) + static_cast<std::size_t>(py) * static_cast<std::size_t>(mapSize);
 
-            const auto hit = sampleTopBlock(wx, wz);
-            if (hit.has_value()) {
-                blocks[idx] = hit->block;
-                heights[idx] = static_cast<i16>(hit->y);
+            if (heightmapMode) {
+                const auto hOpt = sampleHeightmapY(static_cast<f32>(wx), static_cast<f32>(wz));
+                if (hOpt.has_value()) {
+                    const f32 h = *hOpt;
+                    heights[idx] = static_cast<i16>(std::floor(h));
+                    const f32 waterY = waterLevelY();
+                    if (h < waterY) {
+                        blocks[idx] = BlockId::Water;
+                    } else if (h < waterY + 2.0f) {
+                        blocks[idx] = BlockId::Sand;
+                    } else if (h >= static_cast<f32>(snowLevel()) - 4.0f) {
+                        blocks[idx] = BlockId::Snow;
+                    } else {
+                        blocks[idx] = BlockId::Grass;
+                    }
+                }
+            } else {
+                const auto hit = sampleTopBlock(wx, wz);
+                if (hit.has_value()) {
+                    blocks[idx] = hit->block;
+                    heights[idx] = static_cast<i16>(hit->y);
+                }
             }
         }
     }
 
     auto baseColor = [](BlockId id) noexcept -> std::array<u8, 3> {
-        switch (id) {
+        switch (baseBlock(id)) {
             case BlockId::Grass:  return {82, 168, 66};
             case BlockId::Dirt:   return {125, 89, 56};
             case BlockId::Stone:  return {128, 133, 140};
@@ -332,6 +365,10 @@ void World::buildTopDownMapPixels(
             case BlockId::DeepStone:  return {76, 82, 94};
             case BlockId::Gravel:     return {145, 140, 132};
             case BlockId::Ice:        return {168, 219, 245};
+            case BlockId::Bedrock:    return {36, 36, 44};
+            case BlockId::MineShaft:  return {242, 184, 64};
+            case BlockId::OreCopper:  return {194, 112, 62};
+            case BlockId::OreIron:    return {198, 184, 168};
             case BlockId::Air:        return {18, 22, 30};
         }
         return {255, 0, 255};
@@ -395,6 +432,21 @@ ChunkNeighborhood World::buildNeighborhood(ChunkCoord coord) const {
                 const auto nbIt = slots_.find(nbCoord);
                 if (nbIt != slots_.end() && nbIt->second.data) {
                     neighborhood.setNeighbor(dx, dy, dz, nbIt->second.data);
+                } else {
+                    const auto colIt = columns_.find(ColumnCoord{nbCoord.x, nbCoord.z});
+                    if (colIt != columns_.end()) {
+                        if (nbCoord.y < static_cast<i32>(colIt->second->shellMinChunkY)) {
+                            neighborhood.setNeighbor(dx, dy, dz, deepBedrockChunk_);
+                        } else if (nbCoord.y > static_cast<i32>(colIt->second->shellMaxChunkY)) {
+                            neighborhood.setNeighbor(
+                                dx,
+                                dy,
+                                dz,
+                                (config_.layer.type == WorldLayerType::Mine)
+                                    ? deepBedrockChunk_
+                                    : skyAirChunk_);
+                        }
+                    }
                 }
             }
         }
@@ -414,7 +466,6 @@ void World::applyUploadedMesh(
         }
         slot.entity = entt::null;
         slot.hasMesh = false;
-        nearMaskDirty_ = true;
         return;
     }
 
@@ -427,12 +478,72 @@ void World::applyUploadedMesh(
         registry.replace<ChunkGpuMesh>(slot.entity, std::move(gpuMesh));
     }
     slot.hasMesh = true;
-    nearMaskDirty_ = true;
 }
 
 void World::propagateLightIntoNewChunk(ChunkCoord coord) {
     const auto centerIt = slots_.find(coord);
     if (centerIt == slots_.end() || !centerIt->second.data) {
+        return;
+    }
+
+    // Fast-path: scan the 6 immediate neighbor border faces before allocating any
+    // hash maps, queues, or sets. If no loaded neighbor carries non-zero light on the
+    // shared boundary, nothing can flood into this chunk.
+    bool hasBorderLight = false;
+    static constexpr std::array<ChunkCoord, 6> kDirs = {{
+        { 1,  0,  0}, {-1,  0,  0},
+        { 0,  1,  0}, { 0, -1,  0},
+        { 0,  0,  1}, { 0,  0, -1},
+    }};
+    for (const ChunkCoord& dir : kDirs) {
+        const auto nbIt = slots_.find(ChunkCoord{coord.x + dir.x, coord.y + dir.y, coord.z + dir.z});
+        if (nbIt == slots_.end() || !nbIt->second.data) {
+            continue;
+        }
+        const Chunk& nb = *nbIt->second.data;
+        if (nb.isUniform()) {
+            if (nb.getLight(0, 0, 0) != 0U) {
+                hasBorderLight = true;
+                break;
+            }
+            continue;
+        }
+        if (dir.x != 0) {
+            const i32 lx = (dir.x > 0) ? 0 : (kChunkSize - 1);
+            for (i32 ly = 0; ly < kChunkSize && !hasBorderLight; ++ly) {
+                for (i32 lz = 0; lz < kChunkSize; ++lz) {
+                    if (nb.getLight(lx, ly, lz) != 0U) {
+                        hasBorderLight = true;
+                        break;
+                    }
+                }
+            }
+        } else if (dir.y != 0) {
+            const i32 ly = (dir.y > 0) ? 0 : (kChunkSize - 1);
+            for (i32 lz = 0; lz < kChunkSize && !hasBorderLight; ++lz) {
+                for (i32 lx = 0; lx < kChunkSize; ++lx) {
+                    if (nb.getLight(lx, ly, lz) != 0U) {
+                        hasBorderLight = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            const i32 lz = (dir.z > 0) ? 0 : (kChunkSize - 1);
+            for (i32 ly = 0; ly < kChunkSize && !hasBorderLight; ++ly) {
+                for (i32 lx = 0; lx < kChunkSize; ++lx) {
+                    if (nb.getLight(lx, ly, lz) != 0U) {
+                        hasBorderLight = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (hasBorderLight) {
+            break;
+        }
+    }
+    if (!hasBorderLight) {
         return;
     }
 
@@ -532,11 +643,20 @@ void World::propagateLightIntoNewChunk(ChunkCoord coord) {
 }
 
 void World::drainGeneratedChunks() {
-    auto results = workers_.drainGenerateResults();
+    auto results = workers_.drainGenerateResults(config_.maxGenDrainPerFrame);
     for (GenerateResult& res : results) {
+        const ColumnCoord colCoord{res.coord.x, res.coord.z};
+        if (res.column) {
+            columnsInFlight_.erase(colCoord);
+        }
+
         const auto it = slots_.find(res.coord);
         if (it == slots_.end()) {
             continue; // Unloaded while generating
+        }
+
+        if (res.column) {
+            columns_.try_emplace(colCoord, std::move(res.column));
         }
 
         ChunkSlot& slot = it->second;
@@ -547,12 +667,17 @@ void World::drainGeneratedChunks() {
         slot.data = std::move(res.chunk);
         slot.meshDirty = true;
 
-        // Flood existing neighbor light (e.g. nearby lamps) into this newly loaded chunk.
-        propagateLightIntoNewChunk(res.coord);
+        // Uniform solid chunks are completely opaque and cannot receive or transmit light.
+        if (!slot.data->isUniformSolid()) {
+            // Flood existing neighbor light (e.g. nearby lamps) into this newly loaded chunk.
+            propagateLightIntoNewChunk(res.coord);
+        }
 
         // Notify up to 26 neighbors so seam faces and corner AO stay seamless.
-        // Skip neighbor remeshing if this chunk is uniform Air (unloaded neighbors already sampled Air).
+        // Skip neighbor remeshing if this chunk is uniform Air (unloaded neighbors already sampled Air),
+        // and skip uniform Solid neighbors when this chunk is also uniform Solid.
         if (!slot.data->isUniformAir()) {
+            const bool centerSolid = slot.data->isUniformSolid();
             for (i32 dy = -1; dy <= 1; ++dy) {
                 for (i32 dz = -1; dz <= 1; ++dz) {
                     for (i32 dx = -1; dx <= 1; ++dx) {
@@ -566,6 +691,9 @@ void World::drainGeneratedChunks() {
                         };
                         const auto nbIt = slots_.find(nbCoord);
                         if (nbIt != slots_.end() && nbIt->second.data) {
+                            if (centerSolid && nbIt->second.data->isUniformSolid()) {
+                                continue;
+                            }
                             nbIt->second.meshDirty = true;
                         }
                     }
@@ -575,17 +703,31 @@ void World::drainGeneratedChunks() {
     }
 }
 
+void World::drainCompletedColumns(ChunkCoord center) {
+    const i32 unloadRx = config_.horizontalRadius + 1;
+    auto results = workers_.drainColumnResults();
+    for (ColumnResult& res : results) {
+        columnsInFlight_.erase(res.coord);
+        if (std::abs(res.coord.x - center.x) > unloadRx ||
+            std::abs(res.coord.z - center.z) > unloadRx) {
+            continue;
+        }
+        if (res.column) {
+            columns_.try_emplace(res.coord, std::move(res.column));
+        }
+    }
+}
+
 void World::unloadOutOfRangeChunks(ChunkCoord center, entt::registry& registry) {
     const i32 unloadRx = config_.horizontalRadius + 1;
-    const i32 unloadRy = config_.verticalRadius + 1;
     bool anyRemoved = false;
 
     for (auto it = slots_.begin(); it != slots_.end();) {
         const ChunkCoord c = it->first;
+        // Adaptive surface shell keeps vertical terrain loaded regardless of camera altitude
         const bool outOfBounds =
             std::abs(c.x - center.x) > unloadRx ||
             std::abs(c.z - center.z) > unloadRx ||
-            std::abs(c.y - center.y) > unloadRy ||
             c.y < config_.minChunkY ||
             c.y > config_.maxChunkY;
 
@@ -600,63 +742,134 @@ void World::unloadOutOfRangeChunks(ChunkCoord center, entt::registry& registry) 
         }
     }
 
-    if (anyRemoved) {
-        pruneUnusedColumns();
-        nearMaskDirty_ = true;
+    if (anyRemoved || !columnsInFlight_.empty()) {
+        pruneOutOfRangeColumns(center);
     }
 }
 
-void World::pruneUnusedColumns() {
-    std::unordered_set<ColumnCoord, ColumnCoordHash> activeCols;
-    activeCols.reserve(columns_.size());
-    for (const auto& [coord, slot] : slots_) {
-        activeCols.insert(ColumnCoord{coord.x, coord.z});
-    }
+void World::pruneOutOfRangeColumns(ChunkCoord center) {
+    const i32 unloadRx = config_.horizontalRadius + 1;
 
     for (auto it = columns_.begin(); it != columns_.end();) {
-        if (!activeCols.contains(it->first)) {
+        if (std::abs(it->first.x - center.x) > unloadRx ||
+            std::abs(it->first.z - center.z) > unloadRx) {
             it = columns_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = columnsInFlight_.begin(); it != columnsInFlight_.end();) {
+        if (std::abs(it->x - center.x) > unloadRx ||
+            std::abs(it->z - center.z) > unloadRx) {
+            it = columnsInFlight_.erase(it);
         } else {
             ++it;
         }
     }
 }
 
-void World::dispatchGenerationTasks(ChunkCoord center) {
+void World::dispatchGenerationTasks(ChunkCoord center, const glm::vec3& cameraForward) {
     std::size_t pending = workers_.pendingTaskCount();
     if (pending >= config_.maxPendingWorkerTasks) {
         return;
     }
 
-    u32 dispatched = 0;
+    const bool hasForward = (cameraForward.x * cameraForward.x + cameraForward.z * cameraForward.z) > 0.01f;
+    const f32 fwdX = hasForward ? cameraForward.x : 0.0f;
+    const f32 fwdZ = hasForward ? cameraForward.z : 0.0f;
 
-    for (const ChunkCoord& offset : streamingOffsets_) {
+    // 2D Column-First prioritization: only ~800 columns at radius 16 instead of 10,400 3D chunks!
+    colCandidateScratch_.clear();
+    for (const ColumnCoord& offset : columnOffsets_) {
+        const ColumnCoord colCoord{center.x + offset.x, center.z + offset.z};
+        const auto colIt = columns_.find(colCoord);
+        if (colIt == columns_.end()) {
+            if (columnsInFlight_.contains(colCoord)) {
+                continue;
+            }
+        } else {
+            // Skip columns whose entire adaptive surface shell is already queued/loaded
+            const ColumnMeta& meta = *colIt->second;
+            bool missingChunk = false;
+            for (i32 cy = meta.shellMaxChunkY; cy >= meta.shellMinChunkY; --cy) {
+                if (!slots_.contains(ChunkCoord{colCoord.x, cy, colCoord.z})) {
+                    missingChunk = true;
+                    break;
+                }
+            }
+            if (!missingChunk) {
+                continue;
+            }
+        }
+
+        const f32 ox = static_cast<f32>(offset.x);
+        const f32 oz = static_cast<f32>(offset.z);
+        const f32 distSq = ox * ox + oz * oz;
+        const f32 dot = ox * fwdX + oz * fwdZ;
+        const f32 score = hasForward ? (distSq - dot * 4.0f) : distSq;
+        colCandidateScratch_.emplace_back(score, colCoord);
+    }
+
+    if (colCandidateScratch_.empty()) {
+        return;
+    }
+
+    const std::size_t maxColsToInspect = std::min<std::size_t>(
+        colCandidateScratch_.size(),
+        std::max<std::size_t>(config_.maxGenDispatchPerFrame * 2U, 48U));
+    if (maxColsToInspect < colCandidateScratch_.size()) {
+        std::partial_sort(
+            colCandidateScratch_.begin(),
+            colCandidateScratch_.begin() + static_cast<std::ptrdiff_t>(maxColsToInspect),
+            colCandidateScratch_.end(),
+            [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+    } else if (hasForward) {
+        std::sort(
+            colCandidateScratch_.begin(),
+            colCandidateScratch_.end(),
+            [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+    }
+
+    u32 dispatched = 0;
+    for (std::size_t i = 0; i < maxColsToInspect; ++i) {
         if (dispatched >= config_.maxGenDispatchPerFrame ||
             pending >= config_.maxPendingWorkerTasks) {
             break;
         }
 
-        const ChunkCoord coord{
-            center.x + offset.x,
-            center.y + offset.y,
-            center.z + offset.z,
-        };
-        if (coord.y < config_.minChunkY || coord.y > config_.maxChunkY) {
+        const ColumnCoord colCoord = colCandidateScratch_[i].second;
+        const auto colIt = columns_.find(colCoord);
+        if (colIt == columns_.end()) {
+            // Step 1: Compute 2D ColumnMeta off-thread first to discover exact surface shell range
+            if (!columnsInFlight_.contains(colCoord)) {
+                columnsInFlight_.insert(colCoord);
+                workers_.enqueueColumn(ColumnTask{colCoord});
+                ++dispatched;
+                ++pending;
+            }
             continue;
         }
 
-        if (slots_.contains(coord)) {
-            continue;
+        // Step 2: Enqueue only chunks inside [shellMinChunkY .. shellMaxChunkY], top-down
+        const std::shared_ptr<const ColumnMeta>& colMeta = colIt->second;
+        for (i32 cy = colMeta->shellMaxChunkY; cy >= colMeta->shellMinChunkY; --cy) {
+            if (dispatched >= config_.maxGenDispatchPerFrame ||
+                pending >= config_.maxPendingWorkerTasks) {
+                break;
+            }
+            const ChunkCoord coord{colCoord.x, cy, colCoord.z};
+            if (slots_.contains(coord)) {
+                continue;
+            }
+
+            ChunkSlot& slot = slots_[coord];
+            slot.genInFlight = true;
+            slot.genVersion = nextGenVersion_++;
+
+            workers_.enqueueGenerate(GenerateTask{coord, slot.genVersion, colMeta});
+            ++dispatched;
+            ++pending;
         }
-
-        ChunkSlot& slot = slots_[coord];
-        slot.genInFlight = true;
-        slot.genVersion = nextGenVersion_++;
-
-        std::shared_ptr<const ColumnMeta> colMeta = getOrCreateColumn(ColumnCoord{coord.x, coord.z});
-        workers_.enqueueGenerate(GenerateTask{coord, slot.genVersion, std::move(colMeta)});
-        ++dispatched;
-        ++pending;
     }
 }
 
@@ -664,27 +877,29 @@ void World::remeshUrgentChunks(
     ChunkCoord center,
     entt::registry& registry,
     const Renderer& renderer) {
-    std::vector<std::pair<i64, ChunkCoord>> urgent;
+    urgentScratch_.clear();
     for (const auto& [coord, slot] : slots_) {
         if (slot.urgentMesh && slot.data) {
-            urgent.emplace_back(chunkDistSq(coord, center), coord);
+            urgentScratch_.emplace_back(chunkDistSq(coord, center), coord);
         }
     }
-    if (urgent.empty()) {
+    if (urgentScratch_.empty()) {
         return;
     }
 
     const std::size_t limit = std::min<std::size_t>(
-        urgent.size(),
+        urgentScratch_.size(),
         config_.maxUrgentRemeshPerFrame);
-    std::partial_sort(
-        urgent.begin(),
-        urgent.begin() + static_cast<std::ptrdiff_t>(limit),
-        urgent.end(),
-        [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+    if (limit < urgentScratch_.size()) {
+        std::partial_sort(
+            urgentScratch_.begin(),
+            urgentScratch_.begin() + static_cast<std::ptrdiff_t>(limit),
+            urgentScratch_.end(),
+            [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+    }
 
     for (std::size_t i = 0; i < limit; ++i) {
-        const ChunkCoord coord = urgent[i].second;
+        const ChunkCoord coord = urgentScratch_[i].second;
         ChunkSlot& slot = slots_.at(coord);
         slot.urgentMesh = false;
         slot.meshDirty = false;
@@ -697,40 +912,50 @@ void World::remeshUrgentChunks(
     }
 }
 
-void World::dispatchMeshTasks(ChunkCoord center) {
+void World::dispatchMeshTasks(ChunkCoord center, const glm::vec3& cameraForward) {
     const std::size_t pending = workers_.pendingTaskCount();
     if (pending >= config_.maxPendingWorkerTasks) {
         return;
     }
     const std::size_t availableBudget = config_.maxPendingWorkerTasks - pending;
+    const bool hasForward = glm::dot(cameraForward, cameraForward) > 0.01f;
 
-    std::vector<std::pair<i64, ChunkCoord>> candidates;
+    meshCandidateScratch_.clear();
 
     for (const auto& [coord, slot] : slots_) {
         // Urgent chunks are remeshed synchronously on the main thread before this runs;
         // never waste a worker task on them.
         if (slot.data && slot.meshDirty && !slot.meshInFlight && !slot.urgentMesh) {
-            candidates.emplace_back(chunkDistSq(coord, center), coord);
+            i64 score = chunkDistSq(coord, center);
+            if (hasForward) {
+                const f32 dot = static_cast<f32>(coord.x - center.x) * cameraForward.x +
+                                static_cast<f32>(coord.y - center.y) * cameraForward.y +
+                                static_cast<f32>(coord.z - center.z) * cameraForward.z;
+                score -= static_cast<i64>(dot * 3.5f);
+            }
+            meshCandidateScratch_.emplace_back(score, coord);
         }
     }
 
-    if (candidates.empty()) {
+    if (meshCandidateScratch_.empty()) {
         return;
     }
 
     const std::size_t limit = std::min<std::size_t>({
-        candidates.size(),
+        meshCandidateScratch_.size(),
         config_.maxMeshDispatchPerFrame,
         availableBudget,
     });
-    std::partial_sort(
-        candidates.begin(),
-        candidates.begin() + static_cast<std::ptrdiff_t>(limit),
-        candidates.end(),
-        [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+    if (limit < meshCandidateScratch_.size()) {
+        std::partial_sort(
+            meshCandidateScratch_.begin(),
+            meshCandidateScratch_.begin() + static_cast<std::ptrdiff_t>(limit),
+            meshCandidateScratch_.end(),
+            [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+    }
 
     for (std::size_t i = 0; i < limit; ++i) {
-        const ChunkCoord coord = candidates[i].second;
+        const ChunkCoord coord = meshCandidateScratch_[i].second;
         ChunkSlot& slot = slots_.at(coord);
 
         ChunkNeighborhood neighborhood = buildNeighborhood(coord);
@@ -763,156 +988,628 @@ void World::uploadReadyMeshes(entt::registry& registry, const Renderer& renderer
     }
 }
 
-void World::updateHorizonLod(ChunkCoord center, entt::registry& registry, Renderer& renderer) {
-    // 1. Drain completed LOD results even if toggled off, to keep worker results clean
-    auto results = workers_.drainLodResults(config_.maxLodUploadsPerFrame);
-    for (GenerateLodResult& res : results) {
-        const auto it = lodSlots_.find(res.coord);
-        if (it == lodSlots_.end()) {
-            continue;
-        }
-        LodSlot& slot = it->second;
-        if (!slot.inFlight || res.version != slot.version) {
-            continue;
-        }
-        slot.inFlight = false;
-        slot.ready = true;
-
-        if (res.mesh.empty()) {
-            if (slot.entity != entt::null && registry.valid(slot.entity)) {
-                registry.destroy(slot.entity);
-            }
-            slot.entity = entt::null;
-            continue;
-        }
-
-        LodGpuMesh gpuMesh = renderer.uploadLodMesh(res.mesh);
-        if (slot.entity == entt::null || !registry.valid(slot.entity)) {
-            slot.entity = registry.create();
-            registry.emplace<LodTileTag>(
-                slot.entity,
-                res.coord,
-                static_cast<f32>(config_.minChunkY * kChunkSize),
-                static_cast<f32>((config_.maxChunkY + 1) * kChunkSize));
-            registry.emplace<LodGpuMesh>(slot.entity, std::move(gpuMesh));
-        } else {
-            registry.replace<LodGpuMesh>(slot.entity, std::move(gpuMesh));
-        }
+bool World::isHeightmapLoaded(f32 wx, f32 wz) const noexcept {
+    if (!isHeightmapMode()) {
+        return false;
     }
+    const ColumnCoord col{
+        floorDivChunk(static_cast<i32>(std::floor(wx))),
+        floorDivChunk(static_cast<i32>(std::floor(wz))),
+    };
+    const auto it = heightmapSlots_.find(col);
+    return it != heightmapSlots_.end() && it->second.data != nullptr;
+}
 
-    if (!config_.enableHorizonLod) {
+std::optional<f32> World::sampleHeightmapY(f32 wx, f32 wz) const noexcept {
+    if (!isHeightmapMode()) {
+        return std::nullopt;
+    }
+    const i32 ix = static_cast<i32>(std::floor(wx));
+    const i32 iz = static_cast<i32>(std::floor(wz));
+    const ColumnCoord col{floorDivChunk(ix), floorDivChunk(iz)};
+    const auto it = heightmapSlots_.find(col);
+    if (it == heightmapSlots_.end() || !it->second.data) {
+        return std::nullopt;
+    }
+    const f32 fx = wx - static_cast<f32>(col.x * kChunkSize);
+    const f32 fz = wz - static_cast<f32>(col.z * kChunkSize);
+    return it->second.data->sampleLocalTriangleHeight(fx, fz);
+}
+
+void World::remeshHeightmapSlot(
+    ColumnCoord colCoord,
+    HeightmapSlot& slot,
+    entt::registry& registry,
+    const Renderer& renderer) {
+    if (!slot.data) {
         return;
     }
 
-    const i32 centerWorldX = center.x * kChunkSize;
-    const i32 centerWorldZ = center.z * kChunkSize;
-    auto floorDivTile = [](i32 v) noexcept -> i32 {
-        const i32 q = v / kLodTileBlocks;
-        const i32 r = v % kLodTileBlocks;
-        return (r < 0) ? (q - 1) : q;
+    auto neighborSampler = [this, colCoord](i32 lx, i32 lz) -> std::optional<f32> {
+        i32 dx = 0;
+        i32 dz = 0;
+        i32 nlx = lx;
+        i32 nlz = lz;
+        if (lx < 0) {
+            dx = -1;
+            nlx = kChunkSize + lx;
+        } else if (lx >= kTerrainSamplesPerSide) {
+            dx = 1;
+            nlx = lx - kChunkSize;
+        }
+        if (lz < 0) {
+            dz = -1;
+            nlz = kChunkSize + lz;
+        } else if (lz >= kTerrainSamplesPerSide) {
+            dz = 1;
+            nlz = lz - kChunkSize;
+        }
+        const auto nbIt = heightmapSlots_.find(ColumnCoord{colCoord.x + dx, colCoord.z + dz});
+        if (nbIt == heightmapSlots_.end() || !nbIt->second.data) {
+            return std::nullopt;
+        }
+        return nbIt->second.data->at(nlx, nlz).height;
     };
-    const LodCoord centerTile{floorDivTile(centerWorldX), floorDivTile(centerWorldZ)};
 
-    // 2. Unload out-of-range LOD tiles with +1 hysteresis
-    const i32 unloadR = config_.lodRadiusTiles + 1;
-    for (auto it = lodSlots_.begin(); it != lodSlots_.end();) {
-        const LodCoord c = it->first;
-        if (std::abs(c.x - centerTile.x) > unloadR || std::abs(c.z - centerTile.z) > unloadR) {
+    const TerrainMeshData cpuMesh = buildHeightmapMesh(*slot.data, waterLevelY(), neighborSampler);
+    TerrainChunkGpuMesh gpuMesh = renderer.uploadTerrainMesh(cpuMesh);
+    TerrainChunkTag tag{colCoord, slot.data->minHeight(), slot.data->maxHeight(), {}};
+    // Collect visible mountain spring heads inside this chunk (deduplicated slightly for clean visuals)
+    const f32 originX = static_cast<f32>(colCoord.x * kChunkSize);
+    const f32 originZ = static_cast<f32>(colCoord.z * kChunkSize);
+    for (i32 lz = 0; lz < kChunkSize; ++lz) {
+        for (i32 lx = 0; lx < kChunkSize; ++lx) {
+            const TerrainVertexSample& sp = slot.data->at(lx, lz);
+            if (!sp.isSpring || sp.springTargetY <= sp.height + 0.05f) {
+                continue;
+            }
+            const glm::vec3 wPos{
+                originX + static_cast<f32>(lx),
+                sp.height + sp.waterDepth,
+                originZ + static_cast<f32>(lz),
+            };
+            bool tooClose = false;
+            for (const glm::vec3& existing : tag.springHeads) {
+                const f32 dx = existing.x - wPos.x;
+                const f32 dz = existing.z - wPos.z;
+                if (dx * dx + dz * dz < 6.0f) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (!tooClose) {
+                tag.springHeads.push_back(wPos);
+            }
+        }
+    }
+
+    if (slot.entity == entt::null || !registry.valid(slot.entity)) {
+        slot.entity = registry.create();
+        registry.emplace<TerrainChunkTag>(slot.entity, tag);
+        registry.emplace<TerrainChunkGpuMesh>(slot.entity, std::move(gpuMesh));
+    } else {
+        registry.replace<TerrainChunkTag>(slot.entity, tag);
+        registry.replace<TerrainChunkGpuMesh>(slot.entity, std::move(gpuMesh));
+    }
+    slot.meshDirty = false;
+}
+
+void World::ensureRiverRegionLoaded(
+    RegionCoord region,
+    entt::registry& /*registry*/,
+    const Renderer& /*renderer*/) {
+    if (riverRegions_.contains(region)) {
+        return;
+    }
+
+    // Rivers are now simulated physically by the Cities: Skylines Virtual-Pipe Shallow-Water Solver
+    // (no static floating ribbon mesh) so digging next to any river makes real water pour into your trench!
+    RiverRegionSlot slot{};
+    slot.paths = generateRegionRivers(config_.seed, region, *generator_);
+    riverRegions_.emplace(region, std::move(slot));
+}
+
+RiverInfluence World::sampleLoadedRiverInfluence(f32 wx, f32 wz) const noexcept {
+    RiverInfluence best{};
+    const RegionCoord centerReg{
+        floorDivRegion(static_cast<i32>(std::floor(wx))),
+        floorDivRegion(static_cast<i32>(std::floor(wz))),
+    };
+    for (i32 rz = -1; rz <= 1; ++rz) {
+        for (i32 rx = -1; rx <= 1; ++rx) {
+            const auto it = riverRegions_.find(RegionCoord{centerReg.x + rx, centerReg.z + rz});
+            if (it == riverRegions_.end() || it->second.paths.empty()) {
+                continue;
+            }
+            const RiverInfluence inf = sampleRiverInfluence(wx, wz, it->second.paths);
+            if (inf.carveWeight > best.carveWeight) {
+                best = inf;
+            }
+        }
+    }
+    return best;
+}
+
+bool World::isInRiverChannel(f32 wx, f32 wz) const noexcept {
+    if (!isHeightmapMode()) {
+        return false;
+    }
+    return sampleLoadedRiverInfluence(wx, wz).inChannel;
+}
+
+void World::stepDynamicWater(f32 dt, entt::registry& registry, const Renderer& renderer) {
+    if (!isHeightmapMode() || activeWaterCols_.empty()) {
+        return;
+    }
+
+    waterSimAccum_ += dt;
+    constexpr f32 kFixedStep = 0.05f; // 20 Hz stable Cities: Skylines pipe solver tick
+    if (waterSimAccum_ < kFixedStep) {
+        return;
+    }
+    // Cap catch-up to at most 2 substeps per frame so framerate stays silky smooth
+    const i32 steps = std::min(2, static_cast<i32>(waterSimAccum_ / kFixedStep));
+    waterSimAccum_ -= static_cast<f32>(steps) * kFixedStep;
+
+    // Build a single tight bounding box covering all currently active water chunks (+1 chunk margin)
+    i32 minCx = activeWaterCols_.begin()->x;
+    i32 maxCx = minCx;
+    i32 minCz = activeWaterCols_.begin()->z;
+    i32 maxCz = minCz;
+    for (const ColumnCoord& c : activeWaterCols_) {
+        minCx = std::min(minCx, c.x);
+        maxCx = std::max(maxCx, c.x);
+        minCz = std::min(minCz, c.z);
+        maxCz = std::max(maxCz, c.z);
+    }
+
+    // Safety cap: keep live solve window compact around player edits/springs (max 9x9 chunks)
+    const i32 spanX = maxCx - minCx + 1;
+    const i32 spanZ = maxCz - minCz + 1;
+    if (spanX > 9 || spanZ > 9) {
+        // Trim to the 9x9 window around the first active column
+        const ColumnCoord anchor = *activeWaterCols_.begin();
+        minCx = anchor.x - 4;
+        maxCx = anchor.x + 4;
+        minCz = anchor.z - 4;
+        maxCz = anchor.z + 4;
+    }
+
+    const i32 baseX = minCx * kChunkSize;
+    const i32 baseZ = minCz * kChunkSize;
+    const i32 gridW = (maxCx - minCx + 1) * kChunkSize + 1;
+    const i32 gridH = (maxCz - minCz + 1) * kChunkSize + 1;
+
+    std::vector<TerrainVertexSample> grid(static_cast<std::size_t>(gridW * gridH));
+    std::vector<bool> loaded(static_cast<std::size_t>(gridW * gridH), false);
+
+    // 1. Gather current heightmap + pipe water state into contiguous solve grid
+    for (i32 cz = minCz; cz <= maxCz; ++cz) {
+        for (i32 cx = minCx; cx <= maxCx; ++cx) {
+            const auto it = heightmapSlots_.find(ColumnCoord{cx, cz});
+            if (it == heightmapSlots_.end() || !it->second.data) {
+                continue;
+            }
+            const i32 ox = (cx - minCx) * kChunkSize;
+            const i32 oz = (cz - minCz) * kChunkSize;
+            for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+                for (i32 lx = 0; lx < kTerrainSamplesPerSide; ++lx) {
+                    const std::size_t gIdx =
+                        static_cast<std::size_t>((ox + lx) + (oz + lz) * gridW);
+                    grid[gIdx] = it->second.data->at(lx, lz);
+                    loaded[gIdx] = true;
+                }
+            }
+        }
+    }
+
+    // 2. Run Mei et al. (2007) Virtual-Pipe Shallow-Water Solver
+    const f32 seaY = waterLevelY();
+    PipeWaterParams params{};
+    bool anyMoved = false;
+    for (i32 s = 0; s < steps; ++s) {
+        if (stepPipeWaterGrid(grid, gridW, gridH, kFixedStep, seaY, params)) {
+            anyMoved = true;
+        }
+    }
+
+    // 3. Scatter updated depth, flux, and velocity back into loaded chunks & remesh changed ones
+    std::unordered_set<ColumnCoord, ColumnCoordHash> dirtyCols;
+    std::unordered_set<ColumnCoord, ColumnCoordHash> nextActive;
+    for (i32 cz = minCz; cz <= maxCz; ++cz) {
+        for (i32 cx = minCx; cx <= maxCx; ++cx) {
+            const ColumnCoord col{cx, cz};
+            const auto it = heightmapSlots_.find(col);
+            if (it == heightmapSlots_.end() || !it->second.data) {
+                continue;
+            }
+            const i32 ox = (cx - minCx) * kChunkSize;
+            const i32 oz = (cz - minCz) * kChunkSize;
+            bool colChanged = false;
+            bool colActive = false;
+
+            for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+                for (i32 lx = 0; lx < kTerrainSamplesPerSide; ++lx) {
+                    const std::size_t gIdx =
+                        static_cast<std::size_t>((ox + lx) + (oz + lz) * gridW);
+                    if (!loaded[gIdx]) {
+                        continue;
+                    }
+                    const TerrainVertexSample& updated = grid[gIdx];
+                    TerrainVertexSample& dst = it->second.data->at(lx, lz);
+
+                    if (std::abs(updated.waterDepth - dst.waterDepth) > 0.004f ||
+                        std::abs(updated.flowVel.x - dst.flowVel.x) > 0.04f ||
+                        std::abs(updated.flowVel.y - dst.flowVel.y) > 0.04f) {
+                        colChanged = true;
+                    }
+                    if (updated.isSpring ||
+                        std::abs(updated.waterDepth - dst.waterDepth) > 0.002f ||
+                        (std::abs(updated.flowVel.x) + std::abs(updated.flowVel.y)) > 0.06f) {
+                        colActive = true;
+                    }
+                    dst.waterDepth = updated.waterDepth;
+                    dst.fluxL = updated.fluxL;
+                    dst.fluxR = updated.fluxR;
+                    dst.fluxD = updated.fluxD;
+                    dst.fluxU = updated.fluxU;
+                    dst.flowVel = updated.flowVel;
+                }
+            }
+
+            if (colChanged) {
+                dirtyCols.insert(col);
+            }
+            if (colActive) {
+                nextActive.insert(col);
+            }
+        }
+    }
+    (void)baseX;
+    (void)baseZ;
+
+    if (anyMoved) {
+        activeWaterCols_ = std::move(nextActive);
+    } else {
+        activeWaterCols_.clear();
+    }
+
+    for (const ColumnCoord& dc : dirtyCols) {
+        if (auto it = heightmapSlots_.find(dc); it != heightmapSlots_.end() && it->second.data) {
+            remeshHeightmapSlot(dc, it->second, registry, renderer);
+        }
+    }
+}
+
+bool World::applyTerraformBrush(
+    f32 centerX,
+    f32 centerZ,
+    f32 radius,
+    TerraformMode mode,
+    f32 strength,
+    f32 targetY,
+    entt::registry& registry,
+    const Renderer& renderer) {
+    if (!isHeightmapMode() || radius <= 0.05f || strength <= 0.0f) {
+        return false;
+    }
+
+    const i32 minX = static_cast<i32>(std::floor(centerX - radius));
+    const i32 maxX = static_cast<i32>(std::ceil(centerX + radius));
+    const i32 minZ = static_cast<i32>(std::floor(centerZ - radius));
+    const i32 maxZ = static_cast<i32>(std::ceil(centerZ + radius));
+
+    std::unordered_set<ColumnCoord, ColumnCoordHash> dirtyCols;
+    bool changed = false;
+
+    for (i32 gz = minZ; gz <= maxZ; ++gz) {
+        const f32 dz = static_cast<f32>(gz) - centerZ;
+        for (i32 gx = minX; gx <= maxX; ++gx) {
+            const f32 dx = static_cast<f32>(gx) - centerX;
+            const f32 dist = std::hypot(dx, dz);
+            const f32 w = softBrushFalloff(dist, radius);
+            if (w <= 0.001f) {
+                continue;
+            }
+
+            const u64 key = makeTerrainGridKey(gx, gz);
+            const ColumnCoord ownerCol{floorDivChunk(gx), floorDivChunk(gz)};
+            const auto ownerIt = heightmapSlots_.find(ownerCol);
+            if (ownerIt == heightmapSlots_.end() || !ownerIt->second.data) {
+                continue;
+            }
+            const i32 olx = gx - ownerCol.x * kChunkSize;
+            const i32 olz = gz - ownerCol.z * kChunkSize;
+            const f32 baseH = ownerIt->second.data->at(olx, olz).baseHeight;
+            const f32 oldDelta = heightDeltas_.contains(key) ? heightDeltas_[key] : 0.0f;
+            const f32 curH = baseH + oldDelta;
+
+            f32 newH = curH;
+            if (mode == TerraformMode::Raise) {
+                newH = curH + strength * w;
+            } else if (mode == TerraformMode::Lower) {
+                newH = curH - strength * w;
+            } else {
+                const f32 blend = std::min(1.0f, strength * 1.4f * w);
+                newH = curH + (targetY - curH) * blend;
+            }
+
+            const f32 newDelta = std::clamp(newH - baseH, -kMaxTerraformDelta, kMaxTerraformDelta);
+            const f32 oldDirt = dirtWeights_.contains(key) ? dirtWeights_[key] : 0.0f;
+            // Expose rich topsoil Dirt immediately on shallow edits (0..~3m), and ramp smoothly
+            // toward deep rock only past ~3.5m of excavation.
+            const f32 depthDirt = std::clamp(std::abs(newDelta) / 4.2f, 0.0f, 1.0f);
+            const f32 paintBump = (mode == TerraformMode::Flatten)
+                ? (w * 0.24f)
+                : (w * 0.16f);
+            const f32 newDirt = std::clamp(std::max(oldDirt + paintBump * 0.25f, std::max(depthDirt, std::min(oldDirt, 0.62f))), 0.0f, 1.0f);
+
+            if (std::abs(newDelta - oldDelta) > 1e-4f || std::abs(newDirt - oldDirt) > 1e-3f) {
+                heightDeltas_[key] = newDelta;
+                dirtWeights_[key] = newDirt;
+                changed = true;
+
+                // Update every loaded HeightmapChunk sharing vertex (gx, gz) (1, 2, or 4 chunks at borders)
+                for (i32 czOff = -1; czOff <= 0; ++czOff) {
+                    for (i32 cxOff = -1; cxOff <= 0; ++cxOff) {
+                        const ColumnCoord cc{
+                            floorDivChunk(gx + cxOff),
+                            floorDivChunk(gz + czOff),
+                        };
+                        const i32 lx = gx - cc.x * kChunkSize;
+                        const i32 lz = gz - cc.z * kChunkSize;
+                        if (lx < 0 || lx >= kTerrainSamplesPerSide ||
+                            lz < 0 || lz >= kTerrainSamplesPerSide) {
+                            continue;
+                        }
+                        const auto cIt = heightmapSlots_.find(cc);
+                        if (cIt != heightmapSlots_.end() && cIt->second.data) {
+                            TerrainVertexSample& vs = cIt->second.data->at(lx, lz);
+                            vs.height = vs.baseHeight + newDelta;
+                            vs.paintDirt = newDirt;
+                            cIt->second.data->recomputeBounds();
+                            dirtyCols.insert(cc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (changed) {
+        // Wake dynamic shallow-water simulation around the edited trench/dam so water flows live!
+        for (const ColumnCoord& dc : dirtyCols) {
+            activeWaterCols_.insert(dc);
+            activeWaterCols_.insert(ColumnCoord{dc.x + 1, dc.z});
+            activeWaterCols_.insert(ColumnCoord{dc.x - 1, dc.z});
+            activeWaterCols_.insert(ColumnCoord{dc.x, dc.z + 1});
+            activeWaterCols_.insert(ColumnCoord{dc.x, dc.z - 1});
+        }
+
+        // Also refresh immediate cardinal neighbors so central-diff normals remain 100% seamless
+        std::unordered_set<ColumnCoord, ColumnCoordHash> remeshCols = dirtyCols;
+        for (const ColumnCoord& dc : dirtyCols) {
+            remeshCols.insert(ColumnCoord{dc.x + 1, dc.z});
+            remeshCols.insert(ColumnCoord{dc.x - 1, dc.z});
+            remeshCols.insert(ColumnCoord{dc.x, dc.z + 1});
+            remeshCols.insert(ColumnCoord{dc.x, dc.z - 1});
+        }
+        for (const ColumnCoord& rc : remeshCols) {
+            const auto it = heightmapSlots_.find(rc);
+            if (it != heightmapSlots_.end() && it->second.data) {
+                remeshHeightmapSlot(rc, it->second, registry, renderer);
+            }
+        }
+    }
+
+    return changed;
+}
+
+void World::updateHeightmapOverworld(
+    ChunkCoord center,
+    const glm::vec3& cameraForward,
+    entt::registry& registry,
+    const Renderer& renderer) {
+    const i32 unloadRx = config_.horizontalRadius + 1;
+
+    // 1. Ensure deterministic mountain-to-sea spline river regions around camera are loaded
+    const RegionCoord camRegion{
+        floorDivRegion(center.x * kChunkSize + 8),
+        floorDivRegion(center.z * kChunkSize + 8),
+    };
+    for (i32 rz = -1; rz <= 1; ++rz) {
+        for (i32 rx = -1; rx <= 1; ++rx) {
+            ensureRiverRegionLoaded(RegionCoord{camRegion.x + rx, camRegion.z + rz}, registry, renderer);
+        }
+    }
+
+    // 2. Unload out-of-range heightmap chunk entities
+    for (auto it = heightmapSlots_.begin(); it != heightmapSlots_.end();) {
+        if (std::abs(it->first.x - center.x) > unloadRx ||
+            std::abs(it->first.z - center.z) > unloadRx) {
             if (it->second.entity != entt::null && registry.valid(it->second.entity)) {
                 registry.destroy(it->second.entity);
             }
-            it = lodSlots_.erase(it);
+            it = heightmapSlots_.erase(it);
         } else {
             ++it;
         }
     }
 
-    // 3. Dispatch new LOD tile builds respecting worker backpressure
-    std::size_t pending = workers_.pendingTaskCount();
-    u32 dispatched = 0;
-    for (const LodCoord& off : lodOffsets_) {
-        if (dispatched >= config_.maxLodDispatchPerFrame ||
-            pending >= config_.maxPendingWorkerTasks) {
+    // 2. Dispatch missing 2D ColumnMeta jobs to workers (forward-biased)
+    const bool hasForward =
+        (cameraForward.x * cameraForward.x + cameraForward.z * cameraForward.z) > 0.01f;
+    const f32 fwdX = hasForward ? cameraForward.x : 0.0f;
+    const f32 fwdZ = hasForward ? cameraForward.z : 0.0f;
+
+    colCandidateScratch_.clear();
+    for (const ColumnCoord& offset : columnOffsets_) {
+        const ColumnCoord colCoord{center.x + offset.x, center.z + offset.z};
+        if (columns_.contains(colCoord) || columnsInFlight_.contains(colCoord)) {
+            continue;
+        }
+        const f32 ox = static_cast<f32>(offset.x);
+        const f32 oz = static_cast<f32>(offset.z);
+        const f32 distSq = ox * ox + oz * oz;
+        const f32 dot = ox * fwdX + oz * fwdZ;
+        colCandidateScratch_.emplace_back(hasForward ? (distSq - dot * 4.0f) : distSq, colCoord);
+    }
+
+    if (!colCandidateScratch_.empty()) {
+        std::sort(
+            colCandidateScratch_.begin(),
+            colCandidateScratch_.end(),
+            [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+        const std::size_t budget = std::min<std::size_t>(
+            colCandidateScratch_.size(),
+            config_.maxGenDispatchPerFrame);
+        for (std::size_t i = 0; i < budget; ++i) {
+            const ColumnCoord colCoord = colCandidateScratch_[i].second;
+            columnsInFlight_.insert(colCoord);
+            workers_.enqueueColumn(ColumnTask{colCoord});
+        }
+    }
+
+    // 3. Build 17x17 HeightmapChunk data (super fast CPU) for any completed ColumnMeta
+    u32 builtThisFrame = 0;
+    constexpr u32 kMaxBuildPerFrame = 28;
+    for (const ColumnCoord& offset : columnOffsets_) {
+        if (builtThisFrame >= kMaxBuildPerFrame) {
             break;
         }
-        const LodCoord coord{centerTile.x + off.x, centerTile.z + off.z};
-        if (lodSlots_.contains(coord)) {
-            continue;
-        }
-        LodSlot& slot = lodSlots_[coord];
-        slot.inFlight = true;
-        slot.version = nextLodVersion_++;
-        workers_.enqueueLod(GenerateLodTask{coord, slot.version});
-        ++dispatched;
-        ++pending;
-    }
-}
-
-void World::updateNearMask(ChunkCoord center, Renderer& renderer) {
-    const i32 originX = center.x - kNearMaskSize / 2;
-    const i32 originZ = center.z - kNearMaskSize / 2;
-
-    if (!nearMaskDirty_ && originX == lastMaskOriginX_ && originZ == lastMaskOriginZ_) {
-        return;
-    }
-
-    std::fill(nearMaskPixels_.begin(), nearMaskPixels_.end(), u8{0});
-    const i32 waterLevel = generator_->config().waterLevel;
-
-    for (const auto& [colCoord, colMeta] : columns_) {
-        const i32 mx = colCoord.x - originX;
-        const i32 mz = colCoord.z - originZ;
-        if (mx < 0 || mz < 0 || mx >= kNearMaskSize || mz >= kNearMaskSize) {
+        const ColumnCoord colCoord{center.x + offset.x, center.z + offset.z};
+        if (heightmapSlots_.contains(colCoord) || !columns_.contains(colCoord)) {
             continue;
         }
 
-        const i32 surfMinCY = std::max(
-            config_.minChunkY,
-            floorDivChunk(static_cast<i32>(colMeta->minSurfaceHeight) - 8));
-        const i32 surfMaxCY = std::min(
-            config_.maxChunkY,
-            floorDivChunk(std::max(static_cast<i32>(colMeta->maxPossibleSolidY), waterLevel)));
+        std::shared_ptr<HeightmapChunk> hm = generateHeightmapChunk(*generator_, colCoord);
+        {
+            const i32 baseX = colCoord.x * kChunkSize;
+            const i32 baseZ = colCoord.z * kChunkSize;
+            bool colHasWater = false;
+            for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+                for (i32 lx = 0; lx < kTerrainSamplesPerSide; ++lx) {
+                    const f32 wx = static_cast<f32>(baseX + lx);
+                    const f32 wz = static_cast<f32>(baseZ + lz);
+                    const RiverInfluence rInf = sampleLoadedRiverInfluence(wx, wz);
+                    if (rInf.carveWeight > 0.001f) {
+                        TerrainVertexSample& vs = hm->at(lx, lz);
+                        const f32 carved =
+                            vs.baseHeight * (1.0f - rInf.carveWeight) +
+                            rInf.bedTargetY * rInf.carveWeight;
+                        vs.baseHeight = carved;
+                        vs.height = carved;
+                        vs.paintDirt = std::max(vs.paintDirt, rInf.bankDirt);
+                        if (rInf.inChannel) {
+                            // Seed real physical water depth on the pipe solver!
+                            // Digging beside this river immediately spills real water into your trench.
+                            vs.waterDepth = std::clamp(rInf.waterSurfaceY - carved, 0.0f, 1.4f);
+                            colHasWater = true;
+                        }
+                    }
 
-        bool allSurfaceMeshed = true;
-        for (i32 cy = surfMinCY; cy <= surfMaxCY; ++cy) {
-            const auto slIt = slots_.find(ChunkCoord{colCoord.x, cy, colCoord.z});
-            if (slIt == slots_.end() || !slIt->second.data ||
-                slIt->second.meshDirty || slIt->second.meshInFlight || slIt->second.urgentMesh) {
-                allSurfaceMeshed = false;
-                break;
+                    const u64 key = makeTerrainGridKey(baseX + lx, baseZ + lz);
+                    if (const auto dIt = heightDeltas_.find(key); dIt != heightDeltas_.end()) {
+                        hm->at(lx, lz).height = hm->at(lx, lz).baseHeight + dIt->second;
+                    }
+                    if (const auto pIt = dirtWeights_.find(key); pIt != dirtWeights_.end()) {
+                        hm->at(lx, lz).paintDirt = pIt->second;
+                    }
+                }
+            }
+
+            // Seed true Cities: Skylines water emitter at each river's mountain spring head ONLY
+            const RegionCoord myReg{floorDivRegion(baseX), floorDivRegion(baseZ)};
+            if (const auto rIt = riverRegions_.find(myReg); rIt != riverRegions_.end()) {
+                for (const RiverPath& river : rIt->second.paths) {
+                    const i32 sx = static_cast<i32>(std::lround(river.springPos.x)) - baseX;
+                    const i32 sz = static_cast<i32>(std::lround(river.springPos.z)) - baseZ;
+                    if (sx >= 0 && sx < kTerrainSamplesPerSide &&
+                        sz >= 0 && sz < kTerrainSamplesPerSide) {
+                        TerrainVertexSample& sp = hm->at(sx, sz);
+                        sp.isSpring = true;
+                        sp.springTargetY = sp.baseHeight + 0.72f;
+                        sp.waterDepth = 0.72f;
+                        colHasWater = true;
+                    }
+                }
+            }
+            if (colHasWater) {
+                activeWaterCols_.insert(colCoord);
+            }
+            hm->recomputeBounds();
+        }
+
+        HeightmapSlot slot{};
+        slot.data = std::move(hm);
+        slot.meshDirty = true;
+        heightmapSlots_.emplace(colCoord, std::move(slot));
+        ++builtThisFrame;
+
+        // Re-stitch neighbor border normals seamlessly
+        for (const ColumnCoord& d : std::array<ColumnCoord, 4>{{{1,0},{-1,0},{0,1},{0,-1}}}) {
+            if (const auto nbIt = heightmapSlots_.find(ColumnCoord{colCoord.x + d.x, colCoord.z + d.z});
+                nbIt != heightmapSlots_.end() && nbIt->second.data) {
+                nbIt->second.meshDirty = true;
             }
         }
-
-        if (allSurfaceMeshed) {
-            nearMaskPixels_[static_cast<std::size_t>(mx) +
-                            static_cast<std::size_t>(mz) * static_cast<std::size_t>(kNearMaskSize)] = 255U;
-        }
     }
 
-    renderer.updateNearMaskTexture(originX, originZ, kNearMaskSize, nearMaskPixels_.data());
-    lastMaskOriginX_ = originX;
-    lastMaskOriginZ_ = originZ;
-    nearMaskDirty_ = false;
+    // 4. Upload dirty heightmap meshes (bounded per frame for silky smooth FPS)
+    u32 uploaded = 0;
+    constexpr u32 kMaxUploadPerFrame = 24;
+    for (const ColumnCoord& offset : columnOffsets_) {
+        if (uploaded >= kMaxUploadPerFrame) {
+            break;
+        }
+        const ColumnCoord colCoord{center.x + offset.x, center.z + offset.z};
+        const auto it = heightmapSlots_.find(colCoord);
+        if (it == heightmapSlots_.end() || !it->second.meshDirty || !it->second.data) {
+            continue;
+        }
+        remeshHeightmapSlot(colCoord, it->second, registry, renderer);
+        ++uploaded;
+    }
 }
 
 WorldStats World::update(
     const glm::vec3& cameraPos,
     entt::registry& registry,
-    Renderer& renderer) {
+    Renderer& renderer,
+    const glm::vec3& cameraForward) {
     const ChunkCoord center = worldToChunkCoord(cameraPos.x, cameraPos.y, cameraPos.z);
+    workers_.setStreamingBounds(center, config_.horizontalRadius, config_.verticalRadius);
+
+    drainCompletedColumns(center);
+
+    if (isHeightmapMode()) {
+        pruneOutOfRangeColumns(center);
+        updateHeightmapOverworld(center, cameraForward, registry, renderer);
+
+        WorldStats stats{};
+        stats.cachedColumns = static_cast<u32>(columns_.size());
+        stats.loadedChunks = static_cast<u32>(heightmapSlots_.size());
+        stats.pendingGen = static_cast<u32>(columnsInFlight_.size());
+        for (const auto& [c, slot] : heightmapSlots_) {
+            if (slot.entity != entt::null) {
+                ++stats.meshedChunks;
+            }
+            if (slot.meshDirty) {
+                ++stats.pendingMesh;
+            }
+        }
+        return stats;
+    }
 
     drainGeneratedChunks();
     unloadOutOfRangeChunks(center, registry);
-    dispatchGenerationTasks(center);
+    dispatchGenerationTasks(center, cameraForward);
     remeshUrgentChunks(center, registry, renderer);
-    dispatchMeshTasks(center);
+    dispatchMeshTasks(center, cameraForward);
     uploadReadyMeshes(registry, renderer);
-    updateHorizonLod(center, registry, renderer);
-    updateNearMask(center, renderer);
 
     WorldStats stats{};
     stats.cachedColumns = static_cast<u32>(columns_.size());
-    stats.loadedLodTiles = static_cast<u32>(lodSlots_.size());
     for (const auto& [coord, slot] : slots_) {
         if (slot.data) {
             ++stats.loadedChunks;

@@ -23,8 +23,8 @@ constexpr std::array<SliderDef, WorldGenPanelLayout::kSliderCount> kSliderDefs =
     {"Domain Warp",     0.00f, 100.f, false, "%.0f"},
     {"Water Level",    -16.0f, 32.0f, true,  "%.0f"},
     {"Snow Line",       30.0f, 180.f, true,  "%.0f"},
-    {"Cliff Overhang",  0.00f, 2.00f, false, "%.2fx"},
-    {"Cave Amount",     0.00f, 3.50f, false, "%.2f"},  // stored * 0.01 in caveDensity
+    {"Rivers / Region", 0.00f, 8.00f, true,  "%.0f"},
+    {"River Width",     0.50f, 2.20f, false, "%.2fx"},
 }};
 
 [[nodiscard]] u32 nextSeedRng(u32& state) noexcept {
@@ -44,8 +44,8 @@ constexpr std::array<SliderDef, WorldGenPanelLayout::kSliderCount> kSliderDefs =
         case 3: return cfg.warpAmp;
         case 4: return static_cast<f32>(cfg.waterLevel);
         case 5: return static_cast<f32>(cfg.snowLevel);
-        case 6: return cfg.overhangScale;
-        case 7: return cfg.caveDensity * 100.0f;
+        case 6: return static_cast<f32>(cfg.riverCount);
+        case 7: return cfg.riverWidthScale;
         default: return 0.0f;
     }
 }
@@ -58,8 +58,8 @@ void setSliderDisplayValue(TerrainConfig& cfg, int index, f32 val) noexcept {
         case 3: cfg.warpAmp = val; break;
         case 4: cfg.waterLevel = static_cast<i32>(std::lround(val)); break;
         case 5: cfg.snowLevel = static_cast<i32>(std::lround(val)); break;
-        case 6: cfg.overhangScale = val; break;
-        case 7: cfg.caveDensity = val * 0.01f; break;
+        case 6: cfg.riverCount = static_cast<i32>(std::lround(val)); break;
+        case 7: cfg.riverWidthScale = val; break;
         default: break;
     }
 }

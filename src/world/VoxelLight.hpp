@@ -19,9 +19,13 @@ struct LightWorldAccess {
     std::function<LightSample(i32, i32, i32)> getLightSample;
 };
 
-/// Initializes skylight and any in-chunk block light emitters for a newly generated chunk.
+/// Initializes skylight (when hasSkyLight is true) and any in-chunk block light emitters.
 /// Safe to call on background worker threads.
-void initChunkLight(Chunk& chunk, const ColumnMeta& column, i32 waterLevel);
+void initChunkLight(
+    Chunk& chunk,
+    const ColumnMeta& column,
+    i32 waterLevel,
+    bool hasSkyLight = true);
 
 /// Propagates and removes 4-channel (R, G, B, Sky) light across loaded chunks after a block edit.
 void updateLightAtBlockEdit(

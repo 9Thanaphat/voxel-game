@@ -1,6 +1,9 @@
 ﻿#include "world/ChunkMesher.hpp"
+#include "world/SmoothTerrain.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace voxel {
 
@@ -40,9 +43,13 @@ constexpr std::array<FaceAxisSpec, 6> kFaceAxes = {{
 
 struct MaskCell {
     BlockId block = BlockId::Air;
-    std::array<u8, 4> ao{3, 3, 3, 3}; // Order: [00, 10, 11, 01] in (u, v)
-    LightSample light = 0;            // 4-channel Sky+RGB light on this face
-    bool lowered = false;             // True for water surface with air directly above
+    std::array<u8, 4> ao{3, 3, 3, 3};               // Order: [00, 10, 11, 01] in (u, v)
+    std::array<i16, 4> smoothOffsets{0, 0, 0, 0};   // 1/256 fixed-point Y offsets per corner
+    LightSample light = 0;                          // 4-channel Sky+RGB light on this face
+    bool lowered = false;                           // True for water surface with air directly above
+    bool smooth = false;                            // True when per-corner Y offsets are active
+    bool customDiag = false;                        // Explicit quad diagonal split for smooth +Y
+    bool flipDiag = false;
 
     [[nodiscard]] constexpr bool empty() const noexcept { return block == BlockId::Air; }
     [[nodiscard]] constexpr bool operator==(const MaskCell&) const noexcept = default;
@@ -88,12 +95,13 @@ void emitGreedySlice(
             // Determine safe merge axes:
             // - Opaque: preserve exact linear AO interpolation (no merge across varying AO axis)
             // - Lowered water side faces: do not merge along Y because top edge sits at y + 0.8
+            // - Smooth corner-connected terrain faces: emit 1 quad per cell so corners slope freely
             const bool canMergeU = isWaterPass
                 ? !(cell.lowered && spec.uAxis == 1)
-                : (cell.ao[0] == cell.ao[1] && cell.ao[3] == cell.ao[2]);
+                : (!cell.smooth && cell.ao[0] == cell.ao[1] && cell.ao[3] == cell.ao[2]);
             const bool canMergeV = isWaterPass
                 ? !(cell.lowered && spec.vAxis == 1)
-                : (cell.ao[0] == cell.ao[3] && cell.ao[1] == cell.ao[2]);
+                : (!cell.smooth && cell.ao[0] == cell.ao[3] && cell.ao[1] == cell.ao[2]);
 
             // Expand width along u
             i32 w = 1;
@@ -128,11 +136,6 @@ void emitGreedySlice(
                 }
             }
 
-            // Quad corners in (u, v) plane:
-            //   00 = (u, v), 10 = (u+w, v), 11 = (u+w, v+h), 01 = (u, v+h)
-            // Because cross(e_u, e_v) == +e_d:
-            //   normalSign > 0 -> CCW order is (00, 10, 11, 01)
-            //   normalSign < 0 -> CCW order is (00, 01, 11, 10)
             struct UvCorner {
                 i32 cu;
                 i32 cv;
@@ -162,13 +165,26 @@ void emitGreedySlice(
                 pos[spec.vAxis] = corners[i].cv;
 
                 u32 flags = 0U;
+                i16 smoothOffsetFixed = 0;
                 if (isWaterPass && cell.lowered) {
-                    // Lower all vertices on the top (+Y) face, or top-edge vertices on side faces
                     const bool isTopFace = (spec.dAxis == 1 && spec.normalSign > 0);
                     const bool isTopEdgeU = (spec.uAxis == 1 && corners[i].cu == u + w);
                     const bool isTopEdgeV = (spec.vAxis == 1 && corners[i].cv == v + h);
                     if (isTopFace || isTopEdgeU || isTopEdgeV) {
                         flags = kVertexFlagLoweredLiquid;
+                    }
+                } else if (cell.smooth) {
+                    flags = kVertexFlagSmoothOffset;
+                    smoothOffsetFixed = cell.smoothOffsets[corners[i].aoIdx];
+                } else if (isSlab(cell.block)) {
+                    const bool isTopFace = (spec.dAxis == 1 && spec.normalSign > 0);
+                    const bool isTopEdgeU = (spec.uAxis == 1 && corners[i].cu == u + w);
+                    const bool isTopEdgeV = (spec.vAxis == 1 && corners[i].cv == v + h);
+                    if (isTopFace || isTopEdgeU || isTopEdgeV) {
+                        const u8 step = blockHeightStep(cell.block);
+                        flags = (step == 1U) ? kVertexFlagQuarterHeight
+                              : (step == 3U) ? kVertexFlagThreeQuarter
+                                             : kVertexFlagHalfHeight;
                     }
                 }
 
@@ -181,11 +197,15 @@ void emitGreedySlice(
                     cornerAo[i],
                     cell.block,
                     flags,
-                    cell.light));
+                    cell.light,
+                    smoothOffsetFixed));
             }
 
-            const bool flipDiag = !isWaterPass &&
-                (cornerAo[0] + cornerAo[2] < cornerAo[1] + cornerAo[3]);
+            const bool flipDiag = isWaterPass
+                ? false
+                : (cell.customDiag
+                       ? cell.flipDiag
+                       : (cornerAo[0] + cornerAo[2] < cornerAo[1] + cornerAo[3]));
             pushQuadIndices(outIndices, base, flipDiag);
 
             u += w;
@@ -193,25 +213,57 @@ void emitGreedySlice(
     }
 }
 
-/// `sample(x, y, z)` returns BlockId and `sampleLight(x, y, z)` returns LightSample.
-template <typename SampleFn, typename SampleLightFn>
+/// `sample(x, y, z)` returns BlockId, `sampleLight(x, y, z)` returns LightSample,
+/// and `isLoaded(x, y, z)` returns whether the chunk containing (x, y, z) is loaded.
+template <typename SampleFn, typename SampleLightFn, typename IsLoadedFn>
 [[nodiscard]] ChunkMeshData buildMeshImpl(
     const Chunk& chunk,
     SampleFn&& sample,
-    SampleLightFn&& sampleLight) {
+    SampleLightFn&& sampleLight,
+    IsLoadedFn&& isLoaded) {
     ChunkMeshData mesh;
     mesh.vertices.reserve(512);
     mesh.indices.reserve(768);
 
-    auto opaqueAt = [&sample](i32 x, i32 y, i32 z) noexcept -> bool {
-        return isOpaque(sample(x, y, z));
+    // AO occlusion test: crisp opaque cubes and multi-block buried cliff walls cast vertex AO,
+    // whereas connected smooth slope surface tiles do not cast fake stair-step contour stripes.
+    auto aoOccluderAt = [&sample](i32 x, i32 y, i32 z, bool smoothTopFace) noexcept -> bool {
+        const BlockId b = sample(x, y, z);
+        if (isOpaque(b)) {
+            return true;
+        }
+        if (isSmoothTerrain(b)) {
+            if (!smoothTopFace) {
+                return coversBottomFace(sample(x, y + 1, z));
+            }
+            return coversBottomFace(sample(x, y + 1, z));
+        }
+        return false;
     };
+
+    constexpr std::array<std::pair<i32, i32>, 4> kUvSigns = {{
+        {-1, -1}, // 00
+        {+1, -1}, // 10
+        {+1, +1}, // 11
+        {-1, +1}, // 01
+    }};
+    constexpr std::array<std::pair<i32, i32>, 4> kUvCornerOff = {{
+        {0, 0}, // 00
+        {1, 0}, // 10
+        {1, 1}, // 11
+        {0, 1}, // 01
+    }};
 
     std::array<MaskCell, static_cast<std::size_t>(kChunkArea)> opaqueMask{};
     std::array<MaskCell, static_cast<std::size_t>(kChunkArea)> waterMask{};
 
     for (const FaceAxisSpec& spec : kFaceAxes) {
+        const bool isTopFace = (spec.dAxis == 1 && spec.normalSign > 0);
+        const bool isBottomFace = (spec.dAxis == 1 && spec.normalSign < 0);
+        const bool isSideFace = (spec.dAxis != 1);
+
         for (i32 slice = 0; slice < kChunkSize; ++slice) {
+            const i32 planeCoord = (spec.normalSign > 0) ? (slice + 1) : slice;
             opaqueMask.fill(MaskCell{});
             waterMask.fill(MaskCell{});
             bool anyOpaque = false;
@@ -225,7 +277,7 @@ template <typename SampleFn, typename SampleLightFn>
                     pos[spec.vAxis] = v;
 
                     const BlockId block = chunk.get(pos.x, pos.y, pos.z);
-                    if (block == BlockId::Air) {
+                    if (baseBlock(block) == BlockId::Air) {
                         continue;
                     }
 
@@ -235,44 +287,198 @@ template <typename SampleFn, typename SampleLightFn>
 
                     const std::size_t idx = static_cast<std::size_t>(u + v * kChunkSize);
 
-                    if (block == BlockId::Water) {
-                        if (nb == BlockId::Water || isOpaque(nb)) {
+                    if (baseBlock(block) == BlockId::Water) {
+                        // Do not emit fake vertical water walls facing unloaded chunk borders.
+                        if ((spec.dAxis != 1 || spec.normalSign < 0) &&
+                            !isLoaded(nbPos.x, nbPos.y, nbPos.z)) {
+                            continue;
+                        }
+                        if (baseBlock(nb) == BlockId::Water || isOpaque(nb)) {
+                            continue;
+                        }
+                        // Cull water side/bottom faces buried deep inside smooth terrain crust
+                        if (isSmoothTerrain(nb) &&
+                            (isBottomFace ||
+                             (coversBottomFace(sample(nbPos.x, nbPos.y + 1, nbPos.z)) &&
+                              coversBottomFace(sample(nbPos.x, nbPos.y + 2, nbPos.z))))) {
                             continue;
                         }
                         MaskCell cell{};
                         cell.block = BlockId::Water;
-                        cell.light = sampleLight(nbPos.x, nbPos.y, nbPos.z);
-                        cell.lowered = (sample(pos.x, pos.y + 1, pos.z) == BlockId::Air);
+                        const bool nbSmoothSurface =
+                            isExposedSmoothSurface(nbPos.x, nbPos.y, nbPos.z, sample);
+                        cell.light = nbSmoothSurface
+                            ? sampleLight(nbPos.x, nbPos.y + 1, nbPos.z)
+                            : sampleLight(nbPos.x, nbPos.y, nbPos.z);
+                        cell.lowered = (baseBlock(sample(pos.x, pos.y + 1, pos.z)) == BlockId::Air);
                         waterMask[idx] = cell;
                         anyWater = true;
                         continue;
                     }
 
+                    // 1. Face culling against neighbor `nb`
                     if (isOpaque(nb)) {
                         continue;
                     }
-
-                    // Compute 4 corner AO values in (u, v) order: 00, 10, 11, 01
-                    constexpr std::array<std::pair<i32, i32>, 4> kUvSigns = {{
-                        {-1, -1}, // 00
-                        {+1, -1}, // 10
-                        {+1, +1}, // 11
-                        {-1, +1}, // 01
-                    }};
+                    if (isTopFace && (isOpaque(block) || isSmoothTerrain(block)) &&
+                        coversBottomFace(nb)) {
+                        // Buried blocks beneath any solid/slab/smooth block never expose +Y
+                        continue;
+                    }
+                    if (isBottomFace && isSmoothTerrain(nb)) {
+                        // Smooth terrain directly below `pos` has `pos` on top, so it fills to `pos.y`
+                        continue;
+                    }
+                    if (isSideFace) {
+                        if (isSlab(block) && isSlab(nb) &&
+                            blockHeightStep(block) == blockHeightStep(nb)) {
+                            continue;
+                        }
+                        // Deep underground smooth crust (>= 2 solid blocks below B's surface)
+                        // is strictly below any possible sloped triangle of B.
+                        if (isSmoothTerrain(nb) &&
+                            coversBottomFace(sample(nbPos.x, nbPos.y + 1, nbPos.z)) &&
+                            coversBottomFace(sample(nbPos.x, nbPos.y + 2, nbPos.z))) {
+                            continue;
+                        }
+                    }
 
                     MaskCell cell{};
                     cell.block = block;
+
+                    // 2. Smooth terrain surface geometry (+Y connected triangles & telescoped cliff skirts)
+                    if (isSmoothTerrain(block)) {
+                        if (isTopFace) {
+                            std::array<f32, 4> cornerY{};
+                            const f32 baseTop = static_cast<f32>(planeCoord);
+                            for (std::size_t c = 0; c < 4; ++c) {
+                                const auto [ou, ov] = kUvCornerOff[c];
+                                Int3 vpos{0, 0, 0};
+                                vpos[spec.dAxis] = planeCoord;
+                                vpos[spec.uAxis] = u + ou;
+                                vpos[spec.vAxis] = v + ov;
+
+                                const f32 cy = evalColumnCornerY(
+                                    pos.x,
+                                    pos.y,
+                                    pos.z,
+                                    vpos.x,
+                                    vpos.z,
+                                    sample,
+                                    isLoaded);
+                                cornerY[c] = cy;
+                                const i16 fixedOff = encodeSmoothOffsetFixed(cy - baseTop);
+                                cell.smoothOffsets[c] = fixedOff;
+                                if (fixedOff != 0) {
+                                    cell.smooth = true;
+                                }
+                            }
+                            cell.customDiag = true;
+                            cell.flipDiag = chooseSmoothQuadFlip(
+                                cornerY[0], cornerY[1], cornerY[2], cornerY[3]);
+                        } else if (isSideFace) {
+                            // Check if this voxel belongs to the top smooth band of Column A
+                            i32 syA = -9999;
+                            for (i32 wy = pos.y; wy <= pos.y + kSmoothSearchRadius; ++wy) {
+                                if (!isLoaded(pos.x, wy, pos.z) ||
+                                    !isSmoothTerrain(sample(pos.x, wy, pos.z))) {
+                                    break;
+                                }
+                                if (isLoaded(pos.x, wy + 1, pos.z) &&
+                                    isExposedSmoothSurface(pos.x, wy, pos.z, sample)) {
+                                    syA = wy;
+                                    break;
+                                }
+                            }
+
+                            if (syA >= pos.y) {
+                                const i32 c0x = (spec.dAxis == 0) ? planeCoord : pos.x;
+                                const i32 c0z = (spec.dAxis == 0) ? pos.z : planeCoord;
+                                const i32 c1x = (spec.dAxis == 0) ? planeCoord : (pos.x + 1);
+                                const i32 c1z = (spec.dAxis == 0) ? (pos.z + 1) : planeCoord;
+
+                                bool s0 = false;
+                                bool s1 = false;
+                                const f32 topA0 = evalColumnCornerY(
+                                    pos.x, syA, pos.z, c0x, c0z, sample, isLoaded, &s0);
+                                const f32 topA1 = evalColumnCornerY(
+                                    pos.x, syA, pos.z, c1x, c1z, sample, isLoaded, &s1);
+
+                                const bool neighborIsDugTunnel =
+                                    (baseBlock(nb) == BlockId::Air) &&
+                                    coversBottomFace(sample(nbPos.x, nbPos.y + 1, nbPos.z));
+
+                                if (s0 && s1 && !neighborIsDugTunnel) {
+                                    // Both shared-edge corners connect seamlessly with Column B's +Y sheet!
+                                    continue;
+                                }
+
+                                // Cliff / crater / building border: telescope side quad vertices to topA
+                                f32 bot0 = 0.0f;
+                                f32 top0 = 0.0f;
+                                f32 bot1 = 0.0f;
+                                f32 top1 = 0.0f;
+                                bool anyOff = false;
+
+                                for (std::size_t c = 0; c < 4; ++c) {
+                                    const auto [ou, ov] = kUvCornerOff[c];
+                                    Int3 vpos{0, 0, 0};
+                                    vpos[spec.dAxis] = planeCoord;
+                                    vpos[spec.uAxis] = u + ou;
+                                    vpos[spec.vAxis] = v + ov;
+
+                                    const bool isCorner0 = (vpos.x == c0x && vpos.z == c0z);
+                                    const f32 topA = isCorner0 ? topA0 : topA1;
+                                    const bool isSurfaceTopEdge =
+                                        (pos.y == syA && vpos.y == pos.y + 1);
+                                    const f32 targetY = isSurfaceTopEdge
+                                        ? topA
+                                        : std::min(static_cast<f32>(vpos.y), topA);
+
+                                    if (vpos.y == pos.y) {
+                                        if (isCorner0) bot0 = targetY;
+                                        else bot1 = targetY;
+                                    } else {
+                                        if (isCorner0) top0 = targetY;
+                                        else top1 = targetY;
+                                    }
+
+                                    const i16 fixedOff =
+                                        encodeSmoothOffsetFixed(targetY - static_cast<f32>(vpos.y));
+                                    cell.smoothOffsets[c] = fixedOff;
+                                    if (fixedOff != 0) {
+                                        anyOff = true;
+                                    }
+                                }
+
+                                if ((top0 - bot0) <= 1e-4f && (top1 - bot1) <= 1e-4f) {
+                                    continue; // Completely collapsed below lowered top sheet
+                                }
+                                cell.smooth = anyOff;
+                            }
+                        }
+                    }
+
+                    // 3. Face light & 4-corner AO
+                    const bool nbExposedSmooth =
+                        isExposedSmoothSurface(nbPos.x, nbPos.y, nbPos.z, sample);
+                    const LightSample rawNbLight = nbExposedSmooth
+                        ? sampleLight(nbPos.x, nbPos.y + 1, nbPos.z)
+                        : sampleLight(nbPos.x, nbPos.y, nbPos.z);
+
                     if (isLightEmitter(block)) {
                         const LightChannels emit = blockLightEmission(block);
-                        const LightChannels nbL = unpackLight(sampleLight(nbPos.x, nbPos.y, nbPos.z));
+                        const LightChannels nbL = unpackLight(rawNbLight);
                         cell.light = packLight(
                             std::max(emit.r, nbL.r),
                             std::max(emit.g, nbL.g),
                             std::max(emit.b, nbL.b),
                             nbL.sky);
                     } else {
-                        cell.light = sampleLight(nbPos.x, nbPos.y, nbPos.z);
+                        cell.light = rawNbLight;
                     }
+
+                    const bool smoothTop = isTopFace && isSmoothTerrain(block);
                     for (std::size_t c = 0; c < 4; ++c) {
                         const auto [su, sv] = kUvSigns[c];
 
@@ -287,9 +493,9 @@ template <typename SampleFn, typename SampleLightFn>
                         cr[spec.vAxis] += sv;
 
                         cell.ao[c] = computeVertexAo(
-                            opaqueAt(s1.x, s1.y, s1.z),
-                            opaqueAt(s2.x, s2.y, s2.z),
-                            opaqueAt(cr.x, cr.y, cr.z));
+                            aoOccluderAt(s1.x, s1.y, s1.z, smoothTop),
+                            aoOccluderAt(s2.x, s2.y, s2.z, smoothTop),
+                            aoOccluderAt(cr.x, cr.y, cr.z, smoothTop));
                     }
 
                     opaqueMask[idx] = cell;
@@ -318,13 +524,11 @@ ChunkMeshData buildChunkMesh(const ChunkNeighborhood& neighborhood) {
     }
 
     // Fast path: uniform chunk whose 6 face-neighbors fully hide every face.
-    //  - opaque center: neighbors must all be uniform opaque
-    //  - water center : neighbors must all be uniform water or uniform opaque
     if (center->isUniform()) {
         constexpr std::array<Int3, 6> kFaceDirs = {{
             {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1},
         }};
-        const bool centerIsWater = (center->uniformBlock() == BlockId::Water);
+        const bool centerIsWater = (baseBlock(center->uniformBlock()) == BlockId::Water);
         bool completelyHidden = true;
         for (const Int3& d : kFaceDirs) {
             const Chunk* nb = neighborhood.neighbor(d.x, d.y, d.z);
@@ -333,7 +537,10 @@ ChunkMeshData buildChunkMesh(const ChunkNeighborhood& neighborhood) {
                 break;
             }
             const BlockId nbBlock = nb->uniformBlock();
-            const bool hides = isOpaque(nbBlock) || (centerIsWater && nbBlock == BlockId::Water);
+            const bool fullSmoothSolid =
+                isSmoothTerrain(nbBlock) && blockHeightStep(nbBlock) == 3U;
+            const bool hides = isOpaque(nbBlock) || fullSmoothSolid ||
+                (centerIsWater && baseBlock(nbBlock) == BlockId::Water);
             if (!hides) {
                 completelyHidden = false;
                 break;
@@ -351,6 +558,9 @@ ChunkMeshData buildChunkMesh(const ChunkNeighborhood& neighborhood) {
         },
         [&neighborhood](i32 x, i32 y, i32 z) noexcept -> LightSample {
             return neighborhood.sampleLight(x, y, z);
+        },
+        [&neighborhood](i32 x, i32 y, i32 z) noexcept -> bool {
+            return neighborhood.hasSample(x, y, z);
         });
 }
 
@@ -372,7 +582,8 @@ ChunkMeshData buildChunkMesh(const Chunk& chunk, const BlockSampler& sampler) {
                 return chunk.getLight(x, y, z);
             }
             return packLight(0, 0, 0, 15);
-        });
+        },
+        [](i32, i32, i32) noexcept -> bool { return true; });
 }
 
 } // namespace voxel

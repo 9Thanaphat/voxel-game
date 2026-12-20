@@ -12,30 +12,74 @@ uniform float u_FogStart;
 uniform float u_FogEnd;
 uniform vec3 u_BlockLight;
 uniform float u_SkyLight;
+uniform mat4 u_LightSpace;
+uniform sampler2DShadow u_ShadowMap;
+uniform int u_ShadowsEnabled;
 
 out vec4 o_FragColor;
 
+vec3 acesToneMap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+float computeShadow(vec3 worldPos, vec3 normal, vec3 sunDir) {
+    if (u_ShadowsEnabled == 0 || u_SkyLight <= 0.02) {
+        return 1.0;
+    }
+
+    vec4 lightClip = u_LightSpace * vec4(worldPos + normal * 0.05, 1.0);
+    vec3 proj = lightClip.xyz / lightClip.w;
+    proj = proj * 0.5 + 0.5;
+    if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
+        return 1.0;
+    }
+    vec2 edgeDist = min(proj.xy, 1.0 - proj.xy);
+    float edgeFade = smoothstep(0.0, 0.08, min(edgeDist.x, edgeDist.y));
+    float ndl = max(dot(normal, sunDir), 0.0);
+    float bias = max(0.0028 * (1.0 - ndl), 0.0008);
+    float pcf = texture(u_ShadowMap, vec3(proj.xy, proj.z - bias));
+    return mix(1.0, pcf, edgeFade);
+}
+
 void main() {
+    vec3 n = normalize(v_Normal);
     vec3 sunDir = normalize(u_SunDir);
-    float ndl = max(dot(v_Normal, sunDir), 0.0);
-    float hemi = 0.5 * v_Normal.y + 0.5;
+    float ndl = max(dot(n, sunDir), 0.0);
+    float shadow = (ndl > 0.0) ? computeShadow(v_WorldPos, n, sunDir) : 0.0;
 
-    vec3 skyAmbient = mix(vec3(0.32, 0.36, 0.44), vec3(0.62, 0.72, 0.84), hemi);
-    vec3 sunDirect = vec3(1.0, 0.96, 0.88) * ndl * 0.65;
-    vec3 skyLightTerm = (skyAmbient + sunDirect) * u_SkyLight * u_SunIntensity;
+    float hemi = 0.5 * n.y + 0.5;
+    vec3 shadowCool = mix(vec3(0.11, 0.22, 0.38), vec3(0.26, 0.48, 0.62), hemi);
+    float sunHeight = clamp(sunDir.y, 0.0, 1.0);
+    vec3 sunTint = mix(vec3(1.28, 0.62, 0.42), vec3(1.16, 0.95, 0.74), smoothstep(0.12, 0.58, sunHeight));
+    vec3 sunDirect = sunTint * ndl * (0.14 + 0.86 * shadow) * 1.05;
+    vec3 skyLightTerm = (shadowCool + sunDirect) * u_SkyLight * u_SunIntensity;
 
-    float caveFaceShade = mix(0.84, 1.0, hemi);
-    vec3 blockLightTerm = u_BlockLight * 1.15 * caveFaceShade;
+    float caveFaceShade = mix(0.82, 1.0, hemi);
+    vec3 blockLightTerm = u_BlockLight * 1.35 * caveFaceShade;
 
-    vec3 combinedLight = max(
-        vec3(0.03),
-        1.0 - (1.0 - min(skyLightTerm, vec3(1.0))) * (1.0 - min(blockLightTerm, vec3(1.0))));
-    vec3 lit = u_Color * combinedLight;
+    vec3 combinedLight = max(vec3(0.025), skyLightTerm + blockLightTerm);
+    vec3 graded = acesToneMap(u_Color * combinedLight * 1.12);
+    float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
+    graded = clamp(mix(vec3(luma), graded, 1.14), 0.0, 1.0);
 
-    float dist = length(u_CameraPos - v_WorldPos);
+    vec3 viewVec = v_WorldPos - u_CameraPos;
+    float dist = length(viewVec);
+    vec3 viewDir = (dist > 0.001) ? (viewVec / dist) : vec3(0.0, 0.0, -1.0);
     float fogSpan = max(u_FogEnd - u_FogStart, 1.0);
-    float fogFactor = clamp((dist - u_FogStart) / fogSpan, 0.0, 1.0);
-    vec3 finalColor = mix(lit, u_SkyColor, fogFactor * fogFactor);
+    float distFog = clamp((dist - u_FogStart * 0.52) / (fogSpan * 1.15), 0.0, 1.0);
+    float valleyMist = exp(-max(v_WorldPos.y - 6.0, 0.0) * 0.028) * clamp(dist / max(u_FogEnd * 0.65, 1.0), 0.0, 1.0) * 0.48 * u_SunIntensity;
+    float fogFactor = clamp(max(distFog * distFog * 0.95, valleyMist), 0.0, 1.0);
+
+    float sunAlign = pow(max(dot(viewDir, sunDir), 0.0), 2.6);
+    vec3 warmHaze = mix(vec3(1.00, 0.56, 0.44), vec3(1.00, 0.82, 0.62), smoothstep(0.15, 0.6, sunHeight));
+    vec3 coolMist = mix(u_SkyColor, vec3(0.32, 0.84, 0.86), 0.45 * u_SunIntensity);
+    vec3 fogColor = mix(coolMist, warmHaze, sunAlign * 0.78 * u_SunIntensity);
+    vec3 finalColor = mix(graded, fogColor, fogFactor);
 
     o_FragColor = vec4(finalColor, 1.0);
 }

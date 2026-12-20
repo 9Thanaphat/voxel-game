@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Types.hpp"
+#include "world/SmoothTerrain.hpp"
 
 #include <glm/geometric.hpp>
 #include <glm/vec3.hpp>
@@ -90,7 +91,37 @@ template <typename BlockSamplerFn>
         if (i > 0) {
             const BlockId id = sampleBlock(x, y, z);
             if (isCollidable(id)) {
-                return RaycastHit{x, y, z, prevX, prevY, prevZ, nx, ny, nz, dist, id};
+                const f32 nextT = std::min({tMaxX, tMaxY, tMaxZ, maxDistance});
+                bool hitSurface = true;
+                if (isExposedSmoothSurface(x, y, z, sampleBlock)) {
+                    auto alwaysOk = [](i32, i32, i32) noexcept -> bool { return true; };
+                    const f32 y0 = evalColumnCornerY(x, y, z, x,     z,     sampleBlock, alwaysOk);
+                    const f32 y1 = evalColumnCornerY(x, y, z, x,     z + 1, sampleBlock, alwaysOk);
+                    const f32 y2 = evalColumnCornerY(x, y, z, x + 1, z + 1, sampleBlock, alwaysOk);
+                    const f32 y3 = evalColumnCornerY(x, y, z, x + 1, z,     sampleBlock, alwaysOk);
+                    auto belowAtT = [&](f32 t) noexcept -> bool {
+                        const glm::vec3 p = origin + dir * t;
+                        const f32 sy = interpolateSmoothQuadY(
+                            y0,
+                            y1,
+                            y2,
+                            y3,
+                            p.x - static_cast<f32>(x),
+                            p.z - static_cast<f32>(z));
+                        return p.y <= sy + 0.015f;
+                    };
+                    hitSurface =
+                        belowAtT(dist) || belowAtT(0.5f * (dist + nextT)) || belowAtT(nextT);
+                } else if (isSlab(id)) {
+                    const f32 topY = static_cast<f32>(y) + blockTopHeight(id);
+                    hitSurface =
+                        (origin.y + dir.y * dist <= topY + 0.01f) ||
+                        (origin.y + dir.y * nextT <= topY + 0.01f);
+                }
+
+                if (hitSurface) {
+                    return RaycastHit{x, y, z, prevX, prevY, prevZ, nx, ny, nz, dist, id};
+                }
             }
         }
 

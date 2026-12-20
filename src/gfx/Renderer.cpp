@@ -9,7 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace voxel {
@@ -68,6 +71,124 @@ void appendCuboid(std::vector<glm::vec3>& out, const glm::vec3& mn, const glm::v
         appendCuboid(verts, glm::min(a, b) - t, glm::max(a, b) + t);
     }
     return verts;
+}
+
+struct CpuBranchVertex {
+    glm::vec3 pos{};
+    glm::vec3 normal{};
+};
+
+struct CpuFoliageVertex {
+    glm::vec3 pos{};
+    glm::vec2 uv{};
+    glm::vec3 normal{}; // Flat per-face normal (axis-aligned in local space).
+};
+
+struct BranchMeshData {
+    std::vector<CpuBranchVertex> vertices;
+    std::vector<u32> indices;
+};
+
+struct FoliageMeshData {
+    std::vector<CpuFoliageVertex> vertices;
+    std::vector<u32> indices;
+};
+
+[[nodiscard]] BranchMeshData buildBranchUnitMesh() {
+    BranchMeshData mesh;
+    // Smooth 8-sided tapered cylindrical limb (radius 1 in XZ, height 0..1 in Y)
+    // plus a closed tip cap so branch ends and trunk bends look round and organic.
+    constexpr i32 kSides = 8;
+    constexpr f32 kTwoPi = 6.28318530717958647692f;
+    mesh.vertices.reserve(static_cast<std::size_t>((kSides + 1) * 2 + 1));
+    mesh.indices.reserve(static_cast<std::size_t>(kSides * 9));
+
+    for (i32 i = 0; i <= kSides; ++i) {
+        const f32 ang = (kTwoPi * static_cast<f32>(i % kSides)) / static_cast<f32>(kSides);
+        const f32 cx = std::cos(ang);
+        const f32 cz = std::sin(ang);
+        const glm::vec3 radialNormal{cx, 0.08f, cz};
+        mesh.vertices.push_back(CpuBranchVertex{{cx, 0.0f, cz}, glm::normalize(radialNormal)});
+        mesh.vertices.push_back(CpuBranchVertex{{cx, 1.0f, cz}, glm::normalize(radialNormal)});
+    }
+
+    for (i32 i = 0; i < kSides; ++i) {
+        const u32 b0 = static_cast<u32>(i * 2);
+        const u32 t0 = b0 + 1U;
+        const u32 b1 = b0 + 2U;
+        const u32 t1 = b0 + 3U;
+        // CCW outward winding: cross(t0 - b0, b1 - b0) points radially outward
+        mesh.indices.push_back(b0);
+        mesh.indices.push_back(t0);
+        mesh.indices.push_back(t1);
+        mesh.indices.push_back(b0);
+        mesh.indices.push_back(t1);
+        mesh.indices.push_back(b1);
+    }
+
+    // Domed end-cap vertex at y = 1.05 to seal branch tips cleanly
+    const u32 apexIdx = static_cast<u32>(mesh.vertices.size());
+    mesh.vertices.push_back(CpuBranchVertex{{0.0f, 1.05f, 0.0f}, {0.0f, 1.0f, 0.0f}});
+    for (i32 i = 0; i < kSides; ++i) {
+        const u32 t0 = static_cast<u32>(i * 2 + 1);
+        const u32 t1 = static_cast<u32>((i + 1) * 2 + 1);
+        mesh.indices.push_back(t0);
+        mesh.indices.push_back(apexIdx);
+        mesh.indices.push_back(t1);
+    }
+
+    return mesh;
+}
+
+[[nodiscard]] FoliageMeshData buildFoliageCrossMesh() {
+    FoliageMeshData mesh;
+    mesh.vertices.reserve(12U);
+    mesh.indices.reserve(18U);
+
+    // 3 intersecting 2D foliage cards arranged at 0, 60, and 120 degrees around Y,
+    // each gently tilted (~17 deg) so clusters read as full 3D foliage tufts from
+    // side, 3/4, bottom-up, and top-down views alike.
+    // Right-side-up UVs: top (+Y) -> v = 0.0, bottom (-Y) -> v = 1.0.
+    auto appendQuad = [&](const glm::vec3& botLeft,
+                          const glm::vec3& botRight,
+                          const glm::vec3& topRight,
+                          const glm::vec3& topLeft) {
+        const glm::vec3 normal = glm::normalize(glm::cross(botRight - botLeft, topLeft - botLeft));
+        const u32 base = static_cast<u32>(mesh.vertices.size());
+        mesh.vertices.push_back(CpuFoliageVertex{botLeft,  {0.0f, 1.0f}, normal});
+        mesh.vertices.push_back(CpuFoliageVertex{botRight, {1.0f, 1.0f}, normal});
+        mesh.vertices.push_back(CpuFoliageVertex{topRight, {1.0f, 0.0f}, normal});
+        mesh.vertices.push_back(CpuFoliageVertex{topLeft,  {0.0f, 0.0f}, normal});
+        mesh.indices.push_back(base + 0U);
+        mesh.indices.push_back(base + 1U);
+        mesh.indices.push_back(base + 2U);
+        mesh.indices.push_back(base + 0U);
+        mesh.indices.push_back(base + 2U);
+        mesh.indices.push_back(base + 3U);
+    };
+
+    constexpr f32 kHalfW = 0.80f;
+    constexpr f32 kHalfH = 0.74f;
+    constexpr std::array<f32, 3> kYaws = {0.0f, 1.04719755f, 2.09439510f}; // 0, 60, 120 deg
+    constexpr std::array<f32, 3> kTilts = {0.29f, -0.31f, 0.27f};         // ~17 deg alternating tilt
+
+    for (std::size_t p = 0; p < 3; ++p) {
+        const f32 cy = std::cos(kYaws[p]);
+        const f32 sy = std::sin(kYaws[p]);
+        const f32 ct = std::cos(kTilts[p]);
+        const f32 st = std::sin(kTilts[p]);
+
+        const glm::vec3 rightAxis{cy * kHalfW, 0.0f, sy * kHalfW};
+        const glm::vec3 upAxis{-sy * st * kHalfH, ct * kHalfH, cy * st * kHalfH};
+
+        appendQuad(
+            -rightAxis - upAxis,
+             rightAxis - upAxis,
+             rightAxis + upAxis,
+            -rightAxis + upAxis);
+    }
+
+    return mesh;
 }
 
 // Crosshair in pixel units (scaled to NDC per frame): two 18x2 px rectangles.
@@ -162,7 +283,7 @@ void appendTextString(
 }
 
 [[nodiscard]] glm::vec3 hotbarSwatchColor(BlockId id) noexcept {
-    switch (id) {
+    switch (baseBlock(id)) {
         case BlockId::Grass:      return {0.32f, 0.68f, 0.26f};
         case BlockId::Dirt:       return {0.49f, 0.35f, 0.22f};
         case BlockId::Stone:      return {0.52f, 0.54f, 0.58f};
@@ -179,6 +300,10 @@ void appendTextString(
         case BlockId::DeepStone:  return {0.30f, 0.32f, 0.37f};
         case BlockId::Gravel:     return {0.57f, 0.55f, 0.52f};
         case BlockId::Ice:        return {0.66f, 0.86f, 0.96f};
+        case BlockId::Bedrock:    return {0.14f, 0.14f, 0.17f};
+        case BlockId::MineShaft:  return {0.95f, 0.72f, 0.25f};
+        case BlockId::OreCopper:  return {0.76f, 0.44f, 0.24f};
+        case BlockId::OreIron:    return {0.78f, 0.72f, 0.66f};
         case BlockId::Air:        return {0.0f, 0.0f, 0.0f};
     }
     return {1.0f, 0.0f, 1.0f};
@@ -228,6 +353,105 @@ void uploadEntityCubeMesh(gl::VertexArray& vao, gl::Buffer& vbo) {
     glVertexArrayAttribFormat(
         vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(sizeof(glm::vec3)));
     glVertexArrayAttribBinding(vao.id(), 1, 0);
+}
+
+void uploadEntityVertList(
+    gl::VertexArray& vao,
+    gl::Buffer& vbo,
+    u32& outCount,
+    const std::vector<EntityVertex>& verts) {
+    vao = gl::createVertexArray();
+    vbo = gl::createBuffer();
+
+    const auto bytes = static_cast<GLsizeiptr>(verts.size() * sizeof(EntityVertex));
+    glNamedBufferStorage(vbo.id(), bytes, verts.data(), 0);
+
+    glVertexArrayVertexBuffer(
+        vao.id(), 0, vbo.id(), 0, static_cast<GLsizei>(sizeof(EntityVertex)));
+    glEnableVertexArrayAttrib(vao.id(), 0);
+    glVertexArrayAttribFormat(vao.id(), 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glVertexArrayAttribBinding(vao.id(), 0, 0);
+
+    glEnableVertexArrayAttrib(vao.id(), 1);
+    glVertexArrayAttribFormat(
+        vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(sizeof(glm::vec3)));
+    glVertexArrayAttribBinding(vao.id(), 1, 0);
+
+    outCount = static_cast<u32>(verts.size());
+}
+
+void appendEntityQuad(
+    std::vector<EntityVertex>& out,
+    const glm::vec3& a,
+    const glm::vec3& b,
+    const glm::vec3& c,
+    const glm::vec3& d) {
+    const glm::vec3 e1 = b - a;
+    const glm::vec3 e2 = c - a;
+    const glm::vec3 nRaw = glm::cross(e1, e2);
+    const f32 len = glm::length(nRaw);
+    const glm::vec3 n = (len > 1e-6f) ? (nRaw / len) : glm::vec3{0.0f, 1.0f, 0.0f};
+    out.push_back(EntityVertex{a, n});
+    out.push_back(EntityVertex{b, n});
+    out.push_back(EntityVertex{c, n});
+    out.push_back(EntityVertex{c, n});
+    out.push_back(EntityVertex{d, n});
+    out.push_back(EntityVertex{a, n});
+}
+
+[[nodiscard]] std::vector<EntityVertex> buildBoxPieceVerts(
+    f32 minX, f32 maxX, f32 minY, f32 maxY, f32 minZ, f32 maxZ) {
+    std::vector<EntityVertex> out;
+    out.reserve(36);
+    const glm::vec3 p000{minX, minY, minZ};
+    const glm::vec3 p100{maxX, minY, minZ};
+    const glm::vec3 p110{maxX, maxY, minZ};
+    const glm::vec3 p010{minX, maxY, minZ};
+    const glm::vec3 p001{minX, minY, maxZ};
+    const glm::vec3 p101{maxX, minY, maxZ};
+    const glm::vec3 p111{maxX, maxY, maxZ};
+    const glm::vec3 p011{minX, maxY, maxZ};
+
+    appendEntityQuad(out, p101, p100, p110, p111); // +X
+    appendEntityQuad(out, p000, p001, p011, p010); // -X
+    appendEntityQuad(out, p011, p111, p110, p010); // +Y
+    appendEntityQuad(out, p000, p100, p101, p001); // -Y
+    appendEntityQuad(out, p001, p101, p111, p011); // +Z
+    appendEntityQuad(out, p100, p000, p010, p110); // -Z
+    return out;
+}
+
+[[nodiscard]] std::vector<EntityVertex> buildSlopedPieceVerts(f32 halfSpan, f32 rise, f32 thick) {
+    std::vector<EntityVertex> out;
+    out.reserve(36);
+    const f32 halfT = thick * 0.5f;
+    // Slope rises linearly along +Z from y=0 at z=-halfSpan to y=rise at z=+halfSpan
+    const glm::vec3 b00{-halfSpan, -halfT, -halfSpan};
+    const glm::vec3 b10{ halfSpan, -halfT, -halfSpan};
+    const glm::vec3 b11{ halfSpan, rise - halfT,  halfSpan};
+    const glm::vec3 b01{-halfSpan, rise - halfT,  halfSpan};
+    const glm::vec3 t00{-halfSpan,  halfT, -halfSpan};
+    const glm::vec3 t10{ halfSpan,  halfT, -halfSpan};
+    const glm::vec3 t11{ halfSpan, rise + halfT,  halfSpan};
+    const glm::vec3 t01{-halfSpan, rise + halfT,  halfSpan};
+
+    appendEntityQuad(out, t01, t11, t10, t00); // Top slope (+Y)
+    appendEntityQuad(out, b00, b10, b11, b01); // Bottom slope (-Y)
+    appendEntityQuad(out, b10, b11, t11, t10); // +X side
+    appendEntityQuad(out, b01, b00, t00, t01); // -X side
+    appendEntityQuad(out, b01, b11, t11, t01); // High edge (+Z)
+    appendEntityQuad(out, b10, b00, t00, t10); // Low edge (-Z)
+    return out;
+}
+
+[[nodiscard]] glm::vec3 buildPieceColor(BuildPieceType type) noexcept {
+    switch (type) {
+        case BuildPieceType::Floor: return {0.66f, 0.46f, 0.27f};
+        case BuildPieceType::Wall:  return {0.58f, 0.39f, 0.22f};
+        case BuildPieceType::Ramp:  return {0.72f, 0.51f, 0.30f};
+        case BuildPieceType::Roof:  return {0.50f, 0.32f, 0.19f};
+    }
+    return {0.62f, 0.43f, 0.25f};
 }
 
 [[nodiscard]] f32 lightLevelToFloat(u8 level) noexcept {
@@ -349,7 +573,98 @@ void Renderer::uploadSubMesh(
     out.indexCount = static_cast<u32>(indices.size());
 }
 
-Renderer::Renderer(const std::filesystem::path& shaderDir)
+void Renderer::uploadTerrainSubMesh(
+    GpuSubMesh& out,
+    const std::vector<TerrainVertex>& vertices,
+    const std::vector<u32>& indices) {
+    if (indices.empty()) {
+        return;
+    }
+
+    out.vao = gl::createVertexArray();
+    out.vbo = gl::createBuffer();
+    out.ebo = gl::createBuffer();
+
+    const auto vertexBytes = static_cast<GLsizeiptr>(vertices.size() * sizeof(TerrainVertex));
+    const auto indexBytes = static_cast<GLsizeiptr>(indices.size() * sizeof(u32));
+
+    glNamedBufferStorage(out.vbo.id(), vertexBytes, vertices.data(), 0);
+    glNamedBufferStorage(out.ebo.id(), indexBytes, indices.data(), 0);
+
+    glVertexArrayVertexBuffer(
+        out.vao.id(), 0, out.vbo.id(), 0, static_cast<GLsizei>(sizeof(TerrainVertex)));
+    glVertexArrayElementBuffer(out.vao.id(), out.ebo.id());
+
+    glEnableVertexArrayAttrib(out.vao.id(), 0);
+    glVertexArrayAttribFormat(out.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(TerrainVertex, position)));
+    glVertexArrayAttribBinding(out.vao.id(), 0, 0);
+
+    glEnableVertexArrayAttrib(out.vao.id(), 1);
+    glVertexArrayAttribFormat(out.vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(TerrainVertex, normal)));
+    glVertexArrayAttribBinding(out.vao.id(), 1, 0);
+
+    glEnableVertexArrayAttrib(out.vao.id(), 2);
+    glVertexArrayAttribFormat(out.vao.id(), 2, 1, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(TerrainVertex, paintDirt)));
+    glVertexArrayAttribBinding(out.vao.id(), 2, 0);
+
+    glEnableVertexArrayAttrib(out.vao.id(), 3);
+    glVertexArrayAttribFormat(out.vao.id(), 3, 1, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(TerrainVertex, waterDepth)));
+    glVertexArrayAttribBinding(out.vao.id(), 3, 0);
+
+    glEnableVertexArrayAttrib(out.vao.id(), 4);
+    glVertexArrayAttribFormat(out.vao.id(), 4, 2, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(TerrainVertex, flowVel)));
+    glVertexArrayAttribBinding(out.vao.id(), 4, 0);
+
+    out.indexCount = static_cast<u32>(indices.size());
+}
+
+gl::Texture Renderer::buildFoliageArray() const {
+    ensureMockFoliageTexturesExist(foliageTextureDir_);
+
+    const RgbaImage oak = loadRgbaImage(foliageTextureDir_ / "foliage_oak.png");
+    const RgbaImage pine = loadRgbaImage(foliageTextureDir_ / "foliage_pine.png");
+    if (oak.width <= 0 || pine.width <= 0 || oak.width != pine.width ||
+        oak.height != pine.height) {
+        throw std::runtime_error(
+            "foliage_oak.png and foliage_pine.png must have identical non-zero dimensions");
+    }
+
+    i32 levels = 1;
+    const i32 maxDim = std::max(oak.width, oak.height);
+    while ((1 << levels) < maxDim) {
+        ++levels;
+    }
+
+    gl::Texture texture = gl::createTexture(GL_TEXTURE_2D_ARRAY);
+    glTextureStorage3D(
+        texture.id(),
+        levels,
+        GL_RGBA8,
+        static_cast<GLsizei>(oak.width),
+        static_cast<GLsizei>(oak.height),
+        2);
+
+    const GLsizei w = static_cast<GLsizei>(oak.width);
+    const GLsizei h = static_cast<GLsizei>(oak.height);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTextureSubImage3D(
+        texture.id(), 0, 0, 0, 0, w, h, 1, GL_RGBA, GL_UNSIGNED_BYTE, oak.pixels.data());
+    glTextureSubImage3D(
+        texture.id(), 0, 0, 0, 1, w, h, 1, GL_RGBA, GL_UNSIGNED_BYTE, pine.pixels.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glGenerateTextureMipmap(texture.id());
+
+    // Smooth painterly filtering (RGB edges are dilated in loadRgbaImage so zero dark halos).
+    glTextureParameteri(texture.id(), GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTextureParameteri(texture.id(), GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(texture.id(), GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTextureParameteri(texture.id(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return texture;
+}
+
+Renderer::Renderer(
+    const std::filesystem::path& shaderDir,
+    const std::filesystem::path& textureDir)
     : voxelProgram_(gl::loadShaderProgram(
           shaderDir / "voxel.vert",
           shaderDir / "voxel.frag")),
@@ -365,9 +680,26 @@ Renderer::Renderer(const std::filesystem::path& shaderDir)
       entityProgram_(gl::loadShaderProgram(
           shaderDir / "entity.vert",
           shaderDir / "entity.frag")),
-      lodProgram_(gl::loadShaderProgram(
-          shaderDir / "lod.vert",
-          shaderDir / "lod.frag")) {
+      terrainProgram_(gl::loadShaderProgram(
+          shaderDir / "terrain.vert",
+          shaderDir / "terrain.frag")),
+      shadowTerrainProgram_(gl::loadShaderProgram(
+          shaderDir / "shadow_terrain.vert",
+          shaderDir / "shadow.frag")),
+      riverProgram_(gl::loadShaderProgram(
+          shaderDir / "river.vert",
+          shaderDir / "river.frag")),
+      foliageTextureDir_(textureDir),
+      foliageArray_(buildFoliageArray()),
+      treeProgram_(gl::loadShaderProgram(
+          shaderDir / "tree.vert",
+          shaderDir / "tree.frag")),
+      shadowProgram_(gl::loadShaderProgram(
+          shaderDir / "shadow.vert",
+          shaderDir / "shadow.frag")),
+      shadowTreeProgram_(gl::loadShaderProgram(
+          shaderDir / "shadow_tree.vert",
+          shaderDir / "shadow_tree.frag")) {
     locViewProj_ = glGetUniformLocation(voxelProgram_.id(), "u_ViewProj");
     locChunkOrigin_ = glGetUniformLocation(voxelProgram_.id(), "u_ChunkOrigin");
     locCameraPos_ = glGetUniformLocation(voxelProgram_.id(), "u_CameraPos");
@@ -377,26 +709,17 @@ Renderer::Renderer(const std::filesystem::path& shaderDir)
     locFogStart_ = glGetUniformLocation(voxelProgram_.id(), "u_FogStart");
     locFogEnd_ = glGetUniformLocation(voxelProgram_.id(), "u_FogEnd");
     locAlpha_ = glGetUniformLocation(voxelProgram_.id(), "u_Alpha");
+    locVoxelLightSpace_ = glGetUniformLocation(voxelProgram_.id(), "u_LightSpace");
+    locVoxelShadowsEnabled_ = glGetUniformLocation(voxelProgram_.id(), "u_ShadowsEnabled");
+    const GLint locVoxelShadowMap = glGetUniformLocation(voxelProgram_.id(), "u_ShadowMap");
+    if (locVoxelShadowMap >= 0) {
+        glProgramUniform1i(voxelProgram_.id(), locVoxelShadowMap, 1);
+    }
 
     if (locViewProj_ < 0 || locChunkOrigin_ < 0 || locCameraPos_ < 0 || locSkyColor_ < 0 ||
         locSunDir_ < 0 || locSunIntensity_ < 0 || locFogStart_ < 0 || locFogEnd_ < 0 ||
-        locAlpha_ < 0) {
+        locAlpha_ < 0 || locVoxelLightSpace_ < 0 || locVoxelShadowsEnabled_ < 0) {
         throw std::runtime_error("Missing required uniform in voxel shader program");
-    }
-
-    locLodViewProj_ = glGetUniformLocation(lodProgram_.id(), "u_ViewProj");
-    locLodCameraPos_ = glGetUniformLocation(lodProgram_.id(), "u_CameraPos");
-    locLodSkyColor_ = glGetUniformLocation(lodProgram_.id(), "u_SkyColor");
-    locLodSunDir_ = glGetUniformLocation(lodProgram_.id(), "u_SunDir");
-    locLodSunIntensity_ = glGetUniformLocation(lodProgram_.id(), "u_SunIntensity");
-    locLodFogStart_ = glGetUniformLocation(lodProgram_.id(), "u_FogStart");
-    locLodFogEnd_ = glGetUniformLocation(lodProgram_.id(), "u_FogEnd");
-    locLodMaskOrigin_ = glGetUniformLocation(lodProgram_.id(), "u_MaskOriginChunk");
-    locLodMaskSize_ = glGetUniformLocation(lodProgram_.id(), "u_MaskSize");
-    if (locLodViewProj_ < 0 || locLodCameraPos_ < 0 || locLodSkyColor_ < 0 ||
-        locLodSunDir_ < 0 || locLodSunIntensity_ < 0 || locLodFogStart_ < 0 ||
-        locLodFogEnd_ < 0 || locLodMaskOrigin_ < 0 || locLodMaskSize_ < 0) {
-        throw std::runtime_error("Missing required uniform in lod shader program");
     }
 
     locOverlayMvp_ = glGetUniformLocation(overlayProgram_.id(), "u_Mvp");
@@ -426,12 +749,258 @@ Renderer::Renderer(const std::filesystem::path& shaderDir)
     locEntityFogEnd_ = glGetUniformLocation(entityProgram_.id(), "u_FogEnd");
     locEntityBlockLight_ = glGetUniformLocation(entityProgram_.id(), "u_BlockLight");
     locEntitySkyLight_ = glGetUniformLocation(entityProgram_.id(), "u_SkyLight");
+    locEntityLightSpace_ = glGetUniformLocation(entityProgram_.id(), "u_LightSpace");
+    locEntityShadowsEnabled_ = glGetUniformLocation(entityProgram_.id(), "u_ShadowsEnabled");
+    const GLint locEntityShadowMap = glGetUniformLocation(entityProgram_.id(), "u_ShadowMap");
+    if (locEntityShadowMap >= 0) {
+        glProgramUniform1i(entityProgram_.id(), locEntityShadowMap, 1);
+    }
     if (locEntityViewProj_ < 0 || locEntityModel_ < 0 || locEntityColor_ < 0 ||
         locEntityCameraPos_ < 0 || locEntitySkyColor_ < 0 || locEntitySunDir_ < 0 ||
         locEntitySunIntensity_ < 0 || locEntityFogStart_ < 0 || locEntityFogEnd_ < 0 ||
-        locEntityBlockLight_ < 0 || locEntitySkyLight_ < 0) {
+        locEntityBlockLight_ < 0 || locEntitySkyLight_ < 0 || locEntityLightSpace_ < 0 ||
+        locEntityShadowsEnabled_ < 0) {
         throw std::runtime_error("Missing required uniform in entity shader program");
     }
+
+    locTreeViewProj_ = glGetUniformLocation(treeProgram_.id(), "u_ViewProj");
+    locTreeTimeSec_ = glGetUniformLocation(treeProgram_.id(), "u_TimeSec");
+    locTreeCameraPos_ = glGetUniformLocation(treeProgram_.id(), "u_CameraPos");
+    locTreeSkyColor_ = glGetUniformLocation(treeProgram_.id(), "u_SkyColor");
+    locTreeSunDir_ = glGetUniformLocation(treeProgram_.id(), "u_SunDir");
+    locTreeSunIntensity_ = glGetUniformLocation(treeProgram_.id(), "u_SunIntensity");
+    locTreeFogStart_ = glGetUniformLocation(treeProgram_.id(), "u_FogStart");
+    locTreeFogEnd_ = glGetUniformLocation(treeProgram_.id(), "u_FogEnd");
+    locTreeLightSpace_ = glGetUniformLocation(treeProgram_.id(), "u_LightSpace");
+    locTreeShadowsEnabled_ = glGetUniformLocation(treeProgram_.id(), "u_ShadowsEnabled");
+    locTreeIsFoliage_ = glGetUniformLocation(treeProgram_.id(), "u_IsFoliage");
+    const GLint locTreeShadowMap = glGetUniformLocation(treeProgram_.id(), "u_ShadowMap");
+    const GLint locTreeFoliageArray =
+        glGetUniformLocation(treeProgram_.id(), "u_FoliageArray");
+    if (locTreeShadowMap >= 0) {
+        glProgramUniform1i(treeProgram_.id(), locTreeShadowMap, 1);
+    }
+    if (locTreeFoliageArray >= 0) {
+        glProgramUniform1i(treeProgram_.id(), locTreeFoliageArray, 0);
+    }
+    if (locTreeViewProj_ < 0 || locTreeTimeSec_ < 0 || locTreeCameraPos_ < 0 ||
+        locTreeSkyColor_ < 0 || locTreeSunDir_ < 0 || locTreeSunIntensity_ < 0 ||
+        locTreeFogStart_ < 0 || locTreeFogEnd_ < 0 || locTreeLightSpace_ < 0 ||
+        locTreeShadowsEnabled_ < 0 || locTreeIsFoliage_ < 0 || locTreeFoliageArray < 0) {
+        throw std::runtime_error("Missing required uniform in tree shader program");
+    }
+
+    // Shadow map FBO + 2048x2048 hardware PCF depth texture (OpenGL 4.6 DSA)
+    locShadowLightSpace_ = glGetUniformLocation(shadowProgram_.id(), "u_LightSpace");
+    locShadowChunkOrigin_ = glGetUniformLocation(shadowProgram_.id(), "u_ChunkOrigin");
+    locShadowTreeLightSpace_ = glGetUniformLocation(shadowTreeProgram_.id(), "u_LightSpace");
+    locShadowTreeTimeSec_ = glGetUniformLocation(shadowTreeProgram_.id(), "u_TimeSec");
+    locShadowTreeIsFoliage_ = glGetUniformLocation(shadowTreeProgram_.id(), "u_IsFoliage");
+    const GLint locShadowTreeFoliageArray =
+        glGetUniformLocation(shadowTreeProgram_.id(), "u_FoliageArray");
+    if (locShadowTreeFoliageArray >= 0) {
+        glProgramUniform1i(shadowTreeProgram_.id(), locShadowTreeFoliageArray, 0);
+    }
+    if (locShadowLightSpace_ < 0 || locShadowChunkOrigin_ < 0 ||
+        locShadowTreeLightSpace_ < 0 || locShadowTreeTimeSec_ < 0 ||
+        locShadowTreeIsFoliage_ < 0 || locShadowTreeFoliageArray < 0) {
+        throw std::runtime_error("Missing required uniform in shadow shader program");
+    }
+
+    // Valheim-style continuous heightmap terrain & shadow shaders
+    locTerrainViewProj_ = glGetUniformLocation(terrainProgram_.id(), "u_ViewProj");
+    locTerrainChunkOrigin_ = glGetUniformLocation(terrainProgram_.id(), "u_ChunkOrigin");
+    locTerrainCameraPos_ = glGetUniformLocation(terrainProgram_.id(), "u_CameraPos");
+    locTerrainSkyColor_ = glGetUniformLocation(terrainProgram_.id(), "u_SkyColor");
+    locTerrainSunDir_ = glGetUniformLocation(terrainProgram_.id(), "u_SunDir");
+    locTerrainSunIntensity_ = glGetUniformLocation(terrainProgram_.id(), "u_SunIntensity");
+    locTerrainFogStart_ = glGetUniformLocation(terrainProgram_.id(), "u_FogStart");
+    locTerrainFogEnd_ = glGetUniformLocation(terrainProgram_.id(), "u_FogEnd");
+    locTerrainWaterLevel_ = glGetUniformLocation(terrainProgram_.id(), "u_WaterLevel");
+    locTerrainSnowLevel_ = glGetUniformLocation(terrainProgram_.id(), "u_SnowLevel");
+    locTerrainTimeSec_ = glGetUniformLocation(terrainProgram_.id(), "u_TimeSec");
+    locTerrainIsWaterPass_ = glGetUniformLocation(terrainProgram_.id(), "u_IsWaterPass");
+    locTerrainLightSpace_ = glGetUniformLocation(terrainProgram_.id(), "u_LightSpace");
+    locTerrainShadowsEnabled_ = glGetUniformLocation(terrainProgram_.id(), "u_ShadowsEnabled");
+    const GLint locTerrainShadowMap = glGetUniformLocation(terrainProgram_.id(), "u_ShadowMap");
+    if (locTerrainShadowMap >= 0) {
+        glProgramUniform1i(terrainProgram_.id(), locTerrainShadowMap, 1);
+    }
+    if (locTerrainViewProj_ < 0 || locTerrainChunkOrigin_ < 0 || locTerrainCameraPos_ < 0 ||
+        locTerrainSkyColor_ < 0 || locTerrainSunDir_ < 0 || locTerrainSunIntensity_ < 0 ||
+        locTerrainFogStart_ < 0 || locTerrainFogEnd_ < 0 || locTerrainWaterLevel_ < 0 ||
+        locTerrainSnowLevel_ < 0 || locTerrainTimeSec_ < 0 || locTerrainIsWaterPass_ < 0 ||
+        locTerrainLightSpace_ < 0 || locTerrainShadowsEnabled_ < 0) {
+        throw std::runtime_error("Missing required uniform in terrain shader program");
+    }
+
+    locShadowTerrainLightSpace_ = glGetUniformLocation(shadowTerrainProgram_.id(), "u_LightSpace");
+    locShadowTerrainChunkOrigin_ = glGetUniformLocation(shadowTerrainProgram_.id(), "u_ChunkOrigin");
+    if (locShadowTerrainLightSpace_ < 0 || locShadowTerrainChunkOrigin_ < 0) {
+        throw std::runtime_error("Missing required uniform in shadow_terrain shader program");
+    }
+
+    locRiverViewProj_ = glGetUniformLocation(riverProgram_.id(), "u_ViewProj");
+    locRiverCameraPos_ = glGetUniformLocation(riverProgram_.id(), "u_CameraPos");
+    locRiverSkyColor_ = glGetUniformLocation(riverProgram_.id(), "u_SkyColor");
+    locRiverSunDir_ = glGetUniformLocation(riverProgram_.id(), "u_SunDir");
+    locRiverSunIntensity_ = glGetUniformLocation(riverProgram_.id(), "u_SunIntensity");
+    locRiverFogStart_ = glGetUniformLocation(riverProgram_.id(), "u_FogStart");
+    locRiverFogEnd_ = glGetUniformLocation(riverProgram_.id(), "u_FogEnd");
+    locRiverTimeSec_ = glGetUniformLocation(riverProgram_.id(), "u_TimeSec");
+    if (locRiverViewProj_ < 0 || locRiverCameraPos_ < 0 || locRiverSkyColor_ < 0 ||
+        locRiverSunDir_ < 0 || locRiverSunIntensity_ < 0 || locRiverFogStart_ < 0 ||
+        locRiverFogEnd_ < 0 || locRiverTimeSec_ < 0) {
+        throw std::runtime_error("Missing required uniform in river shader program");
+    }
+
+    shadowDepthTex_ = gl::createTexture(GL_TEXTURE_2D);
+    glTextureStorage2D(
+        shadowDepthTex_.id(), 1, GL_DEPTH_COMPONENT24, kShadowMapSize, kShadowMapSize);
+    glTextureParameteri(shadowDepthTex_.id(), GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTextureParameteri(shadowDepthTex_.id(), GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(shadowDepthTex_.id(), GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    glTextureParameteri(shadowDepthTex_.id(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    constexpr std::array<f32, 4> kShadowBorder = {1.0f, 1.0f, 1.0f, 1.0f};
+    glTextureParameterfv(shadowDepthTex_.id(), GL_TEXTURE_BORDER_COLOR, kShadowBorder.data());
+    glTextureParameteri(
+        shadowDepthTex_.id(), GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    glTextureParameteri(shadowDepthTex_.id(), GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+
+    shadowFbo_ = gl::createFramebuffer();
+    glNamedFramebufferTexture(
+        shadowFbo_.id(), GL_DEPTH_ATTACHMENT, shadowDepthTex_.id(), 0);
+    glNamedFramebufferDrawBuffer(shadowFbo_.id(), GL_NONE);
+    glNamedFramebufferReadBuffer(shadowFbo_.id(), GL_NONE);
+    if (glCheckNamedFramebufferStatus(shadowFbo_.id(), GL_FRAMEBUFFER) !=
+        GL_FRAMEBUFFER_COMPLETE) {
+        throw std::runtime_error("Shadow map framebuffer is incomplete");
+    }
+
+    auto initBranchMesh = [](InstancedTreeMesh& out, const BranchMeshData& data) {
+        out.vao = gl::createVertexArray();
+        out.vbo = gl::createBuffer();
+        out.ebo = gl::createBuffer();
+        out.instanceVbo = gl::createBuffer();
+
+        glNamedBufferStorage(
+            out.vbo.id(),
+            static_cast<GLsizeiptr>(data.vertices.size() * sizeof(CpuBranchVertex)),
+            data.vertices.data(),
+            0);
+        glNamedBufferStorage(
+            out.ebo.id(),
+            static_cast<GLsizeiptr>(data.indices.size() * sizeof(u32)),
+            data.indices.data(),
+            0);
+
+        out.instanceCapacity = 4096U;
+        glNamedBufferData(
+            out.instanceVbo.id(),
+            static_cast<GLsizeiptr>(out.instanceCapacity * sizeof(BranchInstanceData)),
+            nullptr,
+            GL_DYNAMIC_DRAW);
+
+        glVertexArrayVertexBuffer(
+            out.vao.id(), 0, out.vbo.id(), 0, static_cast<GLsizei>(sizeof(CpuBranchVertex)));
+        glVertexArrayElementBuffer(out.vao.id(), out.ebo.id());
+
+        glEnableVertexArrayAttrib(out.vao.id(), 0);
+        glVertexArrayAttribFormat(out.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, 0);
+        glVertexArrayAttribBinding(out.vao.id(), 0, 0);
+
+        glEnableVertexArrayAttrib(out.vao.id(), 1);
+        glVertexArrayAttribFormat(
+            out.vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(sizeof(glm::vec3)));
+        glVertexArrayAttribBinding(out.vao.id(), 1, 0);
+
+        glVertexArrayVertexBuffer(
+            out.vao.id(),
+            1,
+            out.instanceVbo.id(),
+            0,
+            static_cast<GLsizei>(sizeof(BranchInstanceData)));
+        glVertexArrayBindingDivisor(out.vao.id(), 1, 1);
+        for (GLuint col = 0U; col < 4U; ++col) {
+            glEnableVertexArrayAttrib(out.vao.id(), 3U + col);
+            glVertexArrayAttribFormat(
+                out.vao.id(),
+                3U + col,
+                4,
+                GL_FLOAT,
+                GL_FALSE,
+                static_cast<GLuint>(col * sizeof(glm::vec4)));
+            glVertexArrayAttribBinding(out.vao.id(), 3U + col, 1);
+        }
+        out.indexCount = static_cast<u32>(data.indices.size());
+    };
+
+    auto initFoliageMesh = [](InstancedTreeMesh& out, const FoliageMeshData& data) {
+        out.vao = gl::createVertexArray();
+        out.vbo = gl::createBuffer();
+        out.ebo = gl::createBuffer();
+        out.instanceVbo = gl::createBuffer();
+
+        glNamedBufferStorage(
+            out.vbo.id(),
+            static_cast<GLsizeiptr>(data.vertices.size() * sizeof(CpuFoliageVertex)),
+            data.vertices.data(),
+            0);
+        glNamedBufferStorage(
+            out.ebo.id(),
+            static_cast<GLsizeiptr>(data.indices.size() * sizeof(u32)),
+            data.indices.data(),
+            0);
+
+        out.instanceCapacity = 4096U;
+        glNamedBufferData(
+            out.instanceVbo.id(),
+            static_cast<GLsizeiptr>(out.instanceCapacity * sizeof(FoliageInstanceData)),
+            nullptr,
+            GL_DYNAMIC_DRAW);
+
+        glVertexArrayVertexBuffer(
+            out.vao.id(), 0, out.vbo.id(), 0, static_cast<GLsizei>(sizeof(CpuFoliageVertex)));
+        glVertexArrayElementBuffer(out.vao.id(), out.ebo.id());
+
+        glEnableVertexArrayAttrib(out.vao.id(), 0);
+        glVertexArrayAttribFormat(out.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, 0);
+        glVertexArrayAttribBinding(out.vao.id(), 0, 0);
+
+        glEnableVertexArrayAttrib(out.vao.id(), 1);
+        glVertexArrayAttribFormat(
+            out.vao.id(), 1, 2, GL_FLOAT, GL_FALSE, static_cast<GLuint>(sizeof(glm::vec3)));
+        glVertexArrayAttribBinding(out.vao.id(), 1, 0);
+
+        glEnableVertexArrayAttrib(out.vao.id(), 2);
+        glVertexArrayAttribFormat(
+            out.vao.id(), 2, 3, GL_FLOAT, GL_FALSE,
+            static_cast<GLuint>(sizeof(glm::vec3) + sizeof(glm::vec2)));
+        glVertexArrayAttribBinding(out.vao.id(), 2, 0);
+
+        glVertexArrayVertexBuffer(
+            out.vao.id(),
+            1,
+            out.instanceVbo.id(),
+            0,
+            static_cast<GLsizei>(sizeof(FoliageInstanceData)));
+        glVertexArrayBindingDivisor(out.vao.id(), 1, 1);
+        for (GLuint col = 0U; col < 5U; ++col) {
+            glEnableVertexArrayAttrib(out.vao.id(), 3U + col);
+            glVertexArrayAttribFormat(
+                out.vao.id(),
+                3U + col,
+                4,
+                GL_FLOAT,
+                GL_FALSE,
+                static_cast<GLuint>(col * sizeof(glm::vec4)));
+            glVertexArrayAttribBinding(out.vao.id(), 3U + col, 1);
+        }
+        out.indexCount = static_cast<u32>(data.indices.size());
+    };
+
+    initBranchMesh(branchMesh_, buildBranchUnitMesh());
+    initFoliageMesh(foliageMesh_, buildFoliageCrossMesh());
 
     const std::vector<glm::vec3> boxTris = buildSelectionBoxTris();
     uploadOverlayMesh(boxVao_, boxVbo_, boxTris.data(), boxTris.size());
@@ -439,6 +1008,50 @@ Renderer::Renderer(const std::filesystem::path& shaderDir)
     uploadOverlayMesh(arrowVao_, arrowVbo_, kArrowTris.data(), kArrowTris.size());
     uploadMapQuadMesh(mapQuadVao_, mapQuadVbo_);
     uploadEntityCubeMesh(cubeVao_, cubeVbo_);
+
+    // Build-piece unit meshes matching src/world/BuildSystem.cpp dimensions
+    {
+        const f32 half = kBuildGridSize * 0.5f;
+        const f32 halfThick = kBuildThickness * 0.5f;
+        uploadEntityVertList(
+            buildMeshes_[0].vao, buildMeshes_[0].vbo, buildMeshes_[0].vertexCount,
+            buildBoxPieceVerts(-half, half, 0.0f, kBuildThickness, -half, half));
+        uploadEntityVertList(
+            buildMeshes_[1].vao, buildMeshes_[1].vbo, buildMeshes_[1].vertexCount,
+            buildBoxPieceVerts(-half, half, 0.0f, kBuildWallHeight, -halfThick, halfThick));
+        uploadEntityVertList(
+            buildMeshes_[2].vao, buildMeshes_[2].vbo, buildMeshes_[2].vertexCount,
+            buildSlopedPieceVerts(half, kBuildWallHeight, kBuildThickness));
+        uploadEntityVertList(
+            buildMeshes_[3].vao, buildMeshes_[3].vbo, buildMeshes_[3].vertexCount,
+            buildSlopedPieceVerts(half, kBuildWallHeight * 0.5f, kBuildThickness));
+    }
+
+    // Soft-brush ground ring (32 segments flat ribbon around origin, radius = 1.0)
+    {
+        constexpr i32 kSegments = 40;
+        constexpr f32 kTwoPi = 6.28318530717958647692f;
+        constexpr f32 kInner = 0.94f;
+        constexpr f32 kOuter = 1.04f;
+        std::vector<glm::vec3> ringTris;
+        ringTris.reserve(static_cast<std::size_t>(kSegments * 6));
+        for (i32 i = 0; i < kSegments; ++i) {
+            const f32 a0 = (kTwoPi * static_cast<f32>(i)) / static_cast<f32>(kSegments);
+            const f32 a1 = (kTwoPi * static_cast<f32>(i + 1)) / static_cast<f32>(kSegments);
+            const glm::vec3 p0i{std::cos(a0) * kInner, 0.08f, std::sin(a0) * kInner};
+            const glm::vec3 p0o{std::cos(a0) * kOuter, 0.08f, std::sin(a0) * kOuter};
+            const glm::vec3 p1i{std::cos(a1) * kInner, 0.08f, std::sin(a1) * kInner};
+            const glm::vec3 p1o{std::cos(a1) * kOuter, 0.08f, std::sin(a1) * kOuter};
+            ringTris.push_back(p0i);
+            ringTris.push_back(p0o);
+            ringTris.push_back(p1o);
+            ringTris.push_back(p1o);
+            ringTris.push_back(p1i);
+            ringTris.push_back(p0i);
+        }
+        brushRingVertCount_ = static_cast<u32>(ringTris.size());
+        uploadOverlayMesh(brushRingVao_, brushRingVbo_, ringTris.data(), ringTris.size());
+    }
 
     // Dynamic VBO for 3D mob path ribbons
     pathVao_ = gl::createVertexArray();
@@ -501,6 +1114,11 @@ Renderer::Renderer(const std::filesystem::path& shaderDir)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 
+void Renderer::reloadFoliageTextures() {
+    gl::Texture next = buildFoliageArray();
+    foliageArray_ = std::move(next);
+}
+
 ChunkGpuMesh Renderer::uploadChunkMesh(const ChunkMeshData& meshData) const {
     ChunkGpuMesh gpu;
     uploadSubMesh(gpu.opaque, meshData.vertices, meshData.indices);
@@ -508,8 +1126,15 @@ ChunkGpuMesh Renderer::uploadChunkMesh(const ChunkMeshData& meshData) const {
     return gpu;
 }
 
-LodGpuMesh Renderer::uploadLodMesh(const LodMeshData& meshData) const {
-    LodGpuMesh gpu;
+TerrainChunkGpuMesh Renderer::uploadTerrainMesh(const TerrainMeshData& meshData) const {
+    TerrainChunkGpuMesh gpu;
+    uploadTerrainSubMesh(gpu.terrain, meshData.vertices, meshData.indices);
+    uploadTerrainSubMesh(gpu.water, meshData.waterVertices, meshData.waterIndices);
+    return gpu;
+}
+
+RiverGpuMesh Renderer::uploadRiverMesh(const RiverRibbonMeshData& meshData) const {
+    RiverGpuMesh gpu;
     if (meshData.empty()) {
         return gpu;
     }
@@ -518,59 +1143,33 @@ LodGpuMesh Renderer::uploadLodMesh(const LodMeshData& meshData) const {
     gpu.vbo = gl::createBuffer();
     gpu.ebo = gl::createBuffer();
 
-    const auto vertexBytes = static_cast<GLsizeiptr>(meshData.vertices.size() * sizeof(LodVertex));
+    const auto vertexBytes = static_cast<GLsizeiptr>(meshData.vertices.size() * sizeof(RiverRibbonVertex));
     const auto indexBytes = static_cast<GLsizeiptr>(meshData.indices.size() * sizeof(u32));
-
     glNamedBufferStorage(gpu.vbo.id(), vertexBytes, meshData.vertices.data(), 0);
     glNamedBufferStorage(gpu.ebo.id(), indexBytes, meshData.indices.data(), 0);
 
     glVertexArrayVertexBuffer(
-        gpu.vao.id(), 0, gpu.vbo.id(), 0, static_cast<GLsizei>(sizeof(LodVertex)));
+        gpu.vao.id(), 0, gpu.vbo.id(), 0, static_cast<GLsizei>(sizeof(RiverRibbonVertex)));
     glVertexArrayElementBuffer(gpu.vao.id(), gpu.ebo.id());
 
     glEnableVertexArrayAttrib(gpu.vao.id(), 0);
-    glVertexArrayAttribFormat(gpu.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, 0);
+    glVertexArrayAttribFormat(gpu.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(RiverRibbonVertex, position)));
     glVertexArrayAttribBinding(gpu.vao.id(), 0, 0);
 
     glEnableVertexArrayAttrib(gpu.vao.id(), 1);
-    glVertexArrayAttribFormat(
-        gpu.vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(sizeof(glm::vec3)));
+    glVertexArrayAttribFormat(gpu.vao.id(), 1, 2, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(RiverRibbonVertex, uv)));
     glVertexArrayAttribBinding(gpu.vao.id(), 1, 0);
 
     glEnableVertexArrayAttrib(gpu.vao.id(), 2);
-    glVertexArrayAttribFormat(
-        gpu.vao.id(), 2, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(sizeof(glm::vec3) * 2));
+    glVertexArrayAttribFormat(gpu.vao.id(), 2, 1, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(RiverRibbonVertex, steepness)));
     glVertexArrayAttribBinding(gpu.vao.id(), 2, 0);
+
+    glEnableVertexArrayAttrib(gpu.vao.id(), 3);
+    glVertexArrayAttribFormat(gpu.vao.id(), 3, 1, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(RiverRibbonVertex, edgeFade)));
+    glVertexArrayAttribBinding(gpu.vao.id(), 3, 0);
 
     gpu.indexCount = static_cast<u32>(meshData.indices.size());
     return gpu;
-}
-
-void Renderer::updateNearMaskTexture(
-    i32 originChunkX,
-    i32 originChunkZ,
-    i32 size,
-    const u8* maskData) {
-    if (size <= 0 || !maskData) {
-        return;
-    }
-
-    if (!nearMaskTexture_ || nearMaskSize_ != size) {
-        nearMaskTexture_ = gl::createTexture(GL_TEXTURE_2D);
-        glTextureStorage2D(nearMaskTexture_.id(), 1, GL_R8, size, size);
-        glTextureParameteri(nearMaskTexture_.id(), GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTextureParameteri(nearMaskTexture_.id(), GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTextureParameteri(nearMaskTexture_.id(), GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTextureParameteri(nearMaskTexture_.id(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        nearMaskSize_ = size;
-    }
-
-    nearMaskOriginX_ = originChunkX;
-    nearMaskOriginZ_ = originChunkZ;
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTextureSubImage2D(
-        nearMaskTexture_.id(), 0, 0, 0, size, size, GL_RED, GL_UNSIGNED_BYTE, maskData);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
 void Renderer::updateMapTexture(i32 width, i32 height, const u8* rgbaPixels) {
@@ -606,17 +1205,13 @@ RenderStats Renderer::renderFrame(
     const ChatSystem* chat,
     f64 nowSec,
     bool drawMobPaths,
-    bool drawHorizonLod,
-    const WorldGenUi* worldGenUi) const {
+    const WorldGenUi* worldGenUi,
+    std::optional<BrushRingOverlay> brushRing,
+    const CraftUi* craftUi,
+    std::optional<BuildGhostOverlay> buildGhost,
+    const HotbarHudState* hotbarHud) const {
     const i32 safeWidth = std::max(viewportWidth, 1);
     const i32 safeHeight = std::max(viewportHeight, 1);
-
-    glViewport(0, 0, safeWidth, safeHeight);
-    glClearColor(daylight.skyColor.r, daylight.skyColor.g, daylight.skyColor.b, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    glEnable(GL_DEPTH_TEST);
-    glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
 
     const auto& camTransform = registry.get<Transform>(cameraEntity);
     const auto& camera = registry.get<Camera>(cameraEntity);
@@ -624,6 +1219,269 @@ RenderStats Renderer::renderFrame(
     const f32 aspect = static_cast<f32>(safeWidth) / static_cast<f32>(safeHeight);
     const glm::mat4 viewProj = camera.projectionMatrix(aspect) * camera.viewMatrix(camTransform);
     const Frustum frustum = Frustum::fromViewProj(viewProj);
+    const glm::vec3 chunkExtent{static_cast<f32>(kChunkSize)};
+
+    // CPU-expands every visible tree skeleton into two shared instance streams:
+    // all boxy branch segments in one buffer, all blocky foliage cubes in another.
+    branchInstances_.clear();
+    foliageInstances_.clear();
+    const auto treeView = registry.view<const TreeEntity>();
+    for (const auto [entity, tree] : treeView.each()) {
+        const TreeSkeleton& skeleton = tree.skeleton;
+        if (skeleton.branches.empty() && skeleton.foliage.empty()) {
+            continue;
+        }
+
+        glm::mat4 model = glm::translate(glm::mat4{1.0f}, tree.basePos);
+        if (tree.falling) {
+            const f32 t = std::clamp(tree.fallProgress, 0.0f, 1.0f);
+            const f32 eased = t * t;
+            const f32 fallAngle = eased * glm::radians(88.0f);
+            const glm::vec3 axis{-tree.fallDir.y, 0.0f, tree.fallDir.x};
+            if (glm::dot(axis, axis) > 1e-4f) {
+                model = glm::rotate(model, fallAngle, glm::normalize(axis));
+            }
+        } else if (tree.shakeTimer > 0.0f) {
+            const f32 wobble = std::sin(tree.shakeTimer * 48.0f) * tree.shakeTimer * 0.45f;
+            model = glm::rotate(model, wobble, glm::vec3{0.0f, 0.0f, 1.0f});
+            model = glm::rotate(model, wobble * 0.6f, glm::vec3{1.0f, 0.0f, 0.0f});
+        }
+        model = glm::rotate(model, tree.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
+
+        glm::vec3 aabbMin{1.0e9f};
+        glm::vec3 aabbMax{-1.0e9f};
+        for (i32 corner = 0; corner < 8; ++corner) {
+            const glm::vec3 local{
+                ((corner & 1) != 0) ? skeleton.localBoundsMax.x : skeleton.localBoundsMin.x,
+                ((corner & 2) != 0) ? skeleton.localBoundsMax.y : skeleton.localBoundsMin.y,
+                ((corner & 4) != 0) ? skeleton.localBoundsMax.z : skeleton.localBoundsMin.z,
+            };
+            const glm::vec3 world = glm::vec3(model * glm::vec4(local, 1.0f));
+            aabbMin = glm::min(aabbMin, world);
+            aabbMax = glm::max(aabbMax, world);
+        }
+
+        const glm::vec3 toTree = tree.basePos - camTransform.position;
+        const f32 distSq = glm::dot(toTree, toTree);
+        const bool inShadowRange = (distSq < 95.0f * 95.0f);
+        if (!inShadowRange && !frustum.intersectsAabb(aabbMin, aabbMax)) {
+            continue;
+        }
+
+        const LightChannels lc = unpackLight(tree.light);
+        const glm::vec4 lightVec{
+            lightLevelToFloat(lc.r),
+            lightLevelToFloat(lc.g),
+            lightLevelToFloat(lc.b),
+            lightLevelToFloat(lc.sky),
+        };
+        const bool pine = (tree.species == TreeSpecies::Pine);
+        const f32 speciesLayer = pine ? 1.0f : 0.0f;
+
+        for (const TreeBranchSegment& branch : skeleton.branches) {
+            const glm::vec3 start = glm::vec3(model * glm::vec4(branch.start, 1.0f));
+            const glm::vec3 end = glm::vec3(model * glm::vec4(branch.end, 1.0f));
+            glm::vec3 bark{0.40f, 0.27f, 0.16f};
+            if (pine) {
+                bark = glm::vec3{0.32f, 0.22f, 0.14f};
+            }
+            if (branch.depth == 1U) {
+                bark *= 0.92f;
+            } else if (branch.depth >= 2U) {
+                bark *= 0.82f;
+            }
+            branchInstances_.push_back(BranchInstanceData{
+                glm::vec4{start, branch.radiusStart},
+                glm::vec4{end, branch.radiusEnd},
+                glm::vec4{bark, static_cast<f32>(branch.phase) / 15.0f},
+                lightVec,
+            });
+        }
+
+        const glm::vec3 foliageTint =
+            pine ? glm::vec3{0.78f, 0.94f, 0.88f} : glm::vec3{0.92f, 0.98f, 0.82f};
+        for (const TreeFoliageCluster& cluster : skeleton.foliage) {
+            const glm::vec3 center = glm::vec3(model * glm::vec4(cluster.center, 1.0f));
+            const glm::vec3 crown = glm::vec3(model * glm::vec4(cluster.crownCenter, 1.0f));
+            foliageInstances_.push_back(FoliageInstanceData{
+                glm::vec4{center, cluster.radius},
+                glm::vec4{crown, cluster.rotationRad},
+                glm::vec4{foliageTint, cluster.shade},
+                lightVec,
+                glm::vec4{
+                    static_cast<f32>(cluster.phase) / 15.0f,
+                    speciesLayer,
+                    static_cast<f32>(cluster.variant),
+                    tree.growth,
+                },
+            });
+        }
+    }
+
+    auto uploadTreeInstances = []<typename T>(
+                                   InstancedTreeMesh& mesh,
+                                   const std::vector<T>& instances) noexcept -> u32 {
+        if (instances.empty()) {
+            return 0U;
+        }
+        const auto count = static_cast<u32>(instances.size());
+        if (count > mesh.instanceCapacity) {
+            mesh.instanceCapacity = std::max(count, mesh.instanceCapacity * 2U);
+            glNamedBufferData(
+                mesh.instanceVbo.id(),
+                static_cast<GLsizeiptr>(mesh.instanceCapacity * sizeof(T)),
+                nullptr,
+                GL_DYNAMIC_DRAW);
+        }
+        glNamedBufferSubData(
+            mesh.instanceVbo.id(),
+            0,
+            static_cast<GLsizeiptr>(count * sizeof(T)),
+            instances.data());
+        return count;
+    };
+    const u32 branchCount = uploadTreeInstances(branchMesh_, branchInstances_);
+    const u32 foliageCount = uploadTreeInstances(foliageMesh_, foliageInstances_);
+
+    // ---------------- Pass 0: Directional Sun Shadow Map ----------------
+    const bool shadowsEnabled = (daylight.sunIntensity >= 0.1f);
+    glm::mat4 lightSpace{1.0f};
+    const auto chunkView = registry.view<const ChunkTag, const ChunkGpuMesh>();
+    const auto terrainView = registry.view<const TerrainChunkTag, const TerrainChunkGpuMesh>();
+
+    if (shadowsEnabled) {
+        constexpr f32 kShadowHalfExtent = 78.0f;
+        const glm::vec3 sunDir = glm::normalize(daylight.sunDir);
+        const glm::vec3 upHint = (std::abs(sunDir.y) > 0.95f)
+            ? glm::vec3{0.0f, 0.0f, 1.0f}
+            : glm::vec3{0.0f, 1.0f, 0.0f};
+        const glm::mat4 lightRotView = glm::lookAt(sunDir * 140.0f, glm::vec3{0.0f}, upHint);
+
+        // Snap shadow frustum center to shadow-texel grid to prevent shimmering when moving
+        const f32 worldUnitsPerTexel = (kShadowHalfExtent * 2.0f) / static_cast<f32>(kShadowMapSize);
+        glm::vec3 snappedLightTarget = glm::vec3(lightRotView * glm::vec4(camTransform.position, 1.0f));
+        snappedLightTarget.x = std::floor(snappedLightTarget.x / worldUnitsPerTexel) * worldUnitsPerTexel;
+        snappedLightTarget.y = std::floor(snappedLightTarget.y / worldUnitsPerTexel) * worldUnitsPerTexel;
+        const glm::vec3 worldFocus = glm::vec3(glm::inverse(lightRotView) * glm::vec4(snappedLightTarget, 1.0f));
+
+        const glm::mat4 lightView = glm::lookAt(worldFocus + sunDir * 140.0f, worldFocus, upHint);
+        const glm::mat4 lightProj = glm::ortho(
+            -kShadowHalfExtent, kShadowHalfExtent,
+            -kShadowHalfExtent, kShadowHalfExtent,
+            1.0f, 340.0f);
+        lightSpace = lightProj * lightView;
+        const Frustum shadowFrustum = Frustum::fromViewProj(lightSpace);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo_.id());
+        glViewport(0, 0, kShadowMapSize, kShadowMapSize);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+        // Opaque voxel chunks into shadow map
+        glUseProgram(shadowProgram_.id());
+        glProgramUniformMatrix4fv(
+            shadowProgram_.id(), locShadowLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+        for (const auto [entity, tag, gpuMesh] : chunkView.each()) {
+            if (gpuMesh.opaque.empty()) {
+                continue;
+            }
+            const glm::vec3 origin{
+                static_cast<f32>(tag.coord.x * kChunkSize),
+                static_cast<f32>(tag.coord.y * kChunkSize),
+                static_cast<f32>(tag.coord.z * kChunkSize),
+            };
+            if (!shadowFrustum.intersectsAabb(origin, origin + chunkExtent)) {
+                continue;
+            }
+            glProgramUniform3fv(
+                shadowProgram_.id(), locShadowChunkOrigin_, 1, glm::value_ptr(origin));
+            glBindVertexArray(gpuMesh.opaque.vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(gpuMesh.opaque.indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+        }
+
+        // Heightmap Overworld terrain chunks into shadow map
+        if (terrainView.begin() != terrainView.end()) {
+            glUseProgram(shadowTerrainProgram_.id());
+            glProgramUniformMatrix4fv(
+                shadowTerrainProgram_.id(), locShadowTerrainLightSpace_, 1, GL_FALSE,
+                glm::value_ptr(lightSpace));
+            for (const auto [entity, tag, gpuMesh] : terrainView.each()) {
+                if (gpuMesh.terrain.empty()) {
+                    continue;
+                }
+                const glm::vec3 origin{
+                    static_cast<f32>(tag.coord.x * kChunkSize),
+                    0.0f,
+                    static_cast<f32>(tag.coord.z * kChunkSize),
+                };
+                const glm::vec3 mn{origin.x, tag.minHeight - 1.0f, origin.z};
+                const glm::vec3 mx{origin.x + chunkExtent.x, tag.maxHeight + 1.0f, origin.z + chunkExtent.z};
+                if (!shadowFrustum.intersectsAabb(mn, mx)) {
+                    continue;
+                }
+                glProgramUniform3fv(
+                    shadowTerrainProgram_.id(), locShadowTerrainChunkOrigin_, 1, glm::value_ptr(origin));
+                glBindVertexArray(gpuMesh.terrain.vao.id());
+                glDrawElements(
+                    GL_TRIANGLES,
+                    static_cast<GLsizei>(gpuMesh.terrain.indexCount),
+                    GL_UNSIGNED_INT,
+                    nullptr);
+            }
+        }
+
+        // Instanced boxy branches and blocky foliage into shadow map.
+        if (branchCount > 0U || foliageCount > 0U) {
+            glUseProgram(shadowTreeProgram_.id());
+            glProgramUniformMatrix4fv(
+                shadowTreeProgram_.id(), locShadowTreeLightSpace_, 1, GL_FALSE,
+                glm::value_ptr(lightSpace));
+            glProgramUniform1f(
+                shadowTreeProgram_.id(), locShadowTreeTimeSec_, static_cast<f32>(nowSec));
+            glBindTextureUnit(0, foliageArray_.id());
+
+            glEnable(GL_CULL_FACE);
+            glProgramUniform1i(shadowTreeProgram_.id(), locShadowTreeIsFoliage_, 0);
+            if (branchCount > 0U) {
+                glBindVertexArray(branchMesh_.vao.id());
+                glDrawElementsInstanced(
+                    GL_TRIANGLES,
+                    static_cast<GLsizei>(branchMesh_.indexCount),
+                    GL_UNSIGNED_INT,
+                    nullptr,
+                    static_cast<GLsizei>(branchCount));
+            }
+
+            // Foliage blocks are double-sided; alpha cutout creates dappled shadows.
+            glDisable(GL_CULL_FACE);
+            glProgramUniform1i(shadowTreeProgram_.id(), locShadowTreeIsFoliage_, 1);
+            if (foliageCount > 0U) {
+                glBindVertexArray(foliageMesh_.vao.id());
+                glDrawElementsInstanced(
+                    GL_TRIANGLES,
+                    static_cast<GLsizei>(foliageMesh_.indexCount),
+                    GL_UNSIGNED_INT,
+                    nullptr,
+                    static_cast<GLsizei>(foliageCount));
+            }
+            glEnable(GL_CULL_FACE);
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    glViewport(0, 0, safeWidth, safeHeight);
+    glClearColor(daylight.skyColor.r, daylight.skyColor.g, daylight.skyColor.b, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glEnable(GL_DEPTH_TEST);
+    glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
+    glBindTextureUnit(1, shadowDepthTex_.id());
 
     glUseProgram(voxelProgram_.id());
     glProgramUniformMatrix4fv(
@@ -637,59 +1495,122 @@ RenderStats Renderer::renderFrame(
     glProgramUniform1f(voxelProgram_.id(), locSunIntensity_, daylight.sunIntensity);
     glProgramUniform1f(voxelProgram_.id(), locFogStart_, daylight.fogStart);
     glProgramUniform1f(voxelProgram_.id(), locFogEnd_, daylight.fogEnd);
+    glProgramUniformMatrix4fv(
+        voxelProgram_.id(), locVoxelLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+    glProgramUniform1i(voxelProgram_.id(), locVoxelShadowsEnabled_, shadowsEnabled ? 1 : 0);
 
     RenderStats stats{};
-    const glm::vec3 chunkExtent{static_cast<f32>(kChunkSize)};
 
-    struct WaterDraw {
-        const GpuSubMesh* mesh;
-        glm::vec3 origin;
-        f32 distSq;
-    };
-    std::vector<WaterDraw> waterDraws;
+    waterDraws_.clear();
+    terrainWaterDraws_.clear();
 
-    // ---------------- Pass 1: opaque geometry ----------------
-    glProgramUniform1f(voxelProgram_.id(), locAlpha_, 1.0f);
-
-    const auto view = registry.view<const ChunkTag, const ChunkGpuMesh>();
-    for (const auto [entity, tag, gpuMesh] : view.each()) {
-        if (gpuMesh.empty()) {
-            continue;
-        }
-        ++stats.chunksTotal;
-
-        const glm::vec3 origin{
-            static_cast<f32>(tag.coord.x * kChunkSize),
-            static_cast<f32>(tag.coord.y * kChunkSize),
-            static_cast<f32>(tag.coord.z * kChunkSize),
-        };
-
-        if (!frustum.intersectsAabb(origin, origin + chunkExtent)) {
-            ++stats.chunksCulled;
-            continue;
-        }
-        ++stats.chunksDrawn;
-
-        if (!gpuMesh.water.empty()) {
-            const glm::vec3 d = (origin + chunkExtent * 0.5f) - camTransform.position;
-            waterDraws.push_back(WaterDraw{&gpuMesh.water, origin, glm::dot(d, d)});
-        }
-
-        if (gpuMesh.opaque.empty()) {
-            continue;
-        }
-
+    // ---------------- Pass 1A: Valheim-style Overworld Heightmap chunks ----------------
+    if (terrainView.begin() != terrainView.end()) {
+        glUseProgram(terrainProgram_.id());
+        glProgramUniformMatrix4fv(
+            terrainProgram_.id(), locTerrainViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
         glProgramUniform3fv(
-            voxelProgram_.id(), locChunkOrigin_, 1, glm::value_ptr(origin));
+            terrainProgram_.id(), locTerrainCameraPos_, 1, glm::value_ptr(camTransform.position));
+        glProgramUniform3fv(
+            terrainProgram_.id(), locTerrainSkyColor_, 1, glm::value_ptr(daylight.skyColor));
+        glProgramUniform3fv(
+            terrainProgram_.id(), locTerrainSunDir_, 1, glm::value_ptr(daylight.sunDir));
+        glProgramUniform1f(terrainProgram_.id(), locTerrainSunIntensity_, daylight.sunIntensity);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainFogStart_, daylight.fogStart);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainFogEnd_, daylight.fogEnd);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainWaterLevel_, daylight.waterLevel);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainSnowLevel_, daylight.snowLevel);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainTimeSec_, static_cast<f32>(nowSec));
+        glProgramUniform1i(terrainProgram_.id(), locTerrainIsWaterPass_, 0);
+        glProgramUniformMatrix4fv(
+            terrainProgram_.id(), locTerrainLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+        glProgramUniform1i(terrainProgram_.id(), locTerrainShadowsEnabled_, shadowsEnabled ? 1 : 0);
 
-        glBindVertexArray(gpuMesh.opaque.vao.id());
-        glDrawElements(
-            GL_TRIANGLES,
-            static_cast<GLsizei>(gpuMesh.opaque.indexCount),
-            GL_UNSIGNED_INT,
-            nullptr);
+        for (const auto [entity, tag, gpuMesh] : terrainView.each()) {
+            if (gpuMesh.empty()) {
+                continue;
+            }
+            ++stats.chunksTotal;
 
-        stats.trianglesDrawn += gpuMesh.opaque.indexCount / 3U;
+            const glm::vec3 origin{
+                static_cast<f32>(tag.coord.x * kChunkSize),
+                0.0f,
+                static_cast<f32>(tag.coord.z * kChunkSize),
+            };
+            const glm::vec3 mn{origin.x, std::min(tag.minHeight, daylight.waterLevel) - 1.0f, origin.z};
+            const glm::vec3 mx{origin.x + chunkExtent.x, std::max(tag.maxHeight, daylight.waterLevel) + 1.0f, origin.z + chunkExtent.z};
+            if (!frustum.intersectsAabb(mn, mx)) {
+                ++stats.chunksCulled;
+                continue;
+            }
+            ++stats.chunksDrawn;
+
+            if (!gpuMesh.water.empty()) {
+                const glm::vec3 center{origin.x + 8.0f, daylight.waterLevel, origin.z + 8.0f};
+                const glm::vec3 d = center - camTransform.position;
+                terrainWaterDraws_.push_back(WaterDraw{&gpuMesh.water, origin, glm::dot(d, d)});
+            }
+
+            if (gpuMesh.terrain.empty()) {
+                continue;
+            }
+
+            glProgramUniform3fv(
+                terrainProgram_.id(), locTerrainChunkOrigin_, 1, glm::value_ptr(origin));
+            glBindVertexArray(gpuMesh.terrain.vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(gpuMesh.terrain.indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+            stats.trianglesDrawn += gpuMesh.terrain.indexCount / 3U;
+        }
+    }
+
+    // ---------------- Pass 1B: Voxel Mine/Dungeon opaque geometry ----------------
+    if (chunkView.begin() != chunkView.end()) {
+        glUseProgram(voxelProgram_.id());
+        glProgramUniform1f(voxelProgram_.id(), locAlpha_, 1.0f);
+
+        for (const auto [entity, tag, gpuMesh] : chunkView.each()) {
+            if (gpuMesh.empty()) {
+                continue;
+            }
+            ++stats.chunksTotal;
+
+            const glm::vec3 origin{
+                static_cast<f32>(tag.coord.x * kChunkSize),
+                static_cast<f32>(tag.coord.y * kChunkSize),
+                static_cast<f32>(tag.coord.z * kChunkSize),
+            };
+
+            if (!frustum.intersectsAabb(origin, origin + chunkExtent)) {
+                ++stats.chunksCulled;
+                continue;
+            }
+            ++stats.chunksDrawn;
+
+            if (!gpuMesh.water.empty()) {
+                const glm::vec3 d = (origin + chunkExtent * 0.5f) - camTransform.position;
+                waterDraws_.push_back(WaterDraw{&gpuMesh.water, origin, glm::dot(d, d)});
+            }
+
+            if (gpuMesh.opaque.empty()) {
+                continue;
+            }
+
+            glProgramUniform3fv(
+                voxelProgram_.id(), locChunkOrigin_, 1, glm::value_ptr(origin));
+
+            glBindVertexArray(gpuMesh.opaque.vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(gpuMesh.opaque.indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+
+            stats.trianglesDrawn += gpuMesh.opaque.indexCount / 3U;
+        }
     }
 
     // ---------------- Pass 1.5: opaque cube mob entities ----------------
@@ -718,6 +1639,10 @@ RenderStats Renderer::renderFrame(
                 glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
                 glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
                 glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                glProgramUniform1i(
+                    entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
                 glBindVertexArray(cubeVao_.id());
                 boundEntityShader = true;
             }
@@ -750,78 +1675,253 @@ RenderStats Renderer::renderFrame(
             stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
         }
 
-        if (boundEntityShader) {
-            glUseProgram(voxelProgram_.id());
-        }
-    }
-
-    // ---------------- Pass 1.75: distant Horizon LOD terrain ----------------
-    if (drawHorizonLod && nearMaskTexture_) {
-        const auto lodView = registry.view<const LodTileTag, const LodGpuMesh>();
-        bool boundLodShader = false;
-
-        for (const auto [entity, tag, lodMesh] : lodView.each()) {
-            if (lodMesh.empty()) {
-                continue;
-            }
-            const f32 x0 = static_cast<f32>(tag.coord.x * kLodTileBlocks);
-            const f32 z0 = static_cast<f32>(tag.coord.z * kLodTileBlocks);
-            const glm::vec3 minPt{x0, tag.minY, z0};
-            const glm::vec3 maxPt{
-                x0 + static_cast<f32>(kLodTileBlocks),
-                tag.maxY,
-                z0 + static_cast<f32>(kLodTileBlocks),
+        // ---------------- Pass 1.55: spinning dropped item entities ----------------
+        const auto dropView = registry.view<const DroppedItem>();
+        for (const auto [entity, drop] : dropView.each()) {
+            const glm::vec3 bobPos = drop.position + glm::vec3{
+                0.0f,
+                0.18f + std::sin(static_cast<f32>(nowSec) * 3.2f + drop.bobPhase) * 0.08f,
+                0.0f,
             };
-            if (!frustum.intersectsAabb(minPt, maxPt)) {
+            if (!frustum.intersectsAabb(bobPos - glm::vec3{0.35f}, bobPos + glm::vec3{0.35f})) {
                 continue;
             }
-
-            if (!boundLodShader) {
-                glUseProgram(lodProgram_.id());
+            if (!boundEntityShader) {
+                glUseProgram(entityProgram_.id());
                 glProgramUniformMatrix4fv(
-                    lodProgram_.id(), locLodViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                    entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
                 glProgramUniform3fv(
-                    lodProgram_.id(), locLodCameraPos_, 1, glm::value_ptr(camTransform.position));
+                    entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
                 glProgramUniform3fv(
-                    lodProgram_.id(), locLodSkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                    entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
                 glProgramUniform3fv(
-                    lodProgram_.id(), locLodSunDir_, 1, glm::value_ptr(daylight.sunDir));
-                glProgramUniform1f(lodProgram_.id(), locLodSunIntensity_, daylight.sunIntensity);
-                glProgramUniform1f(lodProgram_.id(), locLodFogStart_, daylight.fogStart);
-                glProgramUniform1f(lodProgram_.id(), locLodFogEnd_, daylight.fogEnd);
-                glProgramUniform2i(
-                    lodProgram_.id(), locLodMaskOrigin_, nearMaskOriginX_, nearMaskOriginZ_);
-                glProgramUniform1i(lodProgram_.id(), locLodMaskSize_, nearMaskSize_);
-                glBindTextureUnit(0, nearMaskTexture_.id());
-                boundLodShader = true;
+                    entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                glProgramUniform1i(
+                    entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                glBindVertexArray(cubeVao_.id());
+                boundEntityShader = true;
             }
+            glm::mat4 model = glm::translate(glm::mat4{1.0f}, bobPos);
+            model = glm::rotate(
+                model,
+                static_cast<f32>(nowSec) * 1.9f + drop.bobPhase,
+                glm::vec3{0.0f, 1.0f, 0.0f});
+            model = glm::scale(model, glm::vec3{0.32f, 0.32f, 0.56f});
 
-            glBindVertexArray(lodMesh.vao.id());
-            glDrawElements(
-                GL_TRIANGLES,
-                static_cast<GLsizei>(lodMesh.indexCount),
-                GL_UNSIGNED_INT,
-                nullptr);
-            stats.trianglesDrawn += lodMesh.indexCount / 3U;
+            const LightChannels lc = unpackLight(drop.light);
+            const glm::vec3 blockLight{
+                lightLevelToFloat(lc.r),
+                lightLevelToFloat(lc.g),
+                lightLevelToFloat(lc.b),
+            };
+            const f32 skyLight = lightLevelToFloat(lc.sky);
+            glProgramUniformMatrix4fv(
+                entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
+            const glm::vec3 col = hotbarSwatchColor(drop.block);
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
+            glProgramUniform3fv(
+                entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(blockLight));
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, skyLight);
+
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
         }
 
-        if (boundLodShader) {
+        // ---------------- Pass 1.58: Fortnite-style placed build pieces ----------------
+        const auto buildView = registry.view<const BuildPieceEntity>();
+        for (const auto [entity, bp] : buildView.each()) {
+            const auto& data = bp.data;
+            const auto typeIdx = static_cast<std::size_t>(data.key.type);
+            if (typeIdx >= buildMeshes_.size() || buildMeshes_[typeIdx].vertexCount == 0U) {
+                continue;
+            }
+            const f32 half = kBuildGridSize * 0.5f;
+            const glm::vec3 aabbMin = data.worldCenter - glm::vec3{half, 0.3f, half};
+            const glm::vec3 aabbMax = data.worldCenter + glm::vec3{half, kBuildWallHeight + 0.3f, half};
+            if (!frustum.intersectsAabb(aabbMin, aabbMax)) {
+                continue;
+            }
+            if (!boundEntityShader) {
+                glUseProgram(entityProgram_.id());
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                glProgramUniform1i(
+                    entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                boundEntityShader = true;
+            }
+            glm::mat4 model = glm::translate(glm::mat4{1.0f}, data.worldCenter);
+            model = glm::rotate(model, data.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
+
+            const glm::vec3 blockLight{0.0f};
+            const glm::vec3 col = buildPieceColor(data.key.type);
+            glProgramUniformMatrix4fv(
+                entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
+            glProgramUniform3fv(
+                entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(blockLight));
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+
+            const auto& mesh = buildMeshes_[typeIdx];
+            glBindVertexArray(mesh.vao.id());
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mesh.vertexCount));
+            stats.trianglesDrawn += mesh.vertexCount / 3U;
+        }
+        if (boundEntityShader) {
+            glBindVertexArray(cubeVao_.id());
+        }
+
+        // ---------------- Pass 1.59: natural stone-rimmed mountain spring heads ----------------
+        const auto springTerrainView = registry.view<const TerrainChunkTag>();
+        for (const auto [entity, tTag] : springTerrainView.each()) {
+            if (tTag.springHeads.empty()) {
+                continue;
+            }
+            for (const glm::vec3& spPos : tTag.springHeads) {
+                if (!frustum.intersectsAabb(spPos - glm::vec3{2.0f}, spPos + glm::vec3{2.0f})) {
+                    continue;
+                }
+                if (!boundEntityShader) {
+                    glUseProgram(entityProgram_.id());
+                    glProgramUniformMatrix4fv(
+                        entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                    glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                    glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                    glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                    glProgramUniformMatrix4fv(
+                        entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                    glProgramUniform1i(
+                        entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                    glBindVertexArray(cubeVao_.id());
+                    boundEntityShader = true;
+                }
+
+                // 5 mossy stone boulders encircling the spring lip
+                constexpr i32 kRocks = 5;
+                constexpr f32 kTwoPi = 6.28318530717958647692f;
+                const glm::vec3 rockCol{0.38f, 0.42f, 0.46f};
+                const glm::vec3 zeroLight{0.0f};
+                glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+                glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(rockCol));
+
+                for (i32 r = 0; r < kRocks; ++r) {
+                    const f32 ang = (kTwoPi * static_cast<f32>(r)) / static_cast<f32>(kRocks) + 0.3f;
+                    const f32 rad = 1.05f + ((r & 1) ? 0.16f : 0.0f);
+                    glm::mat4 m = glm::translate(
+                        glm::mat4{1.0f},
+                        spPos + glm::vec3{std::cos(ang) * rad, -0.25f, std::sin(ang) * rad});
+                    m = glm::rotate(m, ang * 1.7f, glm::vec3{0.0f, 1.0f, 0.0f});
+                    m = glm::scale(m, glm::vec3{0.58f, 0.46f + (r % 3) * 0.12f, 0.48f});
+                    glProgramUniformMatrix4fv(
+                        entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(m));
+                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                    stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+                }
+
+                // Gentle pulsing cyan-white bubbly spring crest
+                const f32 pulse = 0.85f + 0.15f * std::sin(static_cast<f32>(nowSec) * 3.8f + spPos.x);
+                const glm::vec3 foamCol{0.62f, 0.94f, 0.98f};
+                glm::mat4 fm = glm::translate(glm::mat4{1.0f}, spPos + glm::vec3{0.0f, 0.04f, 0.0f});
+                fm = glm::scale(fm, glm::vec3{0.82f * pulse, 0.14f + 0.06f * pulse, 0.82f * pulse});
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(foamCol));
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(fm));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+            }
+        }
+
+        // ---------------- Pass 1.6: two instanced tree draws ----------------
+        // All branch segments share one VAO; all foliage clusters share another.
+        if (branchCount > 0U || foliageCount > 0U) {
+            glUseProgram(treeProgram_.id());
+            glProgramUniformMatrix4fv(
+                treeProgram_.id(), locTreeViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+            glProgramUniform1f(treeProgram_.id(), locTreeTimeSec_, static_cast<f32>(nowSec));
+            glProgramUniform3fv(
+                treeProgram_.id(), locTreeCameraPos_, 1, glm::value_ptr(camTransform.position));
+            glProgramUniform3fv(
+                treeProgram_.id(), locTreeSkyColor_, 1, glm::value_ptr(daylight.skyColor));
+            glProgramUniform3fv(
+                treeProgram_.id(), locTreeSunDir_, 1, glm::value_ptr(daylight.sunDir));
+            glProgramUniform1f(treeProgram_.id(), locTreeSunIntensity_, daylight.sunIntensity);
+            glProgramUniform1f(treeProgram_.id(), locTreeFogStart_, daylight.fogStart);
+            glProgramUniform1f(treeProgram_.id(), locTreeFogEnd_, daylight.fogEnd);
+            glProgramUniformMatrix4fv(
+                treeProgram_.id(), locTreeLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+            glProgramUniform1i(treeProgram_.id(), locTreeShadowsEnabled_, shadowsEnabled ? 1 : 0);
+            glBindTextureUnit(0, foliageArray_.id());
+
+            glEnable(GL_CULL_FACE);
+            glProgramUniform1i(treeProgram_.id(), locTreeIsFoliage_, 0);
+            if (branchCount > 0U) {
+                glBindVertexArray(branchMesh_.vao.id());
+                glDrawElementsInstanced(
+                    GL_TRIANGLES,
+                    static_cast<GLsizei>(branchMesh_.indexCount),
+                    GL_UNSIGNED_INT,
+                    nullptr,
+                    static_cast<GLsizei>(branchCount));
+                stats.trianglesDrawn += (branchMesh_.indexCount / 3U) * branchCount;
+            }
+
+            // Crossed-X foliage planes are two-sided and use alpha cutout instead of blending.
+            glDisable(GL_CULL_FACE);
+            glProgramUniform1i(treeProgram_.id(), locTreeIsFoliage_, 1);
+            if (foliageCount > 0U) {
+                glBindVertexArray(foliageMesh_.vao.id());
+                glDrawElementsInstanced(
+                    GL_TRIANGLES,
+                    static_cast<GLsizei>(foliageMesh_.indexCount),
+                    GL_UNSIGNED_INT,
+                    nullptr,
+                    static_cast<GLsizei>(foliageCount));
+                stats.trianglesDrawn += (foliageMesh_.indexCount / 3U) * foliageCount;
+            }
+            glEnable(GL_CULL_FACE);
+
+            if (!waterDraws_.empty()) {
+                glUseProgram(voxelProgram_.id());
+            }
+        } else if (boundEntityShader && !waterDraws_.empty()) {
             glUseProgram(voxelProgram_.id());
         }
     }
 
     // ---------------- Pass 2: translucent water (back-to-front) ----------------
-    if (!waterDraws.empty()) {
+    if (!waterDraws_.empty()) {
         std::sort(
-            waterDraws.begin(),
-            waterDraws.end(),
+            waterDraws_.begin(),
+            waterDraws_.end(),
             [](const WaterDraw& a, const WaterDraw& b) noexcept { return a.distSq > b.distSq; });
 
         glDepthMask(GL_FALSE);   // Water must not hide what's behind other water
         glDisable(GL_CULL_FACE); // Surface visible from below while swimming
         glProgramUniform1f(voxelProgram_.id(), locAlpha_, waterAlpha_);
 
-        for (const WaterDraw& w : waterDraws) {
+        for (const WaterDraw& w : waterDraws_) {
             glProgramUniform3fv(
                 voxelProgram_.id(), locChunkOrigin_, 1, glm::value_ptr(w.origin));
             glBindVertexArray(w.mesh->vao.id());
@@ -837,12 +1937,131 @@ RenderStats Renderer::renderFrame(
         glDepthMask(GL_TRUE);
     }
 
+    // ---------------- Pass 2B: Overworld heightmap water (with shoreline foam) ----------------
+    if (!terrainWaterDraws_.empty()) {
+        std::sort(
+            terrainWaterDraws_.begin(),
+            terrainWaterDraws_.end(),
+            [](const WaterDraw& a, const WaterDraw& b) noexcept { return a.distSq > b.distSq; });
+
+        glUseProgram(terrainProgram_.id());
+        glProgramUniformMatrix4fv(
+            terrainProgram_.id(), locTerrainViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+        glProgramUniform3fv(
+            terrainProgram_.id(), locTerrainCameraPos_, 1, glm::value_ptr(camTransform.position));
+        glProgramUniform3fv(
+            terrainProgram_.id(), locTerrainSkyColor_, 1, glm::value_ptr(daylight.skyColor));
+        glProgramUniform3fv(
+            terrainProgram_.id(), locTerrainSunDir_, 1, glm::value_ptr(daylight.sunDir));
+        glProgramUniform1f(terrainProgram_.id(), locTerrainSunIntensity_, daylight.sunIntensity);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainFogStart_, daylight.fogStart);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainFogEnd_, daylight.fogEnd);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainWaterLevel_, daylight.waterLevel);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainSnowLevel_, daylight.snowLevel);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainTimeSec_, static_cast<f32>(nowSec));
+        glProgramUniform1i(terrainProgram_.id(), locTerrainIsWaterPass_, 1);
+        glProgramUniformMatrix4fv(
+            terrainProgram_.id(), locTerrainLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+        glProgramUniform1i(terrainProgram_.id(), locTerrainShadowsEnabled_, shadowsEnabled ? 1 : 0);
+
+        glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);
+
+        for (const WaterDraw& w : terrainWaterDraws_) {
+            glProgramUniform3fv(
+                terrainProgram_.id(), locTerrainChunkOrigin_, 1, glm::value_ptr(w.origin));
+            glBindVertexArray(w.mesh->vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(w.mesh->indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+            stats.trianglesDrawn += w.mesh->indexCount / 3U;
+        }
+
+        glEnable(GL_CULL_FACE);
+        glDepthMask(GL_TRUE);
+    }
+
+    // ---------------- Pass 2C: Flowing spline mountain rivers & waterfalls ----------------
+    {
+        const auto riverView = registry.view<const RiverRegionTag, const RiverGpuMesh>();
+        if (riverView.begin() != riverView.end()) {
+            glUseProgram(riverProgram_.id());
+            glProgramUniformMatrix4fv(
+                riverProgram_.id(), locRiverViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+            glProgramUniform3fv(
+                riverProgram_.id(), locRiverCameraPos_, 1, glm::value_ptr(camTransform.position));
+            glProgramUniform3fv(
+                riverProgram_.id(), locRiverSkyColor_, 1, glm::value_ptr(daylight.skyColor));
+            glProgramUniform3fv(
+                riverProgram_.id(), locRiverSunDir_, 1, glm::value_ptr(daylight.sunDir));
+            glProgramUniform1f(riverProgram_.id(), locRiverSunIntensity_, daylight.sunIntensity);
+            glProgramUniform1f(riverProgram_.id(), locRiverFogStart_, daylight.fogStart);
+            glProgramUniform1f(riverProgram_.id(), locRiverFogEnd_, daylight.fogEnd);
+            glProgramUniform1f(riverProgram_.id(), locRiverTimeSec_, static_cast<f32>(nowSec));
+
+            glDepthMask(GL_FALSE);
+            glDisable(GL_CULL_FACE);
+
+            for (const auto [entity, rTag, rMesh] : riverView.each()) {
+                if (rMesh.empty()) {
+                    continue;
+                }
+                if (!frustum.intersectsAabb(rTag.boundsMin, rTag.boundsMax)) {
+                    continue;
+                }
+                glBindVertexArray(rMesh.vao.id());
+                glDrawElements(
+                    GL_TRIANGLES,
+                    static_cast<GLsizei>(rMesh.indexCount),
+                    GL_UNSIGNED_INT,
+                    nullptr);
+                stats.trianglesDrawn += rMesh.indexCount / 3U;
+            }
+
+            glEnable(GL_CULL_FACE);
+            glDepthMask(GL_TRUE);
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Overlays: 3D targeted block wireframe + 2D center crosshair
+    // Overlays: 3D targeted block wireframe + soft brush ring + 2D center crosshair
     // -------------------------------------------------------------------------
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     glDisable(GL_CULL_FACE); // Overlay geometry is double-sided
     glUseProgram(overlayProgram_.id());
+
+    if (brushRing.has_value() && brushRingVertCount_ > 0U) {
+        glm::mat4 model = glm::translate(glm::mat4{1.0f}, brushRing->center);
+        model = glm::scale(model, glm::vec3{brushRing->radius, 1.0f, brushRing->radius});
+        const glm::mat4 mvp = viewProj * model;
+        const glm::vec4 ringColor{brushRing->color, 0.85f};
+        glProgramUniformMatrix4fv(
+            overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+        glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(ringColor));
+        glBindVertexArray(brushRingVao_.id());
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(brushRingVertCount_));
+    }
+
+    if (buildGhost.has_value()) {
+        const auto typeIdx = static_cast<std::size_t>(buildGhost->piece.key.type);
+        if (typeIdx < buildMeshes_.size() && buildMeshes_[typeIdx].vertexCount > 0U) {
+            glm::mat4 model = glm::translate(glm::mat4{1.0f}, buildGhost->piece.worldCenter);
+            model = glm::rotate(model, buildGhost->piece.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
+            const glm::mat4 mvp = viewProj * model;
+            const glm::vec4 ghostColor = buildGhost->valid
+                ? glm::vec4{0.20f, 0.72f, 1.00f, 0.45f}
+                : glm::vec4{0.96f, 0.24f, 0.22f, 0.48f};
+            glDepthMask(GL_FALSE);
+            glProgramUniformMatrix4fv(
+                overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+            glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(ghostColor));
+            glBindVertexArray(buildMeshes_[typeIdx].vao.id());
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(buildMeshes_[typeIdx].vertexCount));
+            glDepthMask(GL_TRUE);
+        }
+    }
 
     if (selectedBlock.has_value()) {
         const glm::mat4 model = glm::translate(
@@ -1029,34 +2248,70 @@ RenderStats Renderer::renderFrame(
                         ? glm::vec4{0.18f, 0.21f, 0.28f, 0.95f}
                         : glm::vec4{0.09f, 0.11f, 0.16f, 0.90f});
 
-                // Block color icon swatch
-                const BlockId bid = kHotbarBlocks[i];
-                const glm::vec3 col = hotbarSwatchColor(bid);
-                constexpr f32 kIconSize = 24.0f;
-                const f32 ix = sx + (kSlotSize - kIconSize) * 0.5f;
-                const f32 iy = sy + (kSlotSize - kIconSize) * 0.5f + 2.0f;
-
-                if (bid == BlockId::Grass) {
-                    // Dirt base + green grass top strip
+                // Block color icon swatch (or Build / Soft-Brush HUD in Heightmap Overworld)
+                const bool showHmHotbar = (hotbarHud != nullptr && hotbarHud->isHeightmap);
+                if (showHmHotbar && i < 4U) {
+                    const auto bType = static_cast<BuildPieceType>(i);
+                    const i32 owned = hotbarHud->buildCounts[i];
+                    const glm::vec3 col = buildPieceColor(bType);
                     appendTextQuad(
-                        uiVerts, ix, iy, kIconSize, kIconSize, kFontSolidGlyph,
-                        glm::vec4{0.49f, 0.35f, 0.22f, 1.0f});
+                        uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
+                        kFontSolidGlyph,
+                        owned > 0 ? glm::vec4{col, 1.0f} : glm::vec4{col * 0.45f, 0.72f});
+                    appendTextString(
+                        uiVerts, sx + 10.0f, sy + 17.0f, 1.0f,
+                        buildPieceShortName(bType),
+                        owned > 0 ? glm::vec4{1.0f, 0.98f, 0.90f, 1.0f}
+                                  : glm::vec4{0.68f, 0.70f, 0.74f, 0.85f});
+                    char cntBuf[16]{};
+                    std::snprintf(cntBuf, sizeof(cntBuf), "%d", owned);
+                    const f32 cntW = static_cast<f32>(std::strlen(cntBuf)) * static_cast<f32>(kFontGlyphSize);
+                    appendTextString(
+                        uiVerts, sx + kSlotSize - cntW - 3.0f, sy + kSlotSize - 11.0f, 1.0f,
+                        cntBuf,
+                        owned > 0 ? glm::vec4{0.62f, 1.0f, 0.68f, 1.0f}
+                                  : glm::vec4{0.92f, 0.44f, 0.42f, 0.95f});
+                } else if (showHmHotbar && i >= 4U && i <= 6U) {
+                    const char* toolLbl = (i == 4U) ? "UP" : ((i == 5U) ? "DN" : "FLT");
+                    const glm::vec3 toolCol = (i == 4U)
+                        ? glm::vec3{0.96f, 0.74f, 0.28f}
+                        : ((i == 5U) ? glm::vec3{0.82f, 0.48f, 0.28f}
+                                     : glm::vec3{0.32f, 0.80f, 0.96f});
                     appendTextQuad(
-                        uiVerts, ix, iy, kIconSize, 8.0f, kFontSolidGlyph,
-                        glm::vec4{col, 1.0f});
+                        uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
+                        kFontSolidGlyph, glm::vec4{toolCol * 0.75f, 0.92f});
+                    appendTextString(
+                        uiVerts, sx + (i == 6U ? 10.0f : 14.0f), sy + 17.0f, 1.0f,
+                        toolLbl, glm::vec4{1.0f, 0.98f, 0.92f, 1.0f});
                 } else {
-                    appendTextQuad(
-                        uiVerts, ix, iy, kIconSize, kIconSize, kFontSolidGlyph,
-                        glm::vec4{col, 1.0f});
-                    // Subtle lower bevel or glowing core for lamps
-                    if (isLightEmitter(bid)) {
-                        appendTextQuad(
-                            uiVerts, ix + 6.0f, iy + 6.0f, 12.0f, 12.0f, kFontSolidGlyph,
-                            glm::vec4{1.0f, 0.98f, 0.92f, 0.85f});
-                    } else {
-                        appendTextQuad(
-                            uiVerts, ix, iy + kIconSize - 6.0f, kIconSize, 6.0f, kFontSolidGlyph,
-                            glm::vec4{col * 0.72f, 1.0f});
+                    const BlockId bid = kHotbarBlocks[i];
+                    if (bid != BlockId::Air) {
+                        const glm::vec3 col = hotbarSwatchColor(bid);
+                        constexpr f32 kIconSize = 24.0f;
+                        const f32 ix = sx + (kSlotSize - kIconSize) * 0.5f;
+                        const f32 iy = sy + (kSlotSize - kIconSize) * 0.5f + 2.0f;
+
+                        if (bid == BlockId::Grass) {
+                            appendTextQuad(
+                                uiVerts, ix, iy, kIconSize, kIconSize, kFontSolidGlyph,
+                                glm::vec4{0.49f, 0.35f, 0.22f, 1.0f});
+                            appendTextQuad(
+                                uiVerts, ix, iy, kIconSize, 8.0f, kFontSolidGlyph,
+                                glm::vec4{col, 1.0f});
+                        } else {
+                            appendTextQuad(
+                                uiVerts, ix, iy, kIconSize, kIconSize, kFontSolidGlyph,
+                                glm::vec4{col, 1.0f});
+                            if (isLightEmitter(bid)) {
+                                appendTextQuad(
+                                    uiVerts, ix + 6.0f, iy + 6.0f, 12.0f, 12.0f, kFontSolidGlyph,
+                                    glm::vec4{1.0f, 0.98f, 0.92f, 0.85f});
+                            } else {
+                                appendTextQuad(
+                                    uiVerts, ix, iy + kIconSize - 6.0f, kIconSize, 6.0f, kFontSolidGlyph,
+                                    glm::vec4{col * 0.72f, 1.0f});
+                            }
+                        }
                     }
                 }
 
@@ -1074,18 +2329,45 @@ RenderStats Renderer::renderFrame(
                         : glm::vec4{0.72f, 0.76f, 0.84f, 0.90f});
             }
 
-            // Selected block name centered right above the hotbar
-            const std::string_view label = blockName(ctrl->selectedBlock());
-            constexpr f32 kLabelScale = 1.5f;
-            const f32 labelW = static_cast<f32>(label.size()) *
-                               static_cast<f32>(kFontGlyphSize) * kLabelScale;
-            appendTextString(
-                uiVerts,
-                std::floor((vw - labelW) * 0.5f),
-                barY - 18.0f,
-                kLabelScale,
-                label,
-                glm::vec4{1.0f, 0.98f, 0.88f, 0.95f});
+            // Selected slot label & Wood badge above the hotbar
+            if (hotbarHud != nullptr && hotbarHud->isHeightmap) {
+                char badge[48]{};
+                std::snprintf(badge, sizeof(badge), "WOOD: %d  [C] Craft", hotbarHud->woodCount);
+                appendTextString(
+                    uiVerts, barX, barY - 34.0f, 1.35f, badge,
+                    glm::vec4{1.0f, 0.88f, 0.45f, 0.96f});
+
+                if (selectedIdx < 4U) {
+                    const auto bType = static_cast<BuildPieceType>(selectedIdx);
+                    char hint[80]{};
+                    std::snprintf(
+                        hint, sizeof(hint), "%s (%d) | [R] Rot | [X] Demolish",
+                        buildPieceName(bType), hotbarHud->buildCounts[selectedIdx]);
+                    appendTextString(
+                        uiVerts, barX, barY - 18.0f, 1.35f,
+                        hint, glm::vec4{0.82f, 0.94f, 1.0f, 0.96f});
+                } else if (selectedIdx >= 4U && selectedIdx <= 6U) {
+                    const char* modeLbl = (selectedIdx == 4U)
+                        ? "Soft Brush: Raise Terrain"
+                        : ((selectedIdx == 5U) ? "Soft Brush: Lower Terrain"
+                                               : "Soft Brush: Flatten Terrain");
+                    appendTextString(
+                        uiVerts, barX, barY - 18.0f, 1.35f,
+                        modeLbl, glm::vec4{0.82f, 0.94f, 1.0f, 0.96f});
+                }
+            } else if (ctrl->selectedBlock() != BlockId::Air) {
+                const std::string_view label = blockName(ctrl->selectedBlock());
+                constexpr f32 kLabelScale = 1.5f;
+                const f32 labelW = static_cast<f32>(label.size()) *
+                                   static_cast<f32>(kFontGlyphSize) * kLabelScale;
+                appendTextString(
+                    uiVerts,
+                    std::floor((vw - labelW) * 0.5f),
+                    barY - 18.0f,
+                    kLabelScale,
+                    label,
+                    glm::vec4{1.0f, 0.98f, 0.88f, 0.95f});
+            }
         }
     }
 
@@ -1303,6 +2585,85 @@ RenderStats Renderer::renderFrame(
         appendTextString(
             uiVerts, layout.resetButtonRect.x + 36.0f, layout.resetButtonRect.y + 8.0f, 1.5f,
             "Reset", glm::vec4{1.0f, 0.94f, 0.88f, 1.0f});
+    }
+
+    // 4. Crafting Panel (centered, toggled via [C])
+    if (craftUi != nullptr && craftUi->isOpen() && hotbarHud != nullptr) {
+        const CraftPanelLayout layout =
+            craftUi->computeLayout(safeWidth, safeHeight, hotbarHud->woodCount, hotbarHud->buildCounts);
+        const UiRect& pr = layout.panelRect;
+
+        // Border & background card
+        appendTextQuad(
+            uiVerts, pr.x - 2.0f, pr.y - 2.0f, pr.w + 4.0f, pr.h + 4.0f,
+            kFontSolidGlyph, glm::vec4{0.85f, 0.64f, 0.30f, 0.90f});
+        appendTextQuad(
+            uiVerts, pr.x, pr.y, pr.w, pr.h,
+            kFontSolidGlyph, glm::vec4{0.06f, 0.07f, 0.11f, 0.94f});
+
+        appendTextString(
+            uiVerts, pr.x + 16.0f, pr.y + 16.0f, 1.85f,
+            "CRAFTING [C]", glm::vec4{1.0f, 0.88f, 0.52f, 1.0f});
+
+        char woodBuf[48]{};
+        std::snprintf(woodBuf, sizeof(woodBuf), "Wood Available: %d", hotbarHud->woodCount);
+        appendTextString(
+            uiVerts, pr.x + 16.0f, pr.y + 42.0f, 1.4f,
+            woodBuf, glm::vec4{0.72f, 0.96f, 0.64f, 1.0f});
+
+        // Close button [X]
+        appendTextQuad(
+            uiVerts,
+            layout.closeButtonRect.x, layout.closeButtonRect.y,
+            layout.closeButtonRect.w, layout.closeButtonRect.h,
+            kFontSolidGlyph,
+            craftUi->hoveredClose() ? glm::vec4{0.82f, 0.25f, 0.25f, 0.95f}
+                                    : glm::vec4{0.20f, 0.16f, 0.20f, 0.90f});
+        appendTextString(
+            uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f,
+            "X", glm::vec4{1.0f, 0.92f, 0.92f, 1.0f});
+
+        for (std::size_t i = 0; i < CraftPanelLayout::kRecipeCount; ++i) {
+            const CraftRecipeLayout& rec = layout.recipes[i];
+            const bool hovered = (craftUi->hoveredRecipe() == static_cast<int>(i));
+
+            appendTextQuad(
+                uiVerts, rec.rowRect.x, rec.rowRect.y, rec.rowRect.w, rec.rowRect.h,
+                kFontSolidGlyph,
+                hovered ? glm::vec4{0.15f, 0.18f, 0.25f, 0.96f}
+                        : glm::vec4{0.10f, 0.12f, 0.17f, 0.92f});
+
+            // Color swatch for the build piece
+            appendTextQuad(
+                uiVerts, rec.rowRect.x + 10.0f, rec.rowRect.y + 11.0f, 22.0f, 22.0f,
+                kFontSolidGlyph, glm::vec4{buildPieceColor(rec.type), 1.0f});
+
+            appendTextString(
+                uiVerts, rec.rowRect.x + 42.0f, rec.rowRect.y + 8.0f, 1.5f,
+                rec.name, glm::vec4{0.96f, 0.96f, 0.98f, 1.0f});
+
+            char infoBuf[64]{};
+            std::snprintf(infoBuf, sizeof(infoBuf), "Cost: %d Wood  |  Owned: %d", rec.woodCost, rec.ownedCount);
+            appendTextString(
+                uiVerts, rec.rowRect.x + 42.0f, rec.rowRect.y + 26.0f, 1.2f,
+                infoBuf, glm::vec4{0.78f, 0.84f, 0.90f, 0.95f});
+
+            // Craft button
+            glm::vec4 btnCol = rec.canCraft
+                ? (hovered ? glm::vec4{0.24f, 0.68f, 0.42f, 0.98f}
+                           : glm::vec4{0.16f, 0.50f, 0.30f, 0.95f})
+                : glm::vec4{0.24f, 0.24f, 0.28f, 0.82f};
+            appendTextQuad(
+                uiVerts,
+                rec.craftButtonRect.x, rec.craftButtonRect.y,
+                rec.craftButtonRect.w, rec.craftButtonRect.h,
+                kFontSolidGlyph, btnCol);
+            appendTextString(
+                uiVerts, rec.craftButtonRect.x + 18.0f, rec.craftButtonRect.y + 9.0f, 1.4f,
+                "Craft",
+                rec.canCraft ? glm::vec4{0.98f, 1.0f, 0.96f, 1.0f}
+                             : glm::vec4{0.58f, 0.60f, 0.64f, 0.85f});
+        }
     }
 
     if (!uiVerts.empty()) {

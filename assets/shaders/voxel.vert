@@ -12,6 +12,8 @@ out float v_Ao;
 out vec3 v_BlockLight;
 out float v_SkyLight;
 out float v_Emissive;
+out float v_IsGrassTop;
+out float v_IsSmooth;
 
 const vec3 kNormals[6] = vec3[6](
     vec3( 1.0,  0.0,  0.0), // 0: +X
@@ -32,7 +34,7 @@ float lightCurve(uint level) {
 vec3 blockColor(uint blockId, uint face) {
     // 1:Grass, 2:Dirt, 3:Stone, 4:Sand, 5:Water, 6:Wood, 7:Leaves, 8:Snow
     // 9:LampWarm, 10:LampBlue, 11:LampGreen, 12:LampPurple, 13:LampRed
-    // 14:DeepStone, 15:Gravel, 16:Ice
+    // 14:DeepStone, 15:Gravel, 16:Ice, 17:Bedrock, 18:MineShaft, 19:OreCopper, 20:OreIron
     if (blockId == 1u) {
         return (face == 2u) ? vec3(0.32, 0.66, 0.26) : vec3(0.49, 0.35, 0.22);
     }
@@ -51,6 +53,12 @@ vec3 blockColor(uint blockId, uint face) {
     if (blockId == 14u) return vec3(0.30, 0.32, 0.37); // Deep Stone
     if (blockId == 15u) return vec3(0.57, 0.55, 0.52); // Gravel
     if (blockId == 16u) return vec3(0.66, 0.86, 0.96); // Ice
+    if (blockId == 17u) return vec3(0.14, 0.14, 0.17); // Bedrock
+    if (blockId == 18u) {                              // Mine Shaft Portal
+        return (face == 2u) ? vec3(0.95, 0.72, 0.25) : vec3(0.42, 0.26, 0.14);
+    }
+    if (blockId == 19u) return vec3(0.76, 0.44, 0.24); // Copper Ore
+    if (blockId == 20u) return vec3(0.78, 0.72, 0.66); // Iron Ore
     return vec3(1.0, 0.0, 1.0);
 }
 
@@ -63,7 +71,7 @@ void main() {
     uint lz      = (d0 >> 10u) & 31u;
     uint face    = (d0 >> 15u) & 7u;
     uint ao      = (d0 >> 18u) & 3u;
-    uint blockId = (d0 >> 20u) & 255u;
+    uint blockId = ((d0 >> 20u) & 255u) & 31u; // strip height-step & smooth bits (5..7)
     uint flags   = (d0 >> 28u) & 15u;
 
     uint lr   =  d1        & 15u;
@@ -72,8 +80,17 @@ void main() {
     uint lsky = (d1 >> 12u) & 15u;
 
     vec3 localPos = vec3(float(lx), float(ly), float(lz));
-    if ((flags & 1u) != 0u) {
-        localPos.y -= 0.2;
+    if (flags == 1u) {
+        localPos.y -= 0.20;
+    } else if (flags == 2u) {
+        localPos.y -= 0.50;
+    } else if (flags == 3u) {
+        localPos.y -= 0.75;
+    } else if (flags == 4u) {
+        localPos.y -= 0.25;
+    } else if (flags == 5u) {
+        int rawFixed = int(d1) >> 16;
+        localPos.y += float(rawFixed) / 256.0;
     }
     vec3 worldPos = u_ChunkOrigin + localPos;
 
@@ -83,7 +100,9 @@ void main() {
     v_Ao = kAoCurve[ao];
     v_BlockLight = vec3(lightCurve(lr), lightCurve(lg), lightCurve(lb));
     v_SkyLight = lightCurve(lsky);
-    v_Emissive = (blockId >= 9u && blockId <= 13u) ? 1.0 : 0.0;
+    v_Emissive = ((blockId >= 9u && blockId <= 13u) || blockId == 18u) ? 1.0 : 0.0;
+    v_IsGrassTop = (blockId == 1u && face == 2u) ? 1.0 : 0.0;
+    v_IsSmooth = (flags == 5u) ? 1.0 : 0.0;
 
     gl_Position = u_ViewProj * vec4(worldPos, 1.0);
 }

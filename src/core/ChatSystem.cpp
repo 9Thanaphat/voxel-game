@@ -174,6 +174,8 @@ void ChatSystem::executeLine(
         addMessage("/fly [on|off]           - Toggle fly mode", kColorInfo, nowSec);
         addMessage("/tp <x> <y> <z>         - Teleport player", kColorInfo, nowSec);
         addMessage("/spawn [count]          - Spawn wandering cubes", kColorInfo, nowSec);
+        addMessage("/grow [amount]          - Accelerate tree growth (0.05..1)", kColorInfo, nowSec);
+        addMessage("/reload_textures        - Hot-reload foliage PNGs (or press F5)", kColorInfo, nowSec);
         addMessage("/clear                  - Clear chat log", kColorInfo, nowSec);
         return;
     }
@@ -280,6 +282,33 @@ void ChatSystem::executeLine(
             callbacks.spawnMobs(count);
         }
         addMessage("Spawned " + std::to_string(count) + " wandering cube(s)", kColorSuccess, nowSec);
+        return;
+    }
+
+    if (cmd == "grow") {
+        f32 amount = 0.35f;
+        if (tokens.size() == 2) {
+            if (!parseFloatStrict(tokens[1], amount) || amount < 0.05f || amount > 1.0f) {
+                addMessage("Usage: /grow [0.05..1]", kColorError, nowSec);
+                return;
+            }
+        } else if (tokens.size() > 2) {
+            addMessage("Usage: /grow [0.05..1]", kColorError, nowSec);
+            return;
+        }
+        if (callbacks.growTrees) {
+            callbacks.growTrees(amount);
+        }
+        addMessage(
+            "Accelerated forest growth by " + std::to_string(amount), kColorSuccess, nowSec);
+        return;
+    }
+
+    if (cmd == "reload_textures" || cmd == "reloadtextures") {
+        if (callbacks.reloadTextures) {
+            callbacks.reloadTextures();
+        }
+        addMessage("Foliage textures reloaded", kColorSuccess, nowSec);
         return;
     }
 

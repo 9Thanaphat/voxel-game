@@ -107,15 +107,20 @@ endfunction()
 # ---------------------------------------------------------------------------
 add_library(voxel_world STATIC
     src/core/ChatSystem.cpp
+    src/core/CraftUi.cpp
     src/core/WorldGenUi.cpp
     src/world/Chunk.cpp
     src/world/ChunkMesher.cpp
-    src/world/HorizonLod.cpp
     src/world/TerrainGenerator.cpp
     src/world/ChunkWorkerPool.cpp
     src/world/Physics.cpp
     src/world/VoxelLight.cpp
     src/world/MobSystem.cpp
+    src/world/TreeSystem.cpp
+    src/world/HeightmapChunk.cpp
+    src/world/HeightmapMesher.cpp
+    src/world/RiverSystem.cpp
+    src/world/BuildSystem.cpp
 )
 
 target_include_directories(voxel_world PUBLIC
@@ -143,6 +148,7 @@ add_executable(voxel_game
     src/core/App.cpp
     src/gfx/Shader.cpp
     src/gfx/Renderer.cpp
+    src/gfx/TextureLoader.cpp
     src/world/World.cpp
 )
 

@@ -25,6 +25,8 @@ struct CommandCallbacks {
     std::function<bool(std::optional<bool>)> setFlyMode;      // nullopt=toggle; returns new state
     std::function<void(f32, f32, f32)> teleportPlayer;        // /tp x y z
     std::function<void(i32)> spawnMobs;                       // /spawn [count]
+    std::function<void(f32)> growTrees;                       // /grow [amount]
+    std::function<void()> reloadTextures;                     // /reload_textures
 };
 
 /// Pure CPU chat feed, text input buffer, command history, and slash-command dispatcher.

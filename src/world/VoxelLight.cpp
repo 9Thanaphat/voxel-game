@@ -205,11 +205,16 @@ void updateChannelAtEdit(
 
 } // namespace
 
-void initChunkLight(Chunk& chunk, const ColumnMeta& column, i32 waterLevel) {
+void initChunkLight(
+    Chunk& chunk,
+    const ColumnMeta& column,
+    i32 waterLevel,
+    bool hasSkyLight) {
     const i32 chunkMinY = chunk.coord().y * kChunkSize;
 
     // Fast path: uniform air chunk entirely above highest solid terrain & water -> full skylight
-    if (chunk.isUniformAir() &&
+    if (hasSkyLight &&
+        chunk.isUniformAir() &&
         chunkMinY > static_cast<i32>(column.maxPossibleSolidY) &&
         chunkMinY > waterLevel) {
         chunk = Chunk(chunk.coord(), BlockId::Air, packLight(0, 0, 0, 15));
@@ -238,22 +243,24 @@ void initChunkLight(Chunk& chunk, const ColumnMeta& column, i32 waterLevel) {
                 const i32 wy = chunkMinY + ly;
                 const BlockId block = chunk.get(lx, ly, lz);
 
-                if (wy >= clearSkyY) {
-                    columnOpen = true;
-                }
-
-                if (lightOpacity(block) >= 15) {
-                    columnOpen = false;
-                } else if (columnOpen && (wy > surfaceY || block == BlockId::Water)) {
-                    u8 sky = 15;
-                    if (block == BlockId::Water) {
-                        const i32 depth = std::max(0, waterLevel - wy);
-                        const i32 atten = 1 + depth * 2;
-                        sky = static_cast<u8>(std::max(0, 15 - atten));
+                if (hasSkyLight) {
+                    if (wy >= clearSkyY) {
+                        columnOpen = true;
                     }
-                    if (sky > 0) {
-                        chunk.setLightChannel(lx, ly, lz, 3, sky);
-                        skyQueue.push_back(Int3{lx, ly, lz});
+
+                    if (lightOpacity(block) >= 15) {
+                        columnOpen = false;
+                    } else if (columnOpen && (wy > surfaceY || block == BlockId::Water)) {
+                        u8 sky = 15;
+                        if (block == BlockId::Water) {
+                            const i32 depth = std::max(0, waterLevel - wy);
+                            const i32 atten = 1 + depth * 2;
+                            sky = static_cast<u8>(std::max(0, 15 - atten));
+                        }
+                        if (sky > 0) {
+                            chunk.setLightChannel(lx, ly, lz, 3, sky);
+                            skyQueue.push_back(Int3{lx, ly, lz});
+                        }
                     }
                 }
 

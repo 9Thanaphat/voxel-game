@@ -1,16 +1,24 @@
 #include "core/ChatSystem.hpp"
+#include "core/CraftUi.hpp"
 #include "core/Types.hpp"
 #include "core/WorldGenUi.hpp"
 #include "gfx/Frustum.hpp"
+#include "world/BuildSystem.hpp"
 #include "world/Chunk.hpp"
 #include "world/ChunkMesher.hpp"
 #include "world/ChunkWorkerPool.hpp"
-#include "world/HorizonLod.hpp"
+#include "world/HeightmapChunk.hpp"
+#include "world/HeightmapMesher.hpp"
 #include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
+#include "world/RegionMeta.hpp"
+#include "world/RiverSystem.hpp"
+#include "world/SmoothTerrain.hpp"
 #include "world/TerrainGenerator.hpp"
+#include "world/TreeSystem.hpp"
 #include "world/VoxelLight.hpp"
 #include "world/VoxelRaycast.hpp"
+#include "world/WaterSolver.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -81,11 +89,14 @@ void testWorldCoordFloorDiv() {
     CHECK(worldToChunkCoord(-16.0f, -16.1f, -32.0f) == (ChunkCoord{-1, -2, -2}));
 }
 
-void testTerrainGeneratorDeterminismAndCaves() {
+void testSurfaceOnlyOverworldAndMineLayer() {
     using namespace voxel;
 
+    // 1. Overworld: deterministic, adaptive surface shell, watertight mountain skirt, Bedrock crust
     TerrainConfig cfg{};
     cfg.seed = 4242;
+    cfg.layerType = WorldLayerType::Overworld;
+    cfg.crustDepth = 6;
     TerrainGenerator genA(cfg);
     TerrainGenerator genB(cfg);
 
@@ -94,9 +105,11 @@ void testTerrainGeneratorDeterminismAndCaves() {
     const auto metaB = genB.generateColumn(col);
     CHECK(metaA->minSurfaceHeight == metaB->minSurfaceHeight);
     CHECK(metaA->maxSurfaceHeight == metaB->maxSurfaceHeight);
+    CHECK(metaA->skirtMinY <= metaA->minSurfaceHeight);
+    CHECK(metaA->shellMinChunkY <= metaA->shellMaxChunkY);
 
-    const auto chunkA = genA.generateChunk(ChunkCoord{0, 0, 0}, *metaA);
-    const auto chunkB = genB.generateChunk(ChunkCoord{0, 0, 0}, *metaB);
+    const auto chunkA = genA.generateChunk(ChunkCoord{0, metaA->shellMaxChunkY, 0}, *metaA);
+    const auto chunkB = genB.generateChunk(ChunkCoord{0, metaA->shellMaxChunkY, 0}, *metaB);
     for (i32 y = 0; y < kChunkSize; ++y) {
         for (i32 z = 0; z < kChunkSize; ++z) {
             for (i32 x = 0; x < kChunkSize; ++x) {
@@ -109,29 +122,260 @@ void testTerrainGeneratorDeterminismAndCaves() {
     const auto skyChunk = genA.generateChunk(ChunkCoord{0, cfg.maxChunkY, 0}, *metaA);
     CHECK(skyChunk->isUniformAir());
 
-    // Sample underground chunks across a 3x3 area to confirm both Stone/DeepStone and 3D carved caves (Air)
-    std::size_t stoneCount = 0;
+    // Below shellMinChunkY should fast-path to uniform Bedrock (zero deep underground caves)
+    const auto deepChunk = genA.generateChunk(ChunkCoord{0, metaA->shellMinChunkY - 1, 0}, *metaA);
+    CHECK(deepChunk->isUniform() && deepChunk->uniformBlock() == BlockId::Bedrock);
+    CHECK(!isBreakable(BlockId::Bedrock));
+
+    // 2. Mine Layer: infinite horizontal width, Bedrock ceiling/floor, central MineShaft + lanterns,
+    //    3D caverns, Copper/Iron ores, and strictly SkyLight == 0
+    TerrainConfig mineCfg{};
+    mineCfg.seed = 4242;
+    mineCfg.layerType = WorldLayerType::Mine;
+    mineCfg.mineFloor = 1;
+    TerrainGenerator mineGen(mineCfg);
+
+    const auto mineCol = mineGen.generateColumn(ColumnCoord{0, 0});
+    CHECK(mineCol->shellMinChunkY == 0);
+    CHECK(mineCol->shellMaxChunkY == 2);
+
+    const auto hubChunk = mineGen.generateChunk(ChunkCoord{0, 1, 0}, *mineCol);
+    CHECK(hubChunk->get(0, 4, 0) == BlockId::MineShaft); // world Y = 20 -> local y = 4
+    CHECK(hubChunk->get(3, 6, 3) == BlockId::LampWarm);  // world Y = 22 -> local y = 6
+    CHECK(lightChannel(hubChunk->getLight(1, 5, 0), 3) == 0U); // SkyLight == 0 in Mine
+    CHECK(lightChannel(hubChunk->getLight(1, 5, 0), 0) > 0U);  // Warm RGB light from MineShaft/Lamp
+
+    // Floor & ceiling chunks have Bedrock caps, plus caverns & ores across surrounding chunks
+    const auto floorChunk = mineGen.generateChunk(ChunkCoord{0, 0, 0}, *mineCol);
+    CHECK(floorChunk->get(8, 0, 8) == BlockId::Bedrock);
+    const auto ceilChunk = mineGen.generateChunk(ChunkCoord{0, 2, 0}, *mineCol);
+    CHECK(ceilChunk->get(8, 15, 8) == BlockId::Bedrock);
+
     std::size_t caveAirCount = 0;
-    for (i32 cz = -1; cz <= 1; ++cz) {
-        for (i32 cx = -1; cx <= 1; ++cx) {
-            const auto meta = genA.generateColumn(ColumnCoord{cx, cz});
-            const auto under = genA.generateChunk(ChunkCoord{cx, -2, cz}, *meta);
+    std::size_t oreCount = 0;
+    for (i32 cz = 1; cz <= 3; ++cz) {
+        for (i32 cx = 1; cx <= 3; ++cx) {
+            const auto mc = mineGen.generateColumn(ColumnCoord{cx, cz});
+            const auto ch = mineGen.generateChunk(ChunkCoord{cx, 1, cz}, *mc);
             for (i32 y = 0; y < kChunkSize; ++y) {
                 for (i32 z = 0; z < kChunkSize; ++z) {
                     for (i32 x = 0; x < kChunkSize; ++x) {
-                        const BlockId id = under->get(x, y, z);
-                        if (id == BlockId::Stone || id == BlockId::DeepStone) {
-                            ++stoneCount;
-                        } else if (id == BlockId::Air) {
+                        const BlockId id = ch->get(x, y, z);
+                        if (id == BlockId::Air) {
                             ++caveAirCount;
+                        } else if (id == BlockId::OreCopper || id == BlockId::OreIron) {
+                            ++oreCount;
                         }
                     }
                 }
             }
         }
     }
-    CHECK(stoneCount > 0);
     CHECK(caveAirCount > 0);
+    CHECK(oreCount > 0);
+}
+
+void testTreePlacementAndRaycast() {
+    using namespace voxel;
+
+    // 1. Deterministic placement honoring water, snow, and slope constraints
+    ColumnMeta col{};
+    col.coord = ColumnCoord{2, -3};
+    col.surfaceHeight.fill(24);
+    col.slope.fill(0.2f);
+    col.biome.fill(BiomeId::Forest);
+
+    const auto treesA = generateColumnTrees(1337, col, 8, 105);
+    const auto treesB = generateColumnTrees(1337, col, 8, 105);
+    CHECK(treesA.size() == treesB.size());
+    if (!treesA.empty()) {
+        CHECK(treesA[0].key == treesB[0].key);
+        CHECK(treesA[0].species == TreeSpecies::Oak);
+        // Mixed-age forests include saplings, so yield follows initial growth.
+        CHECK(treesA[0].initialGrowth >= 0.15f);
+        CHECK(treesA[0].woodYield >= 1);
+    }
+
+    // Steep cliff -> zero trees
+    ColumnMeta cliff = col;
+    cliff.slope.fill(2.8f);
+    CHECK(generateColumnTrees(1337, cliff, 8, 105).empty());
+
+    // Underwater -> zero trees
+    ColumnMeta ocean = col;
+    ocean.surfaceHeight.fill(4);
+    CHECK(generateColumnTrees(1337, ocean, 8, 105).empty());
+
+    // 2. Ray-cylinder trunk hit test
+    const glm::vec3 base{10.5f, 20.0f, 10.5f};
+    const auto hit = raycastTreeTrunk(
+        glm::vec3{10.5f, 21.5f, 6.5f},
+        glm::vec3{0.0f, 0.0f, 1.0f},
+        6.5f,
+        base,
+        0.38f,
+        4.0f);
+    CHECK(hit.has_value());
+    if (hit.has_value()) {
+        CHECK(std::abs(hit->distance - 3.62f) < 0.05f);
+    }
+
+    const auto miss = raycastTreeTrunk(
+        glm::vec3{12.0f, 21.5f, 6.5f},
+        glm::vec3{0.0f, 0.0f, 1.0f},
+        6.5f,
+        base,
+        0.38f,
+        4.0f);
+    CHECK(!miss.has_value());
+
+    const auto tooFar = raycastTreeTrunk(
+        glm::vec3{10.5f, 21.5f, 0.0f},
+        glm::vec3{0.0f, 0.0f, 1.0f},
+        6.5f,
+        base,
+        0.38f,
+        4.0f);
+    CHECK(!tooFar.has_value());
+}
+
+void testDynamicTreeGrowthAndBranching() {
+    using namespace voxel;
+
+    constexpr u32 kSeed = 0xC0FFEEU;
+    const TreeSkeleton sapling =
+        buildDynamicTreeSkeleton(TreeSpecies::Oak, kSeed, 0.15f, 1.0f);
+    const TreeSkeleton young =
+        buildDynamicTreeSkeleton(TreeSpecies::Oak, kSeed, 0.50f, 1.0f);
+    const TreeSkeleton mature =
+        buildDynamicTreeSkeleton(TreeSpecies::Oak, kSeed, 1.00f, 1.0f);
+
+    // Growth unlocks branches and foliage progressively instead of scaling one box.
+    CHECK(!sapling.branches.empty());
+    CHECK(sapling.foliage.empty());
+    CHECK(young.branches.size() > sapling.branches.size());
+    CHECK(!young.foliage.empty());
+    CHECK(mature.branches.size() > young.branches.size());
+    CHECK(mature.foliage.size() > young.foliage.size());
+    CHECK(mature.localBoundsMax.y > sapling.localBoundsMax.y + 2.0f);
+    CHECK(mature.trunkColliderHeight > sapling.trunkColliderHeight);
+    CHECK(mature.trunkColliderRadius > sapling.trunkColliderRadius);
+
+    // Same seed + growth always rebuilds the exact same deterministic skeleton.
+    const TreeSkeleton repeat =
+        buildDynamicTreeSkeleton(TreeSpecies::Oak, kSeed, 1.00f, 1.0f);
+    CHECK(repeat.branches.size() == mature.branches.size());
+    CHECK(repeat.foliage.size() == mature.foliage.size());
+    if (!repeat.branches.empty() && !mature.branches.empty()) {
+        CHECK(std::abs(repeat.branches.back().end.y - mature.branches.back().end.y) < 1e-6f);
+    }
+
+    // Stats scale continuously with growth.
+    CHECK(treeMaxHpForGrowth(TreeSpecies::Oak, 0.15f) <
+          treeMaxHpForGrowth(TreeSpecies::Oak, 1.0f));
+    CHECK(treeWoodYieldForGrowth(TreeSpecies::Pine, 0.15f, 1.0f) <
+          treeWoodYieldForGrowth(TreeSpecies::Pine, 1.0f, 1.0f));
+    CHECK(treeGrowthStage(0.20f) == TreeGrowthStage::Sapling);
+    CHECK(treeGrowthStage(1.00f) == TreeGrowthStage::Elder);
+
+    // Pine uses its own deterministic, pointed whorl skeleton.
+    const TreeSkeleton pine =
+        buildDynamicTreeSkeleton(TreeSpecies::Pine, kSeed, 1.0f, 1.0f);
+    CHECK(!pine.branches.empty());
+    CHECK(!pine.foliage.empty());
+    CHECK(pine.localBoundsMax.y > mature.localBoundsMax.y);
+
+    // The gameplay collider comes from the live skeleton, not a species constant.
+    const glm::vec3 base{10.5f, 20.0f, 10.5f};
+    const auto hit = raycastTreeTrunk(
+        glm::vec3{10.5f, 21.5f, 4.5f},
+        glm::vec3{0.0f, 0.0f, 1.0f},
+        8.0f,
+        base,
+        mature.trunkColliderRadius,
+        mature.trunkColliderHeight);
+    CHECK(hit.has_value());
+
+    // Mixed-age placement keeps every generated tree inside the growth domain.
+    ColumnMeta col{};
+    col.coord = ColumnCoord{7, 9};
+    col.surfaceHeight.fill(24);
+    col.slope.fill(0.2f);
+    col.biome.fill(BiomeId::Taiga);
+    const auto trees = generateColumnTrees(4242, col, 8, 105);
+    CHECK(!trees.empty());
+    for (const TreePlacement& tree : trees) {
+        CHECK(tree.initialGrowth >= 0.15f);
+        CHECK(tree.initialGrowth <= 1.0f);
+        CHECK(tree.treeSeed != 0U || tree.key != 0U);
+        CHECK(tree.maxHp >= 1);
+        CHECK(tree.woodYield >= 1);
+    }
+}
+
+void testUniversalSlabsAndAutoStep() {
+    using namespace voxel;
+
+    // 1. Every non-Air/non-Water block supports 25%, 50%, 75%, and 100% height steps
+    for (u8 raw = 1; raw <= 20; ++raw) {
+        const auto id = static_cast<BlockId>(raw);
+        if (id == BlockId::Water) {
+            continue;
+        }
+        const BlockId q25 = withHeightStep(id, 1U);
+        const BlockId q50 = toSlabVariant(id);
+        const BlockId q75 = withHeightStep(id, 3U);
+        CHECK(isSlab(q25) && isSlab(q50) && isSlab(q75));
+        CHECK(baseBlock(q25) == id && baseBlock(q50) == id && baseBlock(q75) == id);
+        CHECK(std::abs(blockTopHeight(q25) - 0.25f) < 1e-5f);
+        CHECK(std::abs(blockTopHeight(q50) - 0.50f) < 1e-5f);
+        CHECK(std::abs(blockTopHeight(q75) - 0.75f) < 1e-5f);
+        CHECK(!isOpaque(q25) && !isOpaque(q50) && !isOpaque(q75));
+    }
+    CHECK(isLightEmitter(toSlabVariant(BlockId::LampWarm)));
+
+    // 2. Walking horizontally onto a half-slab auto-steps smoothly without jumping
+    PlayerBody body{};
+    body.position = glm::vec3{0.5f, 1.0f, 0.5f};
+    body.onGround = true;
+
+    auto worldQuery = [](i32 x, i32 y, i32) -> BlockId {
+        if (y == 0) {
+            return BlockId::Stone;
+        }
+        if (y == 1 && x >= 1) {
+            return toSlabVariant(BlockId::Grass);
+        }
+        return BlockId::Air;
+    };
+
+    MoveInput walkRight{};
+    walkRight.wishHorizontal = glm::vec3{1.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 20; ++i) {
+        stepPlayerPhysics(body, walkRight, 0.05f, worldQuery, PhysicsParams{});
+    }
+    CHECK(body.position.x > 1.2f);
+    CHECK(std::abs(body.position.y - 1.5f) < 0.05f);
+}
+
+void testRpgRegionMeta() {
+    using namespace voxel;
+
+    const RegionInfo starter = sampleRegion(1337, 10, 10);
+    CHECK(starter.coord == (RegionCoord{0, 0}));
+    CHECK(starter.tier == 0);
+    CHECK(starter.levelMin == 1);
+    CHECK(starter.levelMax == 5);
+
+    const RegionInfo ring1 = sampleRegion(1337, 600, 50);
+    CHECK(ring1.tier == 1);
+    CHECK(ring1.levelMin > starter.levelMax);
+
+    const RegionInfo ring2 = sampleRegion(1337, -1100, 100);
+    CHECK(ring2.tier >= 2);
+    CHECK(ring2.levelMin > ring1.levelMax);
+    CHECK(ring2.dungeonAnchorX >= ring2.coord.x * kRegionSizeBlocks);
+    CHECK(ring2.dungeonAnchorX < (ring2.coord.x + 1) * kRegionSizeBlocks);
 }
 
 void testNeighborhoodMesherAndFastPaths() {
@@ -726,6 +970,9 @@ void testChatAndSlashCommands() {
     bool flyMode = false;
     glm::vec3 playerPos{0.0f};
     i32 spawnedMobs = 0;
+    i32 growCalls = 0;
+    f32 lastGrowAmount = 0.0f;
+    i32 reloadCalls = 0;
 
     CommandCallbacks cb{};
     cb.setTimePreset = [&](i32 p) { timePreset = p; };
@@ -735,6 +982,11 @@ void testChatAndSlashCommands() {
     };
     cb.teleportPlayer = [&](f32 x, f32 y, f32 z) { playerPos = glm::vec3{x, y, z}; };
     cb.spawnMobs = [&](i32 count) { spawnedMobs += count; };
+    cb.growTrees = [&](f32 amount) {
+        ++growCalls;
+        lastGrowAmount = amount;
+    };
+    cb.reloadTextures = [&]() { ++reloadCalls; };
 
     // Normal chat message
     chat.open("");
@@ -779,6 +1031,18 @@ void testChatAndSlashCommands() {
     chat.executeLine("/spawn abc", 6.3, cb);
     CHECK(spawnedMobs == 3);
     CHECK(chat.messages().size() == beforeBadSpawn + 1U);
+
+    // Tree growth commands
+    chat.executeLine("/grow 0.5", 6.4, cb);
+    CHECK(growCalls == 1);
+    CHECK(std::abs(lastGrowAmount - 0.5f) < 1e-6f);
+    chat.executeLine("/grow", 6.45, cb);
+    CHECK(growCalls == 2);
+    CHECK(std::abs(lastGrowAmount - 0.35f) < 1e-6f);
+    chat.executeLine("/grow 2", 6.5, cb);
+    CHECK(growCalls == 2); // out-of-range amount rejected
+    chat.executeLine("/reload_textures", 6.6, cb);
+    CHECK(reloadCalls == 1);
 
     // /help adds multiple lines; /clear empties chat
     const std::size_t beforeHelp = chat.messages().size();
@@ -858,14 +1122,15 @@ void testMobWanderAiAndStepJump() {
     }
 }
 
-void testRealisticMountainsAndHorizonLod() {
+void testRealisticMountains() {
     using namespace voxel;
 
     TerrainConfig cfg{};
     cfg.seed = 1337;
+    cfg.mountainScale = 1.0f; // Verify dramatic snow peaks remain reachable when mountainScale = 1.0
     auto gen = std::make_shared<const TerrainGenerator>(cfg);
 
-    // 1. Sample macro world over ~1500x1500 blocks to verify big elevation range (valleys/oceans + tall peaks)
+    // Sample macro world over ~1500x1500 blocks to verify big elevation range (valleys/oceans + tall peaks)
     f32 minH = 1e6f;
     f32 maxH = -1e6f;
     bool sawSteepCliff = false;
@@ -875,7 +1140,7 @@ void testRealisticMountainsAndHorizonLod() {
         for (i32 wx = -768; wx <= 768; wx += 24) {
             f32 h = 0.0f;
             f32 slope = 0.0f;
-            const BlockId top = gen->sampleLodSurfaceBlock(
+            const BlockId top = gen->sampleSurfaceBlock(
                 static_cast<f32>(wx), static_cast<f32>(wz), h, slope);
             minH = std::min(minH, h);
             maxH = std::max(maxH, h);
@@ -891,34 +1156,6 @@ void testRealisticMountainsAndHorizonLod() {
     CHECK(maxH >= 75.0f);
     CHECK(sawSteepCliff);
     CHECK(sawSnowOrIcePeak);
-
-    // 2. Horizon LOD tile generation (pure CPU + worker pool async task)
-    {
-        const LodMeshData tile = buildLodTileMesh(*gen, LodCoord{0, 0});
-        CHECK(!tile.empty());
-        CHECK(tile.vertices.size() >= static_cast<std::size_t>(kLodCells * kLodCells * 4));
-        for (const LodVertex& v : tile.vertices) {
-            const f32 nLen = glm::length(v.normal);
-            CHECK(std::abs(nLen - 1.0f) < 1e-3f);
-        }
-
-        ChunkWorkerPool pool(gen, 2);
-        pool.enqueueLod(GenerateLodTask{LodCoord{1, -1}, 99U});
-        std::vector<GenerateLodResult> results;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (results.empty() && std::chrono::steady_clock::now() < deadline) {
-            results = pool.drainLodResults(4);
-            if (results.empty()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-        }
-        CHECK(results.size() == 1U);
-        if (!results.empty()) {
-            CHECK(results[0].coord == (LodCoord{1, -1}));
-            CHECK(results[0].version == 99U);
-            CHECK(!results[0].mesh.empty());
-        }
-    }
 }
 
 void testWorldGenUiSlidersAndActions() {
@@ -965,7 +1202,7 @@ void testWorldGenUiSlidersAndActions() {
     const f32 resetCx = layout.resetButtonRect.x + layout.resetButtonRect.w * 0.5f;
     const f32 resetCy = layout.resetButtonRect.y + layout.resetButtonRect.h * 0.5f;
     CHECK(ui.onMouseDown(resetCx, resetCy, 1280, 720) == WorldGenUiAction::Regenerate);
-    CHECK(std::abs(ui.draft().mountainScale - 1.0f) < 1e-4f);
+    CHECK(std::abs(ui.draft().mountainScale - 0.70f) < 1e-4f);
     CHECK(ui.draft().waterLevel == 8);
     CHECK(ui.draft().minChunkY == -8);
     CHECK(ui.draft().maxChunkY == 14);
@@ -980,12 +1217,437 @@ void testWorldGenUiSlidersAndActions() {
     CHECK(ui.onMouseDown(closeCx, closeCy, 1280, 720) == WorldGenUiAction::Close);
 }
 
+void testSmoothTerrainMeshingAndWalking() {
+    using namespace voxel;
+
+    // 1. Multi-block slope across 2x2 columns spanning Y = 5, 6, 7 (with buried Dirt underneath):
+    //    - All 4 +Y quads sharing corner (8, 8) must decode to the EXACT same world Y height
+    //    - Zero buried Dirt +Y faces and zero internal side faces between connected columns
+    auto chunk = std::make_shared<Chunk>(ChunkCoord{0, 0, 0}, BlockId::Air);
+    for (i32 z = 6; z <= 9; ++z) {
+        for (i32 x = 6; x <= 9; ++x) {
+            const i32 topY = 4 + ((x - 6) + (z - 6)) / 2; // spans 4..7 across 1-block steps
+            const u8 subStep = static_cast<u8>(((x + z) * 3) & 3);
+            for (i32 y = 1; y < topY; ++y) {
+                chunk->set(x, y, z, makeSmoothTerrain(BlockId::Dirt, 3U));
+            }
+            chunk->set(x, topY, z, makeSmoothTerrain(BlockId::Grass, subStep));
+        }
+    }
+
+    ChunkNeighborhood nb;
+    nb.setNeighbor(0, 0, 0, chunk);
+    const ChunkMeshData mesh = buildChunkMesh(nb);
+    CHECK(!mesh.vertices.empty());
+
+    std::size_t sharedCornerMatches = 0;
+    f32 firstSharedCornerY = 0.0f;
+    bool hasFirstCorner = false;
+    std::size_t buriedDirtTopVerts = 0;
+
+    for (const PackedVoxelVertex& v : mesh.vertices) {
+        const u32 lx = v.data0 & 31U;
+        const u32 ly = (v.data0 >> 5U) & 31U;
+        const u32 lz = (v.data0 >> 10U) & 31U;
+        const u32 face = (v.data0 >> 15U) & 7U;
+        const auto baseId = static_cast<BlockId>(((v.data0 >> 20U) & 255U) & kBaseBlockMask);
+        const u32 flags = (v.data0 >> 28U) & 15U;
+
+        f32 wy = static_cast<f32>(ly);
+        if (flags == kVertexFlagSmoothOffset) {
+            const auto rawFixed = static_cast<i16>(static_cast<u16>(v.data1 >> 16U));
+            wy += decodeSmoothOffsetFixed(rawFixed);
+        }
+
+        if (face == 2U && baseId == BlockId::Dirt) {
+            ++buriedDirtTopVerts;
+        }
+        if (face == 2U && lx == 8U && lz == 8U) {
+            if (!hasFirstCorner) {
+                firstSharedCornerY = wy;
+                hasFirstCorner = true;
+            } else {
+                CHECK(std::abs(wy - firstSharedCornerY) < 1e-5f);
+            }
+            ++sharedCornerMatches;
+        }
+    }
+    CHECK(buriedDirtTopVerts == 0U);
+    CHECK(sharedCornerMatches == 4U);
+
+    // 2. Continuous smooth slope walking: player walks uphill & downhill across multi-block
+    //    smooth terrain without jumping, tracking the exact triangle height continuously.
+    auto slopeWorld = [](i32 x, i32 y, i32 /*z*/) -> BlockId {
+        if (y < 0) {
+            return BlockId::Bedrock;
+        }
+        // Gentle continuous 0.5-block-per-meter ramp along +X (x in [0..16])
+        const f32 h = 3.0f + std::clamp(static_cast<f32>(x), 0.0f, 16.0f) * 0.5f;
+        const i32 sy = static_cast<i32>(std::floor(h));
+        const f32 frac = h - std::floor(h);
+        const auto step = static_cast<u8>(std::clamp(static_cast<i32>(std::floor(frac * 4.0f)), 0, 3));
+        if (y < sy) {
+            return makeSmoothTerrain(BlockId::Dirt, 3U);
+        }
+        if (y == sy) {
+            return makeSmoothTerrain(BlockId::Grass, step);
+        }
+        return BlockId::Air;
+    };
+
+    const auto startSurf = sampleSmoothSurfaceY(1.5f, 4.0f, 0.5f, slopeWorld);
+    CHECK(startSurf.has_value());
+
+    PlayerBody body{};
+    body.position = glm::vec3{1.5f, startSurf.value_or(4.0f), 0.5f};
+    body.onGround = true;
+
+    MoveInput walkUp{};
+    walkUp.wishHorizontal = glm::vec3{1.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 90; ++i) {
+        stepPlayerPhysics(body, walkUp, 1.0f / 60.0f, slopeWorld);
+        CHECK(body.onGround);
+    }
+    CHECK(body.position.x > 6.0f);
+    const auto midSurf = sampleSmoothSurfaceY(body.position.x, body.position.y, body.position.z, slopeWorld);
+    CHECK(midSurf.has_value());
+    if (midSurf.has_value()) {
+        CHECK(std::abs(body.position.y - *midSurf) < 0.03f);
+    }
+
+    // Walk back downhill smoothly without micro-falling off the ground
+    MoveInput walkDown{};
+    walkDown.wishHorizontal = glm::vec3{-1.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 60; ++i) {
+        stepPlayerPhysics(body, walkDown, 1.0f / 60.0f, slopeWorld);
+        CHECK(body.onGround);
+    }
+    const auto downSurf = sampleSmoothSurfaceY(body.position.x, body.position.y, body.position.z, slopeWorld);
+    CHECK(downSurf.has_value());
+    if (downSurf.has_value()) {
+        CHECK(std::abs(body.position.y - *downSurf) < 0.03f);
+    }
+}
+
+void testValheimHeightmapSystem() {
+    using namespace voxel;
+
+    // 1. Adjacent 17x17 chunks share bit-identical seam heights
+    TerrainConfig cfg{};
+    cfg.seed = 9001;
+    TerrainGenerator gen(cfg);
+    const auto left = generateHeightmapChunk(gen, ColumnCoord{0, 0});
+    const auto right = generateHeightmapChunk(gen, ColumnCoord{1, 0});
+    for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+        CHECK(std::abs(left->at(kChunkSize, lz).height - right->at(0, lz).height) < 1e-5f);
+    }
+
+    // 2. Mesher produces full 17x17 vertices and 16x16x6 indices
+    const TerrainMeshData mesh = buildHeightmapMesh(*left, static_cast<f32>(cfg.waterLevel) + 0.8f);
+    CHECK(mesh.vertices.size() == static_cast<std::size_t>(kTerrainSampleCount));
+    CHECK(mesh.indices.size() == static_cast<std::size_t>(kChunkSize * kChunkSize * 6));
+
+    // 3. Soft brush falloff is 1.0 at center, smooth in middle, 0.0 outside radius
+    CHECK(std::abs(softBrushFalloff(0.0f, 3.0f) - 1.0f) < 1e-5f);
+    CHECK(softBrushFalloff(1.5f, 3.0f) > 0.3f && softBrushFalloff(1.5f, 3.0f) < 0.7f);
+    CHECK(softBrushFalloff(3.0f, 3.0f) == 0.0f);
+
+    // 4. Heightmap raycast hits a tilted plane cleanly
+    auto rampFn = [](f32 x, f32 /*z*/) -> std::optional<f32> {
+        return 5.0f + x * 0.4f;
+    };
+    const auto hit = raycastHeightmap(
+        glm::vec3{0.0f, 12.0f, 0.0f},
+        glm::vec3{0.2f, -1.0f, 0.0f},
+        20.0f,
+        rampFn);
+    CHECK(hit.has_value());
+    if (hit.has_value()) {
+        const f32 expectedY = *rampFn(hit->point.x, hit->point.z);
+        CHECK(std::abs(hit->point.y - expectedY) < 0.05f);
+    }
+
+    // 5. Continuous heightmap walking glides smoothly up and down slopes without micro-falling
+    PlayerBody body{};
+    body.position = glm::vec3{1.0f, *rampFn(1.0f, 0.0f), 0.0f};
+    body.onGround = true;
+
+    MoveInput walkUp{};
+    walkUp.wishHorizontal = glm::vec3{1.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 60; ++i) {
+        stepPlayerPhysicsHeightmap(body, walkUp, 1.0f / 60.0f, rampFn, 1.0f);
+        CHECK(body.onGround);
+    }
+    CHECK(body.position.x > 4.0f);
+    CHECK(std::abs(body.position.y - *rampFn(body.position.x, body.position.z)) < 0.01f);
+}
+
+void testSplineRiverAndDynamicWater() {
+    using namespace voxel;
+
+    // 1. Deterministic mountain-to-sea spline rivers (strict monotonic descent)
+    TerrainConfig cfg{};
+    cfg.seed = 1337;
+    TerrainGenerator gen(cfg);
+    const auto riversA = generateRegionRivers(cfg.seed, RegionCoord{0, 0}, gen);
+    const auto riversB = generateRegionRivers(cfg.seed, RegionCoord{0, 0}, gen);
+    CHECK(riversA.size() == riversB.size());
+
+    if (!riversA.empty()) {
+        const RiverPath& r = riversA.front();
+        CHECK(r.points.size() >= 6U);
+        for (std::size_t i = 1; i < r.points.size(); ++i) {
+            CHECK(r.points[i].pos.y <= r.points[i - 1].pos.y + 1e-4f);
+        }
+
+        const RiverRibbonMeshData ribbon = buildRiverRibbonMesh(riversA);
+        CHECK(!ribbon.empty());
+        CHECK(ribbon.indices.size() % 3U == 0U);
+
+        // Channel center reports inChannel == true and positive carveWeight
+        const RiverPoint& mid = r.points[r.points.size() / 2U];
+        const RiverInfluence inf = sampleRiverInfluence(mid.pos.x, mid.pos.z, riversA);
+        CHECK(inf.inChannel);
+        CHECK(inf.carveWeight > 0.5f);
+        CHECK(inf.bedTargetY < inf.waterSurfaceY);
+    }
+
+    // 2. Dynamic trench water emits water mesh geometry at height + waterDepth above sea level
+    HeightmapChunk hm(ColumnCoord{0, 0});
+    for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+        for (i32 lx = 0; lx < kTerrainSamplesPerSide; ++lx) {
+            hm.at(lx, lz).baseHeight = 20.0f;
+            hm.at(lx, lz).height = 20.0f;
+        }
+    }
+    hm.at(8, 8).height = 18.8f;
+    hm.at(8, 8).waterDepth = 0.85f;
+    hm.recomputeBounds();
+    const TerrainMeshData waterMesh = buildHeightmapMesh(hm, 8.8f);
+    CHECK(!waterMesh.waterIndices.empty());
+
+    // 3. Cities: Skylines Virtual-Pipe Shallow-Water Solver:
+    //    - Strict mass conservation (no runaway 12m spikes!)
+    //    - Water pours rapidly downhill into a newly dug trench
+    constexpr i32 kW = 16;
+    constexpr i32 kH = 16;
+    std::vector<TerrainVertexSample> grid(static_cast<std::size_t>(kW * kH));
+    for (i32 z = 0; z < kH; ++z) {
+        for (i32 x = 0; x < kW; ++x) {
+            TerrainVertexSample& s = grid[static_cast<std::size_t>(x + z * kW)];
+            s.height = (x >= 8) ? 16.0f : 20.0f; // Dug canyon on right half (x >= 8)
+            s.baseHeight = s.height;
+        }
+    }
+    // Pour 1.0m water on left upper plateau next to canyon lip
+    grid[static_cast<std::size_t>(6 + 8 * kW)].waterDepth = 1.0f;
+    grid[static_cast<std::size_t>(7 + 8 * kW)].waterDepth = 1.0f;
+    const f32 initialMass = 2.0f;
+
+    for (int step = 0; step < 30; ++step) {
+        (void)stepPipeWaterGrid(grid, kW, kH, 0.05f, 0.0f);
+    }
+
+    f32 finalMass = 0.0f;
+    f32 maxDepth = 0.0f;
+    for (const TerrainVertexSample& s : grid) {
+        CHECK(std::isfinite(s.waterDepth));
+        finalMass += s.waterDepth;
+        maxDepth = std::max(maxDepth, s.waterDepth);
+    }
+    // Mass must never grow, and water must have flowed down into the lower canyon (x >= 8)!
+    CHECK(finalMass <= initialMass + 1e-3f);
+    CHECK(maxDepth <= initialMass);
+    CHECK(grid[static_cast<std::size_t>(8 + 8 * kW)].waterDepth > 0.02f);
+
+    // 4. Spring Hysteresis: must NOT refill on tiny drop (< 0.08m), MUST refill on larger drop (> 0.08m)
+    {
+        std::vector<TerrainVertexSample> sGrid(9);
+        for (auto& s : sGrid) {
+            s.height = 10.0f;
+            s.baseHeight = 10.0f;
+            s.waterDepth = 0.70f;
+        }
+        sGrid[4].isSpring = true;
+        sGrid[4].springTargetY = 10.72f; // desiredDepth = 0.72, diff = 0.02 (< 0.08 hysteresis)
+        const bool movedSmall = stepPipeWaterGrid(sGrid, 3, 3, 0.05f, 0.0f);
+        CHECK(!movedSmall);
+        CHECK(std::abs(sGrid[4].waterDepth - 0.70f) < 1e-4f);
+
+        sGrid[4].waterDepth = 0.40f; // diff = 0.32 (> 0.08 hysteresis) -> must refill!
+        const bool movedBig = stepPipeWaterGrid(sGrid, 3, 3, 0.05f, 0.0f);
+        CHECK(movedBig);
+        CHECK(sGrid[4].waterDepth > 0.40f);
+    }
+}
+
+void testFortniteBuildSystem() {
+    using namespace voxel;
+
+    auto flatTerrain = [](f32, f32) noexcept -> std::optional<f32> { return 0.0f; };
+
+    // 1. Canonical wall edge normalization: cell (0,0,0) North edge (rot 2) == cell (0,0,1) South edge (rot 0)
+    const glm::vec3 wallCenterA = buildPieceWorldCenter(BuildCellKey{0, 0, 0, BuildPieceType::Wall, 2});
+    const glm::vec3 wallCenterB = buildPieceWorldCenter(BuildCellKey{0, 0, 1, BuildPieceType::Wall, 0});
+    CHECK(std::abs(wallCenterA.x - wallCenterB.x) < 1e-4f);
+    CHECK(std::abs(wallCenterA.z - wallCenterB.z) < 1e-4f);
+
+    // 2. Build a tiny tower: ground Floor -> Wall above/side -> upper Floor (elevated) -> Roof
+    std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> pieces;
+    auto insertPiece = [&](BuildCellKey key) {
+        BuildPieceData d{};
+        d.key = key;
+        d.worldCenter = buildPieceWorldCenter(key);
+        d.yawRad = buildPieceYawRad(key);
+        d.woodCost = buildPieceWoodCost(key.type);
+        d.grounded = isBuildPieceGroundedToTerrain(d, flatTerrain);
+        pieces.emplace(key, d);
+    };
+
+    const BuildCellKey baseFloor{0, 0, 0, BuildPieceType::Floor, 0};
+    const BuildCellKey wall1{0, 0, 0, BuildPieceType::Wall, 0};
+    const BuildCellKey upperFloor{0, 1, 0, BuildPieceType::Floor, 0};
+    const BuildCellKey farFloor{5, 2, 5, BuildPieceType::Floor, 0}; // Floating island
+
+    insertPiece(baseFloor);
+    insertPiece(wall1);
+    insertPiece(upperFloor);
+    insertPiece(farFloor);
+
+    // Walking support on ground Floor and upper Floor
+    const auto supLow = sampleBuildSupportY(2.0f, 0.25f, 2.0f, pieces);
+    CHECK(supLow.has_value() && *supLow > 0.1f && *supLow < 0.5f);
+    const auto supHigh = sampleBuildSupportY(2.0f, kBuildWallHeight + 0.3f, 2.0f, pieces);
+    CHECK(supHigh.has_value() && *supHigh > kBuildWallHeight);
+
+    // Wall collision blocks player passing through z == 0 edge
+    CHECK(collidesWithBuildWalls(2.0f, 0.5f, 0.0f, 0.3f, 1.8f, pieces));
+    CHECK(!collidesWithBuildWalls(2.0f, 0.5f, 2.0f, 0.3f, 1.8f, pieces));
+
+    // Raycast hits the base wall
+    const auto rayHit = raycastBuildPieces(
+        glm::vec3{2.0f, 1.5f, -3.0f},
+        glm::vec3{0.0f, 0.0f, 1.0f},
+        10.0f,
+        pieces);
+    CHECK(rayHit.has_value() && *rayHit == wall1);
+
+    // 3. Structural collapse BFS: floating piece must be detected as unsupported
+    const auto unsupported = findUnsupportedPieces(pieces, flatTerrain);
+    CHECK(unsupported.size() == 1U && unsupported[0] == farFloor);
+
+    // Remove the ground wall & base floor -> upperFloor must now collapse too!
+    pieces.erase(baseFloor);
+    pieces.erase(wall1);
+    const auto collapsed = findUnsupportedPieces(pieces, flatTerrain);
+    CHECK(collapsed.size() == 2U);
+
+    // 4. Rotated Ramp walking support rises along the piece's local +Z axis
+    std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> ramps;
+    BuildPieceData ramp{};
+    ramp.key = BuildCellKey{0, 0, 0, BuildPieceType::Ramp, 1};
+    ramp.worldCenter = buildPieceWorldCenter(ramp.key);
+    ramp.yawRad = buildPieceYawRad(ramp.key);
+    ramp.woodCost = buildPieceWoodCost(BuildPieceType::Ramp);
+    ramps.emplace(ramp.key, ramp);
+    const auto rLow = sampleBuildSupportY(ramp.worldCenter.x - 1.5f, 3.0f, ramp.worldCenter.z, ramps);
+    const auto rHigh = sampleBuildSupportY(ramp.worldCenter.x + 1.5f, 3.0f, ramp.worldCenter.z, ramps);
+    CHECK(rLow.has_value() && rHigh.has_value());
+    CHECK(std::abs(*rHigh - *rLow) > 1.5f);
+
+    // 5. CraftUi layout & click hit-test
+    CraftUi ui;
+    ui.setOpen(true);
+    std::array<i32, 4> counts{{0, 0, 0, 0}};
+    const CraftPanelLayout layout = ui.computeLayout(1280, 720, 6, counts);
+    bool closeClicked = false;
+    const auto crafted = ui.onMouseDown(
+        layout.recipes[0].craftButtonRect.x + 5.0f,
+        layout.recipes[0].craftButtonRect.y + 5.0f,
+        1280, 720, 6, counts, closeClicked);
+    CHECK(!closeClicked);
+    CHECK(crafted.has_value() && *crafted == BuildPieceType::Floor);
+
+    // 6. Floor placement must succeed on flattened terrain at arbitrary heights (e.g. 13.0, 13.2, 14.5m)
+    for (f32 flatY : {0.0f, 13.0f, 13.2f, 14.5f, 18.7f}) {
+        auto customTerrain = [flatY](f32, f32) noexcept -> std::optional<f32> { return flatY; };
+        const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> empty;
+        const BuildPlacementPreview p = computeBuildPlacement(
+            glm::vec3{2.0f, flatY + 1.6f, 2.0f},
+            glm::normalize(glm::vec3{0.0f, -0.5f, 1.0f}),
+            14.0f,
+            BuildPieceType::Floor,
+            0,
+            customTerrain,
+            empty);
+        CHECK(p.hasSupport);
+        CHECK(p.valid);
+        CHECK(p.piece.worldCenter.y >= flatY - 0.35f);
+    }
+
+    // 7. Edge-aware piece snapping:
+    //    - Aiming at left/right/top edge of a Wall extends seamlessly to gx-1, gx+1, gy+1
+    {
+        std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> wallMap;
+        BuildPieceData w{};
+        w.key = BuildCellKey{0, 0, 0, BuildPieceType::Wall, 0};
+        w.worldCenter = buildPieceWorldCenter(w.key);
+        w.yawRad = buildPieceYawRad(w.key);
+        w.woodCost = 2;
+        wallMap.emplace(w.key, w);
+
+        // Aim at LEFT edge (x = 0.4) of wall spanning [0..4] on z = 0
+        const auto leftSnap = computeBuildPlacement(
+            glm::vec3{0.4f, 1.6f, -4.0f}, glm::vec3{0.0f, 0.0f, 1.0f},
+            14.0f, BuildPieceType::Wall, 0, flatTerrain, wallMap);
+        CHECK(leftSnap.valid && leftSnap.piece.key.gx == -1 && leftSnap.piece.key.gy == 0 && leftSnap.piece.key.rot == 0);
+
+        // Aim at RIGHT edge (x = 3.6) of wall spanning [0..4] on z = 0
+        const auto rightSnap = computeBuildPlacement(
+            glm::vec3{3.6f, 1.6f, -4.0f}, glm::vec3{0.0f, 0.0f, 1.0f},
+            14.0f, BuildPieceType::Wall, 0, flatTerrain, wallMap);
+        CHECK(rightSnap.valid && rightSnap.piece.key.gx == 1 && rightSnap.piece.key.gy == 0 && rightSnap.piece.key.rot == 0);
+
+        // Aim at TOP edge (x = 2.0, y = 3.0) of wall -> stacks at gy = 1
+        const auto topSnap = computeBuildPlacement(
+            glm::vec3{2.0f, 3.0f, -4.0f}, glm::vec3{0.0f, 0.0f, 1.0f},
+            14.0f, BuildPieceType::Wall, 0, flatTerrain, wallMap);
+        CHECK(topSnap.valid && topSnap.piece.key.gx == 0 && topSnap.piece.key.gy == 1 && topSnap.piece.key.rot == 0);
+    }
+
+    //    - Aiming at edge of a Floor chains Floors or snaps a Wall onto that exact edge
+    {
+        std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> floorMap;
+        BuildPieceData f{};
+        f.key = BuildCellKey{0, 0, 0, BuildPieceType::Floor, 0};
+        f.worldCenter = buildPieceWorldCenter(f.key);
+        f.yawRad = buildPieceYawRad(f.key);
+        f.woodCost = 2;
+        floorMap.emplace(f.key, f);
+
+        const auto nextFloor = computeBuildPlacement(
+            glm::vec3{0.3f, 2.0f, 2.0f}, glm::normalize(glm::vec3{0.0f, -1.0f, 0.0f}),
+            14.0f, BuildPieceType::Floor, 0, flatTerrain, floorMap);
+        CHECK(nextFloor.valid && nextFloor.piece.key.gx == -1 && nextFloor.piece.key.gy == 0);
+
+        const auto edgeWall = computeBuildPlacement(
+            glm::vec3{0.3f, 2.0f, 2.0f}, glm::normalize(glm::vec3{0.0f, -1.0f, 0.0f}),
+            14.0f, BuildPieceType::Wall, 0, flatTerrain, floorMap);
+        CHECK(edgeWall.valid && edgeWall.piece.key.type == BuildPieceType::Wall &&
+              edgeWall.piece.key.gx == 0 && edgeWall.piece.key.rot == 3);
+    }
+}
+
 } // namespace
 
 int main() {
     testChunkUniformAndCompaction();
     testWorldCoordFloorDiv();
-    testTerrainGeneratorDeterminismAndCaves();
+    testSurfaceOnlyOverworldAndMineLayer();
+    testTreePlacementAndRaycast();
+    testDynamicTreeGrowthAndBranching();
+    testUniversalSlabsAndAutoStep();
+    testRpgRegionMeta();
     testNeighborhoodMesherAndFastPaths();
     testFrustumCulling();
     testWorkerPoolConcurrencyAndCancellation();
@@ -998,8 +1660,12 @@ int main() {
     testCrossChunkLightOnNewChunkLoad();
     testChatAndSlashCommands();
     testMobWanderAiAndStepJump();
-    testRealisticMountainsAndHorizonLod();
+    testRealisticMountains();
     testWorldGenUiSlidersAndActions();
+    testSmoothTerrainMeshingAndWalking();
+    testValheimHeightmapSystem();
+    testSplineRiverAndDynamicWater();
+    testFortniteBuildSystem();
 
     if (gFailures > 0) {
         std::fprintf(stderr, "Tests FAILED: %d assertion(s) failed.\n", gFailures);

@@ -2,29 +2,38 @@
 
 #include "core/Types.hpp"
 #include "world/ChunkMesher.hpp"
-#include "world/HorizonLod.hpp"
 #include "world/TerrainGenerator.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <stop_token>
 #include <thread>
-#include <variant>
 #include <vector>
 
 namespace voxel {
 
+struct ColumnTask {
+    ColumnCoord coord{};
+};
+
+struct ColumnResult {
+    ColumnCoord coord{};
+    std::shared_ptr<const ColumnMeta> column;
+};
+
 struct GenerateTask {
     ChunkCoord coord{};
     u64 version = 0;
-    std::shared_ptr<const ColumnMeta> column;
+    std::shared_ptr<const ColumnMeta> column; // Optional: worker computes it off-thread if null
 };
 
 struct GenerateResult {
     ChunkCoord coord{};
     u64 version = 0;
+    std::shared_ptr<const ColumnMeta> column;
     std::shared_ptr<const Chunk> chunk;
 };
 
@@ -38,17 +47,6 @@ struct MeshResult {
     ChunkCoord coord{};
     u64 version = 0;
     ChunkMeshData mesh;
-};
-
-struct GenerateLodTask {
-    LodCoord coord{};
-    u64 version = 0;
-};
-
-struct GenerateLodResult {
-    LodCoord coord{};
-    u64 version = 0;
-    LodMeshData mesh;
 };
 
 /// Background std::jthread pool for pure CPU chunk generation and meshing.
@@ -66,18 +64,24 @@ public:
     ChunkWorkerPool(ChunkWorkerPool&&) = delete;
     ChunkWorkerPool& operator=(ChunkWorkerPool&&) = delete;
 
+    void enqueueColumn(ColumnTask task);
     void enqueueGenerate(GenerateTask task);
     void enqueueMesh(MeshTask task);
-    void enqueueLod(GenerateLodTask task);
+
+    /// Updates active horizontal streaming bounds so workers skip stale out-of-range tasks.
+    void setStreamingBounds(ChunkCoord center, i32 horizontalRadius, i32 verticalRadius) noexcept;
+
+    /// Drains all completed column metadata results (non-blocking).
+    [[nodiscard]] std::vector<ColumnResult> drainColumnResults();
 
     /// Drains all completed generation results (non-blocking).
     [[nodiscard]] std::vector<GenerateResult> drainGenerateResults();
 
+    /// Drains up to maxCount completed generation results (non-blocking).
+    [[nodiscard]] std::vector<GenerateResult> drainGenerateResults(std::size_t maxCount);
+
     /// Drains up to maxCount completed mesh results (non-blocking).
     [[nodiscard]] std::vector<MeshResult> drainMeshResults(std::size_t maxCount);
-
-    /// Drains up to maxCount completed Horizon LOD tile results (non-blocking).
-    [[nodiscard]] std::vector<GenerateLodResult> drainLodResults(std::size_t maxCount);
 
     [[nodiscard]] u32 workerCount() const noexcept {
         return static_cast<u32>(workers_.size());
@@ -89,20 +93,26 @@ public:
     void shutdown() noexcept;
 
 private:
-    using Task = std::variant<GenerateTask, MeshTask, GenerateLodTask>;
-
+    [[nodiscard]] bool isOutOfBoundsXZ(i32 cx, i32 cz) const noexcept;
     void workerLoop(std::stop_token stopToken);
 
     std::shared_ptr<const TerrainGenerator> generator_;
 
+    std::atomic<bool> boundsSet_{false};
+    std::atomic<i32> centerX_{0};
+    std::atomic<i32> centerZ_{0};
+    std::atomic<i32> unloadRx_{0};
+
     mutable std::mutex taskMutex_;
     std::condition_variable_any taskCv_;
-    std::deque<Task> tasks_;
+    std::deque<MeshTask> meshTasks_;
+    std::deque<ColumnTask> columnTasks_;
+    std::deque<GenerateTask> genTasks_;
 
     std::mutex resultMutex_;
+    std::deque<ColumnResult> columnResults_;
     std::deque<GenerateResult> genResults_;
     std::deque<MeshResult> meshResults_;
-    std::deque<GenerateLodResult> lodResults_;
 
     std::vector<std::jthread> workers_;
 };
