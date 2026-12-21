@@ -1708,11 +1708,14 @@ void testFortniteBuildSystem() {
                 cutWall.volume.set(x, 1, z, 0U);
             }
         }
-        // Trigger carve at (2.0, 0.3, 0.0) -> BFS must immediately drop every floating voxel (y >= 2)
+        // Trigger carve at (2.0, 0.3, 0.0) -> BFS must immediately detach the floating upper half as 1 intact chunk!
         const BuildCarveResult collapse = carveBuildPieceAtWorldPoint(
             cutWall, glm::vec3{2.0f, 0.25f, 0.0f}, 0.18f);
         CHECK(collapse.removedVoxels > 100);
         CHECK(collapse.shattered);
+        CHECK(collapse.detachedChunks.size() == 1U);
+        CHECK(collapse.detachedChunks[0].volume.solidCount > 100);
+        CHECK(!buildPieceVolumeMesh(collapse.detachedChunks[0].volume).empty());
         for (i32 z = 0; z < cutWall.volume.sizeZ; ++z) {
             for (i32 y = 2; y < cutWall.volume.sizeY; ++y) {
                 for (i32 x = 0; x < cutWall.volume.sizeX; ++x) {

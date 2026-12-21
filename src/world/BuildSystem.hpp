@@ -70,11 +70,19 @@ struct BuildVoxelVolume {
     }
 };
 
+struct DetachedBuildChunk {
+    BuildVoxelVolume volume{};
+    glm::vec3 worldCenter{0.0f};
+    f32 yawRad = 0.0f;
+    f32 halfHeight = 0.2f;
+};
+
 struct BuildCarveResult {
     i32 removedVoxels = 0;
     bool shattered = false;
     glm::vec3 worldHitPos{0.0f};
     std::vector<glm::vec3> debrisWorldPositions;
+    std::vector<DetachedBuildChunk> detachedChunks; // Intact carved islands (e.g. cut-out circle!)
 };
 
 enum class BuildPieceType : u8 {

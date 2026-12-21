@@ -825,32 +825,93 @@ BuildCarveResult carveBuildPieceAtWorldPoint(
             }
         }
 
-        // Remove all unvisited (floating) voxels and emit extra tumbling debris chips
-        i32 dropped = 0;
-        for (i32 vz = 0; vz < vol.sizeZ; ++vz) {
-            for (i32 vy = 0; vy < vol.sizeY; ++vy) {
-                for (i32 vx = 0; vx < vol.sizeX; ++vx) {
-                    if (vol.get(vx, vy, vz) == 0U) {
+        // Extract each disconnected (floating) voxel island as an intact solid rigid-body chunk!
+        // e.g., chiseling a circle around a wall detaches that exact circle to fall out as one piece.
+        constexpr std::size_t kMaxDetachedChunks = 8U;
+        std::vector<u8> islandVisited(total, 0U);
+        for (i32 sz = 0; sz < vol.sizeZ; ++sz) {
+            for (i32 sy = 0; sy < vol.sizeY; ++sy) {
+                for (i32 sx = 0; sx < vol.sizeX; ++sx) {
+                    if (vol.get(sx, sy, sz) == 0U) {
                         continue;
                     }
-                    if (visited[vol.index(vx, vy, vz)] != 0U) {
+                    const std::size_t startIdx = vol.index(sx, sy, sz);
+                    if (visited[startIdx] != 0U || islandVisited[startIdx] != 0U) {
                         continue;
                     }
-                    vol.set(vx, vy, vz, 0U);
-                    ++res.removedVoxels;
-                    ++dropped;
-                    if (res.debrisWorldPositions.size() < 96U && (dropped % 4) == 1) {
-                        const glm::vec3 vc{
-                            vol.localMin.x + (static_cast<f32>(vx) + 0.5f) * kBuildVoxelSize,
-                            vol.localMin.y + (static_cast<f32>(vy) + 0.5f) * kBuildVoxelSize,
-                            vol.localMin.z + (static_cast<f32>(vz) + 0.5f) * kBuildVoxelSize,
+
+                    // Collect the whole connected floating island
+                    std::vector<std::array<i32, 3>> cells;
+                    std::queue<std::array<i32, 3>> iq;
+                    islandVisited[startIdx] = 1U;
+                    iq.push({sx, sy, sz});
+                    i32 iMinX = sx, iMaxX = sx;
+                    i32 iMinY = sy, iMaxY = sy;
+                    i32 iMinZ = sz, iMaxZ = sz;
+
+                    while (!iq.empty()) {
+                        const auto cur = iq.front();
+                        iq.pop();
+                        cells.push_back(cur);
+                        iMinX = std::min(iMinX, cur[0]);
+                        iMaxX = std::max(iMaxX, cur[0]);
+                        iMinY = std::min(iMinY, cur[1]);
+                        iMaxY = std::max(iMaxY, cur[1]);
+                        iMinZ = std::min(iMinZ, cur[2]);
+                        iMaxZ = std::max(iMaxZ, cur[2]);
+
+                        for (const auto& d : kDirs) {
+                            const i32 nx = cur[0] + d[0];
+                            const i32 ny = cur[1] + d[1];
+                            const i32 nz = cur[2] + d[2];
+                            if (!vol.inBounds(nx, ny, nz) || vol.get(nx, ny, nz) == 0U) {
+                                continue;
+                            }
+                            const std::size_t ni = vol.index(nx, ny, nz);
+                            if (visited[ni] == 0U && islandVisited[ni] == 0U) {
+                                islandVisited[ni] = 1U;
+                                iq.push({nx, ny, nz});
+                            }
+                        }
+                    }
+
+                    if (cells.size() >= 2U && res.detachedChunks.size() < kMaxDetachedChunks) {
+                        DetachedBuildChunk chunk{};
+                        BuildVoxelVolume& cv = chunk.volume;
+                        cv.sizeX = (iMaxX - iMinX) + 1;
+                        cv.sizeY = (iMaxY - iMinY) + 1;
+                        cv.sizeZ = (iMaxZ - iMinZ) + 1;
+                        cv.voxels.assign(static_cast<std::size_t>(cv.sizeX * cv.sizeY * cv.sizeZ), 0U);
+                        cv.localMin = glm::vec3{
+                            -0.5f * static_cast<f32>(cv.sizeX) * kBuildVoxelSize,
+                            -0.5f * static_cast<f32>(cv.sizeY) * kBuildVoxelSize,
+                            -0.5f * static_cast<f32>(cv.sizeZ) * kBuildVoxelSize,
                         };
-                        const glm::vec3 wp{
-                            piece.worldCenter.x + cosInv * vc.x - sinInv * vc.z,
-                            piece.worldCenter.y + vc.y,
-                            piece.worldCenter.z + sinInv * vc.x + cosInv * vc.z,
+                        for (const auto& c : cells) {
+                            const u8 mat = vol.get(c[0], c[1], c[2]);
+                            cv.set(c[0] - iMinX, c[1] - iMinY, c[2] - iMinZ, mat);
+                        }
+                        cv.initialSolidCount = cv.solidCount;
+
+                        const glm::vec3 localCenter{
+                            vol.localMin.x + 0.5f * static_cast<f32>(iMinX + iMaxX + 1) * kBuildVoxelSize,
+                            vol.localMin.y + 0.5f * static_cast<f32>(iMinY + iMaxY + 1) * kBuildVoxelSize,
+                            vol.localMin.z + 0.5f * static_cast<f32>(iMinZ + iMaxZ + 1) * kBuildVoxelSize,
                         };
-                        res.debrisWorldPositions.push_back(wp);
+                        chunk.worldCenter = glm::vec3{
+                            piece.worldCenter.x + cosInv * localCenter.x - sinInv * localCenter.z,
+                            piece.worldCenter.y + localCenter.y,
+                            piece.worldCenter.z + sinInv * localCenter.x + cosInv * localCenter.z,
+                        };
+                        chunk.yawRad = piece.yawRad;
+                        chunk.halfHeight = 0.5f * static_cast<f32>(cv.sizeY) * kBuildVoxelSize;
+                        res.detachedChunks.push_back(std::move(chunk));
+                    }
+
+                    // Remove disconnected island voxels from the parent piece
+                    for (const auto& c : cells) {
+                        vol.set(c[0], c[1], c[2], 0U);
+                        ++res.removedVoxels;
                     }
                 }
             }

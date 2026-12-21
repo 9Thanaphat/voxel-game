@@ -548,6 +548,9 @@ void App::clearBuildPieces() {
     for (const entt::entity e : registry_.view<WoodDebris>()) {
         registry_.destroy(e);
     }
+    for (const entt::entity e : registry_.view<FallingBuildChunk>()) {
+        registry_.destroy(e);
+    }
     buildPieces_.clear();
     buildPieceEntities_.clear();
     buildPreview_.reset();
@@ -633,6 +636,47 @@ void App::updateWoodDebris(f32 dt) {
         }
     }
     for (const entt::entity e : expired) {
+        registry_.destroy(e);
+    }
+
+    // Update intact falling rigid-body voxel chunks (e.g. circular cutouts from walls!)
+    std::vector<entt::entity> expiredChunks;
+    auto chunkView = registry_.view<FallingBuildChunk>();
+    for (const auto [e, fc] : chunkView.each()) {
+        fc.ageSec += dt;
+        if (fc.ageSec >= fc.maxAgeSec) {
+            expiredChunks.push_back(e);
+            continue;
+        }
+        fc.velocity.y = std::max(fc.velocity.y - 17.5f * dt, -20.0f);
+        fc.position += fc.velocity * dt;
+        fc.euler += fc.angularVel * dt;
+
+        std::optional<f32> floorY;
+        if (world_->isHeightmapMode()) {
+            floorY = world_->sampleHeightmapY(fc.position.x, fc.position.z);
+        }
+        if (!buildPieces_.empty()) {
+            if (const auto buildY = sampleBuildSupportY(
+                    fc.position.x, fc.position.y, fc.position.z, buildPieces_);
+                buildY.has_value()) {
+                floorY = floorY.has_value() ? std::max(*floorY, *buildY) : buildY;
+            }
+        }
+        if (floorY.has_value() && fc.position.y < *floorY + fc.halfHeight) {
+            fc.position.y = *floorY + fc.halfHeight;
+            if (fc.velocity.y < -0.9f) {
+                fc.velocity.y = -fc.velocity.y * 0.28f;
+                fc.angularVel *= 0.60f;
+            } else {
+                fc.velocity.y = 0.0f;
+                fc.angularVel *= 0.80f;
+            }
+            fc.velocity.x *= 0.72f;
+            fc.velocity.z *= 0.72f;
+        }
+    }
+    for (const entt::entity e : expiredChunks) {
         registry_.destroy(e);
     }
 }
@@ -722,6 +766,27 @@ void App::tryDemolishBuildPiece(bool carveOnly) {
         const BuildCarveResult carve = carveBuildPieceAtWorldPoint(it->second, hit->hitPos, radius);
         if (carve.removedVoxels > 0) {
             spawnWoodDebrisChips(carve.debrisWorldPositions, transform.position);
+            // Spawn every disconnected island as an intact tumbling rigid-body voxel chunk!
+            for (const DetachedBuildChunk& dc : carve.detachedChunks) {
+                const BuildPieceMeshData cpuMesh = buildPieceVolumeMesh(dc.volume);
+                if (cpuMesh.empty()) {
+                    continue;
+                }
+                glm::vec3 pushDir = dc.worldCenter - transform.position;
+                pushDir.y = 0.0f;
+                const f32 pLen = glm::length(pushDir);
+                pushDir = (pLen > 1e-4f) ? (pushDir / pLen) : glm::vec3{1.0f, 0.0f, 0.0f};
+
+                const entt::entity fe = registry_.create();
+                FallingBuildChunk fc{};
+                fc.position = dc.worldCenter;
+                fc.velocity = pushDir * 1.6f + glm::vec3{0.0f, 0.8f, 0.0f};
+                fc.angularVel = glm::vec3{0.85f, 0.45f, -0.55f};
+                fc.yawRad = dc.yawRad;
+                fc.halfHeight = dc.halfHeight;
+                fc.mesh = renderer_->uploadBuildPieceMesh(cpuMesh);
+                registry_.emplace<FallingBuildChunk>(fe, std::move(fc));
+            }
             if (!carve.shattered) {
                 if (auto eIt = buildPieceEntities_.find(hit->key); eIt != buildPieceEntities_.end()) {
                     auto& bp = registry_.get<BuildPieceEntity>(eIt->second);

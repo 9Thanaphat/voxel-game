@@ -202,4 +202,19 @@ struct WoodDebris {
     f32 maxAgeSec = 1.6f;
 };
 
+/// Intact falling rigid-body voxel chunk detached by chiseling around it
+/// (e.g., a circular cutout falling out of a wall as one solid piece!).
+struct FallingBuildChunk {
+    glm::vec3 position{0.0f};
+    glm::vec3 velocity{0.0f};
+    glm::vec3 angularVel{0.0f};
+    glm::vec3 euler{0.0f};
+    f32 yawRad = 0.0f;
+    f32 halfHeight = 0.2f;
+    glm::vec3 color{0.60f, 0.41f, 0.24f};
+    f32 ageSec = 0.0f;
+    f32 maxAgeSec = 7.5f;
+    BuildPieceGpuMesh mesh{};
+};
+
 } // namespace voxel

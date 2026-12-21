@@ -1864,6 +1864,56 @@ RenderStats Renderer::renderFrame(
             stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
         }
 
+        // ---------------- Pass 1.586: intact falling cut-out voxel chunks ----------------
+        const auto chunkFallView = registry.view<const FallingBuildChunk>();
+        for (const auto [entity, fc] : chunkFallView.each()) {
+            if (fc.mesh.empty()) {
+                continue;
+            }
+            if (!boundEntityShader) {
+                glUseProgram(entityProgram_.id());
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                glProgramUniform1i(
+                    entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                boundEntityShader = true;
+            }
+            const f32 remain = 1.0f - std::clamp(fc.ageSec / fc.maxAgeSec, 0.0f, 1.0f);
+            const f32 shrink = std::clamp(remain / 0.20f, 0.0f, 1.0f);
+            glm::mat4 m = glm::translate(glm::mat4{1.0f}, fc.position);
+            m = glm::rotate(m, fc.yawRad + fc.euler.y, glm::vec3{0.0f, 1.0f, 0.0f});
+            m = glm::rotate(m, fc.euler.x, glm::vec3{1.0f, 0.0f, 0.0f});
+            m = glm::rotate(m, fc.euler.z, glm::vec3{0.0f, 0.0f, 1.0f});
+            m = glm::scale(m, glm::vec3{shrink});
+
+            const glm::vec3 zeroLight{0.0f};
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(m));
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(fc.color));
+            glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+            glBindVertexArray(fc.mesh.vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(fc.mesh.indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+            stats.trianglesDrawn += fc.mesh.indexCount / 3U;
+        }
+        if (boundEntityShader) {
+            glBindVertexArray(cubeVao_.id());
+        }
+
         // ---------------- Pass 1.59: natural stone-rimmed mountain spring heads ----------------
         const auto springTerrainView = registry.view<const TerrainChunkTag>();
         for (const auto [entity, tTag] : springTerrainView.each()) {
