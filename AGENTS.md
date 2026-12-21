@@ -34,6 +34,13 @@ This file defines mandatory invariants for all contributors and AI coding agents
 - **Never create 1 entity per voxel block.** Voxels live in contiguous `Chunk` arrays (`16x16x16` = 4 KiB).
 - Use EnTT for coarse simulation/render entities: Player, Camera, Chunks (`ChunkTag`, `ChunkGpuMesh`), Mobs, Items, Particles.
 
+## 6. UI Theme (Fixed Standard)
+- All in-game UI panels, menus, buttons, chat, and banners MUST use the unified monochrome theme:
+  - Translucent black background: `glm::vec4{0.02f, 0.02f, 0.03f, 0.78f}`
+  - Thin subtle white border: `glm::vec4{1.0f, 1.0f, 1.0f, 0.24f}`
+  - Button default / hover: `{0.09, 0.09, 0.11, 0.80}` / `{0.22, 0.22, 0.25, 0.92}`
+  - Crisp white text: `{1.0, 1.0, 1.0, 0.96}` (secondary: `{0.76, 0.76, 0.78, 0.88}`).
+
 ## 5. Build & Verification
 - Always build with CMake presets before finishing a task:
   ```powershell

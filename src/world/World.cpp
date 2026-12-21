@@ -1051,7 +1051,7 @@ void World::remeshHeightmapSlot(
         return nbIt->second.data->at(nlx, nlz).height;
     };
 
-    const TerrainMeshData cpuMesh = buildHeightmapMesh(*slot.data, waterLevelY(), neighborSampler);
+    const TerrainMeshData cpuMesh = buildHeightmapMesh(*slot.data, waterLevelY(), neighborSampler, slot.lodSubDiv);
     TerrainChunkGpuMesh gpuMesh = renderer.uploadTerrainMesh(cpuMesh);
     TerrainChunkTag tag{colCoord, slot.data->minHeight(), slot.data->maxHeight(), {}};
     // Collect visible mountain spring heads inside this chunk (deduplicated slightly for clean visuals)
@@ -1540,9 +1540,12 @@ void World::updateHeightmapOverworld(
             hm->recomputeBounds();
         }
 
+        const i32 chebDist = std::max(std::abs(colCoord.x - center.x), std::abs(colCoord.z - center.z));
+        const i32 initLod = (chebDist <= 2) ? 8 : ((chebDist <= 6) ? 4 : 2);
         HeightmapSlot slot{};
         slot.data = std::move(hm);
         slot.meshDirty = true;
+        slot.lodSubDiv = initLod;
         heightmapSlots_.emplace(colCoord, std::move(slot));
         ++builtThisFrame;
 
@@ -1551,6 +1554,39 @@ void World::updateHeightmapOverworld(
             if (const auto nbIt = heightmapSlots_.find(ColumnCoord{colCoord.x + d.x, colCoord.z + d.z});
                 nbIt != heightmapSlots_.end() && nbIt->second.data) {
                 nbIt->second.meshDirty = true;
+            }
+        }
+    }
+
+    // 3.5. Adaptive micro-voxel LOD refresh (1/8 near, 1/4 mid, 1/2 far) with hysteresis
+    //      so walking across a chunk border never thrashes remeshing.
+    {
+        u32 lodUpdates = 0;
+        constexpr u32 kMaxLodUpdatesPerFrame = 4;
+        for (const ColumnCoord& offset : columnOffsets_) {
+            if (lodUpdates >= kMaxLodUpdatesPerFrame) {
+                break;
+            }
+            const ColumnCoord colCoord{center.x + offset.x, center.z + offset.z};
+            const auto it = heightmapSlots_.find(colCoord);
+            if (it == heightmapSlots_.end() || !it->second.data || it->second.meshDirty) {
+                continue;
+            }
+            const i32 dist = std::max(std::abs(offset.x), std::abs(offset.z));
+            const i32 cur = it->second.lodSubDiv;
+            i32 next = cur;
+            if (dist <= 2) {
+                next = 8; // Upgrade immediately to crisp 0.125m around player
+            } else if (dist <= 6) {
+                if (cur < 4) next = 4;
+                else if (cur == 8 && dist > 3) next = 4; // +1 chunk hysteresis before downgrade
+            } else if (cur > 2 && dist > 7) {
+                next = 2;
+            }
+            if (next != cur) {
+                it->second.lodSubDiv = next;
+                it->second.meshDirty = true;
+                ++lodUpdates;
             }
         }
     }

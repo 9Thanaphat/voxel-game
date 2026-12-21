@@ -150,6 +150,7 @@ private:
         std::shared_ptr<HeightmapChunk> data;
         entt::entity entity{entt::null};
         bool meshDirty = false;
+        i32 lodSubDiv = 8; // Adaptive horizontal micro-voxel LOD: 8 (0.125m), 4 (0.25m), 2 (0.50m)
     };
 
     struct RegionCoordHash {

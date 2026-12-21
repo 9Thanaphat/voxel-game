@@ -164,50 +164,74 @@ void main() {
         lit = mix(lit, vec3(0.90, 0.97, 0.99) * max(0.38, u_SunIntensity), whiteWater * 0.82);
         alpha = clamp(mix(0.48, 0.88, depthNorm) + whiteWater * 0.34, 0.42, 0.95);
     } else {
-        // Continuous terrain material splatting (Among Trees / Valheim style)
-        float detailMacro = fbm2(v_WorldPos.xz * 0.14 + vec2(4.2, -9.8));
-        float detailMicro = fbm2(v_WorldPos.xz * 0.85 + vec2(-1.7, 3.3));
-        float rockStrata = fbm2(vec2(v_WorldPos.x * 0.18 + v_WorldPos.z * 0.18, v_WorldPos.y * 0.55));
+        // 0.125m (1/8) Stepped Micro-Voxel Terrain Material (Teardown / Cube World aesthetic)
+        vec3 voxPos = floor(v_WorldPos * 8.0 + 0.0005) * 0.125;
+        vec3 subUv  = fract(v_WorldPos * 8.0);
+        float isSide = 1.0 - step(0.5, abs(n.y));
+        float colTopY = v_FlowVel.x;
+        float depthBelowTop = max(0.0, colTopY - v_WorldPos.y);
 
-        vec3 grassCol = sampleBiomeGrassColor(v_WorldPos);
-        vec3 dirtCol  = vec3(0.42, 0.30, 0.19) * mix(0.86, 1.14, detailMicro);
-        vec3 sandCol  = vec3(0.82, 0.74, 0.52) * mix(0.92, 1.08, detailMicro);
-        vec3 rockCol  = mix(vec3(0.33, 0.36, 0.40), vec3(0.50, 0.52, 0.56), rockStrata) * mix(0.86, 1.10, detailMicro);
-        vec3 snowCol  = vec3(0.90, 0.94, 0.98) * mix(0.95, 1.04, detailMacro);
+        float detailMacro = fbm2(voxPos.xz * 0.16 + vec2(4.2, -9.8));
+        float voxJitter   = hash21(voxPos.xz + vec2(voxPos.y * 7.3, voxPos.y * 3.1));
+        float rockStrata  = fbm2(vec2(voxPos.x * 0.18 + voxPos.z * 0.18, voxPos.y * 0.85));
 
-        float slope = 1.0 - clamp(n.y, 0.0, 1.0);
+        vec3 grassCol = sampleBiomeGrassColor(voxPos) * mix(0.92, 1.08, voxJitter);
+        vec3 dirtCol  = vec3(0.43, 0.30, 0.19) * mix(0.84, 1.12, voxJitter);
+        vec3 sandCol  = vec3(0.82, 0.74, 0.52) * mix(0.91, 1.07, voxJitter);
+        vec3 rockCol  = mix(vec3(0.32, 0.35, 0.40), vec3(0.50, 0.52, 0.56), rockStrata) * mix(0.86, 1.10, voxJitter);
+        vec3 snowCol  = vec3(0.91, 0.95, 0.99) * mix(0.94, 1.04, voxJitter);
+
         float heightRelWater = v_WorldPos.y - u_WaterLevel;
-
-        // 1. Grass base blended with exposed Dirt layer from terraforming / digging
         float dirtMask = smoothstep(0.04, 0.32, v_PaintDirt);
-        vec3 baseColor = mix(grassCol, dirtCol, dirtMask);
-
-        // 2. Smooth sandy beach & wet dark shoreline near water level
-        float sandMask = (1.0 - smoothstep(0.6, 3.0, heightRelWater + (detailMacro - 0.5) * 1.4)) * (1.0 - dirtMask * 0.65);
-        baseColor = mix(baseColor, sandCol, sandMask);
-        float wetShore = 1.0 - smoothstep(-0.3, 0.75, heightRelWater);
-        baseColor *= mix(1.0, 0.62, wetShore);
-
-        // 3. Natural steep cliffs stay rocky; dug/terraformed ground exposes a thick
-        //    brown DIRT layer first and only reveals deeper rock after heavy excavation.
-        float rawRock = smoothstep(0.11, 0.30, slope + (detailMacro - 0.5) * 0.08);
         float deepRock = smoothstep(0.76, 0.98, v_PaintDirt);
-        float rockMask = mix(rawRock, rawRock * deepRock, dirtMask);
-        baseColor = mix(baseColor, rockCol, rockMask);
 
-        // 4. High-altitude snow line (only settles on flatter ledges, cliffs remain stone)
-        float snowHeight = smoothstep(u_SnowLevel - 14.0, u_SnowLevel + 4.0, v_WorldPos.y + (detailMacro - 0.5) * 9.0);
-        float snowMask = snowHeight * (1.0 - smoothstep(0.28, 0.52, slope));
-        baseColor = mix(baseColor, snowCol, snowMask);
+        vec3 baseColor = grassCol;
+        if (isSide > 0.5) {
+            // Vertical voxel terrace side: Grass lip -> thick brown Dirt strata -> Stone below!
+            float dirtDepthLimit = mix(2.25, 3.60, dirtMask);
+            if (depthBelowTop < 0.25 && dirtMask < 0.45) {
+                baseColor = grassCol * 0.88;
+            } else if (depthBelowTop < dirtDepthLimit || (dirtMask > 0.2 && deepRock < 0.5)) {
+                baseColor = dirtCol;
+            } else {
+                baseColor = rockCol;
+            }
+            // Subtle horizontal 0.25m layer shading for crisp Teardown-style strata
+            float layerBand = step(0.5, fract(voxPos.y * 2.0));
+            baseColor *= mix(0.94, 1.02, layerBand);
+        } else {
+            // Flat voxel top face
+            baseColor = mix(grassCol, dirtCol, dirtMask);
+            float sandMask = (1.0 - smoothstep(0.6, 2.8, heightRelWater + (detailMacro - 0.5) * 1.2)) * (1.0 - dirtMask * 0.65);
+            baseColor = mix(baseColor, sandCol, sandMask);
+            if (deepRock > 0.15) {
+                baseColor = mix(baseColor, rockCol, deepRock * 0.85);
+            }
+            float snowHeight = smoothstep(u_SnowLevel - 14.0, u_SnowLevel + 4.0, v_WorldPos.y + (detailMacro - 0.5) * 9.0);
+            baseColor = mix(baseColor, snowCol, snowHeight);
+        }
+
+        // Wet darkened shoreline band near sea level
+        float wetShore = 1.0 - smoothstep(-0.3, 0.70, heightRelWater);
+        baseColor *= mix(1.0, 0.64, wetShore);
+
+        // Crisp 0.25m micro-voxel edge bevel (fades gently with distance to prevent aliasing)
+        float bevelFade = 1.0 - smoothstep(18.0, 58.0, dist);
+        vec2 faceUv = (isSide > 0.5)
+            ? vec2((abs(n.x) > 0.5) ? subUv.z : subUv.x, subUv.y)
+            : subUv.xz;
+        float edgeDist = min(min(faceUv.x, 1.0 - faceUv.x), min(faceUv.y, 1.0 - faceUv.y));
+        float edgeLine = (1.0 - smoothstep(0.0, 0.09, edgeDist));
+        baseColor *= mix(1.0, 0.91, edgeLine * 0.65 * bevelFade);
 
         // Subtle macro sunlight breakup across vast hills
-        baseColor *= mix(0.92, 1.08, detailMacro);
+        baseColor *= mix(0.93, 1.07, detailMacro);
 
         float ndl = max(dot(n, sunDir), 0.0);
         float shadow = (ndl > 0.0) ? computeShadow(v_WorldPos, n, sunDir) : 0.0;
         float hemi = 0.5 * n.y + 0.5;
-        vec3 shadowCool = mix(vec3(0.11, 0.22, 0.38), vec3(0.26, 0.48, 0.62), hemi);
-        vec3 sunDirect = sunTint * ndl * (0.14 + 0.86 * shadow) * 1.05;
+        vec3 shadowCool = mix(vec3(0.12, 0.23, 0.39), vec3(0.28, 0.50, 0.64), hemi);
+        vec3 sunDirect = sunTint * ndl * (0.16 + 0.84 * shadow) * 1.04;
         vec3 skyLightTerm = (shadowCool + sunDirect) * u_SunIntensity;
 
         lit = baseColor * max(vec3(0.025), skyLightTerm);

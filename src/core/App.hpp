@@ -2,11 +2,13 @@
 
 #include "core/ChatSystem.hpp"
 #include "core/CraftUi.hpp"
+#include "core/MainMenuUi.hpp"
 #include "core/SdlContext.hpp"
 #include "core/Types.hpp"
 #include "core/WorldGenUi.hpp"
 #include "gfx/Renderer.hpp"
 #include "world/BuildSystem.hpp"
+#include "world/PrefabSystem.hpp"
 #include "world/VoxelRaycast.hpp"
 #include "world/World.hpp"
 
@@ -69,9 +71,16 @@ private:
     void closeChat();
     void toggleWorldGenUi();
     void toggleCraftUi();
+    void enterPrefabEditor();
+    void exitPrefabEditorToMenu();
+    void calculatePrefabBounds();
+    void saveCurrentPrefab();
     void clearBuildPieces();
     void tryPlaceBuildPiece();
-    void tryDemolishBuildPiece();
+    void tryChiselAddVoxel();
+    void tryDemolishBuildPiece(bool carveOnly = true);
+    void spawnWoodDebrisChips(const std::vector<glm::vec3>& positions, const glm::vec3& origin);
+    void updateWoodDebris(f32 dt);
     void regenerateWorld(const TerrainConfig& newTerrain);
     void switchWorldLayer(WorldLayerId targetLayer, const glm::vec3& spawnPos);
     void tryInteractTargetedBlock();
@@ -95,9 +104,14 @@ private:
     ChatSystem chat_;
     WorldGenUi worldGenUi_;
     CraftUi craftUi_;
+    MainMenuUi mainMenuUi_;
     bool restoreMouseAfterChat_ = false;
     bool restoreMouseAfterGenUi_ = false;
     bool restoreMouseAfterCraft_ = false;
+    bool prefabEditorMode_ = false;
+    std::optional<PrefabData> calculatedPrefab_;
+    glm::vec3 prefabAnchorWorld_{0.0f};
+    u32 nextPrefabIndex_ = 1U;
     bool suppressSlashTextEvent_ = false;
     f64 elapsedSec_ = 0.0;
     u32 nextMobSeed_ = 1001U;
@@ -108,6 +122,7 @@ private:
     std::vector<PendingTreeRegrowth> pendingTreeRegrowth_;
     i32 woodCount_ = 0;
     std::array<i32, 4> buildPieceCounts_{{0, 0, 0, 0}};
+    i32 chiselSizeIndex_ = 2; // 0: 1x (0.08m), 1: 2x (0.22m), 2: 3x (0.42m), 3: 4x (0.68m)
     u8 buildRotOffset_ = 0;
     std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> buildPieces_;
     std::unordered_map<BuildCellKey, entt::entity, BuildCellKeyHash> buildPieceEntities_;

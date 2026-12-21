@@ -13,5 +13,4 @@ void main() {
             discard;
         }
     }
-    // Depth-only output; color attachment is intentionally absent.
 }

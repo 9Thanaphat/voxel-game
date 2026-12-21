@@ -179,8 +179,27 @@ struct DroppedItem {
     LightSample light = packLight(0, 0, 0, 15);
 };
 
+struct BuildPieceGpuMesh {
+    gl::VertexArray vao;
+    gl::Buffer vbo;
+    gl::Buffer ebo;
+    u32 indexCount = 0;
+
+    [[nodiscard]] bool empty() const noexcept { return indexCount == 0; }
+};
+
 struct BuildPieceEntity {
     BuildPieceData data{};
+    BuildPieceGpuMesh mesh{};
+};
+
+struct WoodDebris {
+    glm::vec3 position{0.0f};
+    glm::vec3 velocity{0.0f};
+    glm::vec3 color{0.62f, 0.43f, 0.25f};
+    f32 spin = 0.0f;
+    f32 ageSec = 0.0f;
+    f32 maxAgeSec = 1.6f;
 };
 
 } // namespace voxel

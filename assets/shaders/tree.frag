@@ -116,14 +116,14 @@ void main() {
     vec3 n = normalize(v_Normal);
     vec3 sunDir = normalize(u_SunDir);
 
-    // Soft wrap-diffuse on foliage prevents harsh polygon edges across crossed leaf cards
+    // Soft wrap-diffuse on foliage prevents harsh polygon edges across crossed leaf cards;
+    // crisp directional lighting stays on blocky voxel trunks & branches.
     float rawDot = dot(n, sunDir);
     float ndl = (u_IsFoliage == 1)
         ? smoothstep(-0.32, 0.90, rawDot)
         : max(rawDot, 0.0);
     float shadow = (ndl > 0.02) ? computeShadow(v_WorldPos, n, sunDir) : 0.0;
     if (u_IsFoliage == 1) {
-        // Leaves transmit soft bounced canopy light even in self-shadow
         shadow = mix(0.26, 1.0, shadow);
     }
 
@@ -137,17 +137,30 @@ void main() {
     vec3 blockLightTerm = v_BlockLight * 1.35 * caveFaceShade;
 
     vec3 baseColor = v_Color;
+    vec3 voxPos = floor(v_WorldPos * 8.0 + 0.0005) * 0.125;
+    vec3 subUv  = fract(v_WorldPos * 8.0);
+    float voxJitter = hash21(voxPos.xz + vec2(voxPos.y * 7.3, voxPos.y * 3.1));
     float leafHighlight = 0.5;
+    vec3 viewVec = v_WorldPos - u_CameraPos;
+    float dist = length(viewVec);
+    vec3 viewDir = (dist > 0.001) ? (viewVec / dist) : vec3(0.0, 0.0, -1.0);
+    float bevelFade = 1.0 - smoothstep(18.0, 56.0, dist);
+    float isSide = 1.0 - step(0.5, abs(n.y));
+    vec2 faceUv = (isSide > 0.5)
+        ? vec2((abs(n.x) > 0.5) ? subUv.z : subUv.x, subUv.y)
+        : subUv.xz;
+    float edgeDist = min(min(faceUv.x, 1.0 - faceUv.x), min(faceUv.y, 1.0 - faceUv.y));
+    float edgeShade = mix(1.0, 0.90, (1.0 - smoothstep(0.0, 0.10, edgeDist)) * 0.55 * bevelFade);
+
     if (u_IsFoliage == 0) {
-        // Subtle painterly vertical bark ridges & crevices
-        float grain = fbm2(vec2(v_WorldPos.x * 7.5 + v_WorldPos.z * 7.5, v_WorldPos.y * 2.1));
-        baseColor = v_Color * mix(0.80, 1.14, grain) * v_Shade;
+        // Crisp voxel bark matching the 0.125m micro-voxel terrain
+        float grain = fbm2(vec2(voxPos.x * 3.0 + voxPos.z * 3.0, voxPos.y * 2.0));
+        baseColor = v_Color * mix(0.82, 1.12, grain) * mix(0.93, 1.07, voxJitter) * v_Shade * edgeShade;
     } else {
         vec4 texel = texture(u_FoliageArray, vec3(v_Uv, v_Layer));
         if (texel.a < 0.45) {
             discard;
         }
-
         float texShade = dot(texel.rgb, kLuma);
         leafHighlight = texShade;
         float texMax = max(texel.r, max(texel.g, texel.b));
@@ -155,23 +168,16 @@ void main() {
         float texSat = (texMax > 0.001) ? ((texMax - texMin) / texMax) : 0.0;
 
         vec3 biome = sampleBiomeGrassColor(v_WorldPos);
-        // Spruce/Pine needles shift slightly toward cool deep forest spruce-teal;
-        // Oak leaves harmonize directly with the meadow grass beneath, warmer at sunlit leaf tips.
         vec3 pinePalette = biome * vec3(0.74, 0.86, 0.90);
         vec3 matchedGrass = mix(biome, pinePalette, clamp(v_Layer, 0.0, 1.0) * 0.68);
         vec3 deepLeaf = matchedGrass * vec3(0.58, 0.66, 0.78);
         vec3 brightLeaf = matchedGrass * vec3(1.14, 1.12, 0.94);
         vec3 tintCol = mix(deepLeaf, brightLeaf, smoothstep(0.38, 0.92, texShade));
-
         baseColor = mix(tintCol, texel.rgb, smoothstep(0.18, 0.55, texSat)) * v_Shade;
     }
 
     vec3 combinedLight = max(vec3(0.025), skyLightTerm + blockLightTerm);
     vec3 lit = baseColor * combinedLight;
-
-    vec3 viewVec = v_WorldPos - u_CameraPos;
-    float dist = length(viewVec);
-    vec3 viewDir = (dist > 0.001) ? (viewVec / dist) : vec3(0.0, 0.0, -1.0);
 
     // Warm sunlit leaf translucency (backlit golden-emerald glow through outer foliage tips)
     if (u_IsFoliage == 1) {

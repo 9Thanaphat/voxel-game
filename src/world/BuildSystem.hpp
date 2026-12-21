@@ -15,7 +15,67 @@ namespace voxel {
 
 constexpr f32 kBuildGridSize = 4.0f;
 constexpr f32 kBuildWallHeight = 3.2f;
-constexpr f32 kBuildThickness = 0.22f;
+constexpr f32 kBuildThickness = 0.25f;
+constexpr f32 kBuildVoxelSize = 0.125f; // Matches 1/8 micro-voxel terrain
+
+struct BuildPieceVertex {
+    glm::vec3 pos{0.0f};
+    glm::vec3 normal{0.0f, 1.0f, 0.0f};
+};
+
+struct BuildPieceMeshData {
+    std::vector<BuildPieceVertex> vertices;
+    std::vector<u32> indices;
+
+    [[nodiscard]] bool empty() const noexcept { return indices.empty(); }
+};
+
+/// Compact 0.125m micro-voxel volume inside a placed build template (Teardown-style).
+/// Voxels are stored in piece-local space relative to bottom-center pivot `worldCenter`.
+struct BuildVoxelVolume {
+    i32 sizeX = 0;
+    i32 sizeY = 0;
+    i32 sizeZ = 0;
+    glm::vec3 localMin{0.0f};
+    i32 initialSolidCount = 0;
+    i32 solidCount = 0;
+    std::vector<u8> voxels; // 0 = air, 1 = wood plank, 2 = darker wood trim
+
+    [[nodiscard]] constexpr std::size_t index(i32 x, i32 y, i32 z) const noexcept {
+        return static_cast<std::size_t>(x + y * sizeX + z * sizeX * sizeY);
+    }
+
+    [[nodiscard]] bool inBounds(i32 x, i32 y, i32 z) const noexcept {
+        return x >= 0 && x < sizeX && y >= 0 && y < sizeY && z >= 0 && z < sizeZ;
+    }
+
+    [[nodiscard]] u8 get(i32 x, i32 y, i32 z) const noexcept {
+        if (!inBounds(x, y, z)) {
+            return 0U;
+        }
+        return voxels[index(x, y, z)];
+    }
+
+    void set(i32 x, i32 y, i32 z, u8 val) noexcept {
+        if (!inBounds(x, y, z)) {
+            return;
+        }
+        u8& slot = voxels[index(x, y, z)];
+        if (slot == 0U && val != 0U) {
+            ++solidCount;
+        } else if (slot != 0U && val == 0U) {
+            --solidCount;
+        }
+        slot = val;
+    }
+};
+
+struct BuildCarveResult {
+    i32 removedVoxels = 0;
+    bool shattered = false;
+    glm::vec3 worldHitPos{0.0f};
+    std::vector<glm::vec3> debrisWorldPositions;
+};
 
 enum class BuildPieceType : u8 {
     Floor = 0,
@@ -51,6 +111,7 @@ struct BuildPieceData {
     f32 yawRad = 0.0f;
     i32 woodCost = 2;
     bool grounded = true;
+    BuildVoxelVolume volume{};
 };
 
 struct BuildPlacementPreview {
@@ -133,6 +194,38 @@ struct BuildPlacementPreview {
     f32 pz,
     f32 halfWidth,
     f32 height,
+    const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& pieces) noexcept;
+
+/// Builds a framed 0.125m micro-voxel volume for a template piece.
+[[nodiscard]] BuildVoxelVolume makeBuildPieceVolume(BuildPieceType type);
+
+/// Greedy-meshes a piece's 0.125m micro-voxel volume with hidden-face culling (pure CPU).
+[[nodiscard]] BuildPieceMeshData buildPieceVolumeMesh(const BuildVoxelVolume& vol);
+
+/// Carves a spherical hole into a placed piece's micro-voxel volume at worldHitPos.
+[[nodiscard]] BuildCarveResult carveBuildPieceAtWorldPoint(
+    BuildPieceData& piece,
+    const glm::vec3& worldHitPos,
+    f32 radius);
+
+/// Adds solid 0.125m wood voxels onto a placed piece's volume near worldTargetPos.
+/// Returns the number of newly filled voxels.
+[[nodiscard]] i32 addBuildPieceVoxelsAtWorldPoint(
+    BuildPieceData& piece,
+    const glm::vec3& worldTargetPos,
+    f32 radius);
+
+/// Detailed raycast returning both key and world hit point (steps through carved voxels!).
+struct BuildPieceHit {
+    BuildCellKey key{};
+    f32 distance = 0.0f;
+    glm::vec3 hitPos{0.0f};
+};
+
+[[nodiscard]] std::optional<BuildPieceHit> raycastBuildPiecesHit(
+    const glm::vec3& origin,
+    const glm::vec3& rawDir,
+    f32 maxDist,
     const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& pieces) noexcept;
 
 /// Raycasts against placed build pieces for demolishing/refunding wood.

@@ -108,6 +108,7 @@ endfunction()
 add_library(voxel_world STATIC
     src/core/ChatSystem.cpp
     src/core/CraftUi.cpp
+    src/core/MainMenuUi.cpp
     src/core/WorldGenUi.cpp
     src/world/Chunk.cpp
     src/world/ChunkMesher.cpp
@@ -121,6 +122,7 @@ add_library(voxel_world STATIC
     src/world/HeightmapMesher.cpp
     src/world/RiverSystem.cpp
     src/world/BuildSystem.cpp
+    src/world/PrefabSystem.cpp
 )
 
 target_include_directories(voxel_world PUBLIC

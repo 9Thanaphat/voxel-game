@@ -1,9 +1,11 @@
 #include "core/ChatSystem.hpp"
 #include "core/CraftUi.hpp"
+#include "core/MainMenuUi.hpp"
 #include "core/Types.hpp"
 #include "core/WorldGenUi.hpp"
 #include "gfx/Frustum.hpp"
 #include "world/BuildSystem.hpp"
+#include "world/PrefabSystem.hpp"
 #include "world/Chunk.hpp"
 #include "world/ChunkMesher.hpp"
 #include "world/ChunkWorkerPool.hpp"
@@ -1342,10 +1344,19 @@ void testValheimHeightmapSystem() {
         CHECK(std::abs(left->at(kChunkSize, lz).height - right->at(0, lz).height) < 1e-5f);
     }
 
-    // 2. Mesher produces full 17x17 vertices and 16x16x6 indices
+    // 2. Greedy 0.125m x 0.125m x 0.125m (1/8) micro-voxel mesher emits merged top quads + skirt faces,
+    //    with every vertex coordinate snapped strictly to 0.125m multiples and axis-aligned normals.
     const TerrainMeshData mesh = buildHeightmapMesh(*left, static_cast<f32>(cfg.waterLevel) + 0.8f);
-    CHECK(mesh.vertices.size() == static_cast<std::size_t>(kTerrainSampleCount));
-    CHECK(mesh.indices.size() == static_cast<std::size_t>(kChunkSize * kChunkSize * 6));
+    CHECK(mesh.vertices.size() >= 4U);
+    CHECK(mesh.indices.size() >= 6U);
+    CHECK(mesh.indices.size() % 6U == 0U);
+    for (const TerrainVertex& v : mesh.vertices) {
+        CHECK(std::abs(v.position.x * 8.0f - std::round(v.position.x * 8.0f)) < 1e-4f);
+        CHECK(std::abs(v.position.y * 8.0f - std::round(v.position.y * 8.0f)) < 1e-4f);
+        CHECK(std::abs(v.position.z * 8.0f - std::round(v.position.z * 8.0f)) < 1e-4f);
+        const f32 manhattan = std::abs(v.normal.x) + std::abs(v.normal.y) + std::abs(v.normal.z);
+        CHECK(std::abs(manhattan - 1.0f) < 1e-3f);
+    }
 
     // 3. Soft brush falloff is 1.0 at center, smooth in middle, 0.0 outside radius
     CHECK(std::abs(softBrushFalloff(0.0f, 3.0f) - 1.0f) < 1e-5f);
@@ -1636,6 +1647,154 @@ void testFortniteBuildSystem() {
         CHECK(edgeWall.valid && edgeWall.piece.key.type == BuildPieceType::Wall &&
               edgeWall.piece.key.gx == 0 && edgeWall.piece.key.rot == 3);
     }
+
+    // 8. Teardown-style 0.125m micro-voxel volume, greedy meshing, carving, doorway walk-through, and ray pass-through
+    {
+        BuildPieceData wall{};
+        wall.key = BuildCellKey{0, 0, 0, BuildPieceType::Wall, 0};
+        wall.worldCenter = buildPieceWorldCenter(wall.key); // (2.0, 0.0, 0.0)
+        wall.yawRad = buildPieceYawRad(wall.key);
+        wall.woodCost = 2;
+        wall.volume = makeBuildPieceVolume(BuildPieceType::Wall);
+        CHECK(wall.volume.solidCount == 32 * 26 * 2);
+
+        const BuildPieceMeshData fullMesh = buildPieceVolumeMesh(wall.volume);
+        CHECK(!fullMesh.empty());
+        // Greedy merging collapses the intact 32x26x2 wall into just 6 faces (24 verts / 36 indices)!
+        CHECK(fullMesh.indices.size() == 36U);
+
+        // Before carving: player is blocked and ray hits the center
+        std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> vMap;
+        vMap.emplace(wall.key, wall);
+        CHECK(collidesWithBuildWalls(2.0f, 0.1f, 0.0f, 0.3f, 1.8f, vMap));
+        CHECK(raycastBuildPiecesHit(glm::vec3{2.0f, 1.0f, -3.0f}, glm::vec3{0.0f, 0.0f, 1.0f}, 10.0f, vMap).has_value());
+
+        // Carve a doorway at (2.0, 1.0, 0.0)
+        const BuildCarveResult c1 = carveBuildPieceAtWorldPoint(vMap[wall.key], glm::vec3{2.0f, 1.0f, 0.0f}, 0.65f);
+        CHECK(c1.removedVoxels > 0);
+        CHECK(!c1.debrisWorldPositions.empty());
+        const BuildCarveResult c2 = carveBuildPieceAtWorldPoint(vMap[wall.key], glm::vec3{2.0f, 0.35f, 0.0f}, 0.65f);
+        CHECK(c2.removedVoxels > 0);
+        const BuildCarveResult c3 = carveBuildPieceAtWorldPoint(vMap[wall.key], glm::vec3{2.0f, 1.65f, 0.0f}, 0.65f);
+        CHECK(c3.removedVoxels > 0);
+
+        // After carving doorway: ray passes straight through AND player walks right through!
+        CHECK(!raycastBuildPiecesHit(glm::vec3{2.0f, 1.0f, -3.0f}, glm::vec3{0.0f, 0.0f, 1.0f}, 10.0f, vMap).has_value());
+        CHECK(!collidesWithBuildWalls(2.0f, 0.1f, 0.0f, 0.25f, 1.8f, vMap));
+
+        const BuildPieceMeshData carvedMesh = buildPieceVolumeMesh(vMap[wall.key].volume);
+        CHECK(carvedMesh.indices.size() > fullMesh.indices.size());
+
+        // Chisel RMB: add 0.125m voxels back into the carved opening
+        const i32 solidBeforeAdd = vMap[wall.key].volume.solidCount;
+        const i32 added = addBuildPieceVoxelsAtWorldPoint(
+            vMap[wall.key], glm::vec3{2.0f, 1.0f, 0.0f}, 0.42f);
+        CHECK(added > 0);
+        CHECK(vMap[wall.key].volume.solidCount == solidBeforeAdd + added);
+    }
+
+    // 9. Intra-piece collapse: cutting completely across the bottom of a Wall drops the floating upper half!
+    {
+        BuildPieceData cutWall{};
+        cutWall.key = BuildCellKey{0, 0, 0, BuildPieceType::Wall, 0};
+        cutWall.worldCenter = buildPieceWorldCenter(cutWall.key);
+        cutWall.yawRad = buildPieceYawRad(cutWall.key);
+        cutWall.woodCost = 2;
+        cutWall.volume = makeBuildPieceVolume(BuildPieceType::Wall);
+
+        // Manually remove row y == 1 across the entire width, leaving bottom row (y == 0) + floating upper rows (y >= 2)
+        for (i32 z = 0; z < cutWall.volume.sizeZ; ++z) {
+            for (i32 x = 0; x < cutWall.volume.sizeX; ++x) {
+                cutWall.volume.set(x, 1, z, 0U);
+            }
+        }
+        // Trigger carve at (2.0, 0.3, 0.0) -> BFS must immediately drop every floating voxel (y >= 2)
+        const BuildCarveResult collapse = carveBuildPieceAtWorldPoint(
+            cutWall, glm::vec3{2.0f, 0.25f, 0.0f}, 0.18f);
+        CHECK(collapse.removedVoxels > 100);
+        CHECK(collapse.shattered);
+        for (i32 z = 0; z < cutWall.volume.sizeZ; ++z) {
+            for (i32 y = 2; y < cutWall.volume.sizeY; ++y) {
+                for (i32 x = 0; x < cutWall.volume.sizeX; ++x) {
+                    CHECK(cutWall.volume.get(x, y, z) == 0U);
+                }
+            }
+        }
+    }
+}
+
+void testMainMenuUi() {
+    using namespace voxel;
+
+    MainMenuUi menu;
+    CHECK(menu.isOpen());
+    const MainMenuLayout layout = menu.computeLayout(1280, 720);
+
+    CHECK(menu.onMouseDown(
+              layout.playButtonRect.x + 10.0f,
+              layout.playButtonRect.y + 10.0f,
+              1280, 720) == MainMenuAction::Play);
+    CHECK(menu.onMouseDown(
+              layout.prefabButtonRect.x + 10.0f,
+              layout.prefabButtonRect.y + 10.0f,
+              1280, 720) == MainMenuAction::PrefabEditor);
+    CHECK(menu.onMouseDown(
+              layout.exitButtonRect.x + 10.0f,
+              layout.exitButtonRect.y + 10.0f,
+              1280, 720) == MainMenuAction::Exit);
+    CHECK(menu.onMouseDown(10.0f, 10.0f, 1280, 720) == MainMenuAction::None);
+
+    menu.onMouseMove(layout.prefabButtonRect.x + 10.0f, layout.prefabButtonRect.y + 10.0f, 1280, 720);
+    CHECK(menu.hoveredButton() == 1);
+    menu.onMouseMove(layout.exitButtonRect.x + 10.0f, layout.exitButtonRect.y + 10.0f, 1280, 720);
+    CHECK(menu.hoveredButton() == 2);
+    menu.setOpen(false);
+    CHECK(!menu.isOpen());
+    CHECK(menu.hoveredButton() == -1);
+}
+
+void testPrefabCalCenterSaveLoad() {
+    using namespace voxel;
+
+    std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> pieces;
+    BuildPieceData floor{};
+    floor.key = BuildCellKey{3, 2, -4, BuildPieceType::Floor, 0};
+    floor.worldCenter = buildPieceWorldCenter(floor.key);
+    floor.yawRad = buildPieceYawRad(floor.key);
+    floor.woodCost = 2;
+    floor.volume = makeBuildPieceVolume(BuildPieceType::Floor);
+    pieces.emplace(floor.key, floor);
+
+    BuildPieceData wall{};
+    wall.key = BuildCellKey{3, 2, -4, BuildPieceType::Wall, 0};
+    wall.worldCenter = buildPieceWorldCenter(wall.key);
+    wall.yawRad = buildPieceYawRad(wall.key);
+    wall.woodCost = 2;
+    wall.volume = makeBuildPieceVolume(BuildPieceType::Wall);
+    pieces.emplace(wall.key, wall);
+
+    PrefabData prefab{};
+    glm::vec3 shift{0.0f};
+    CHECK(buildAndCenterPrefab(pieces, "test_house", prefab, shift));
+    CHECK(prefab.pieces.size() == 2U);
+    // Centered horizontally around (0, 0) and bottom flush at y = 0
+    CHECK(std::abs(prefab.boundsMin.y) < 1e-4f);
+    CHECK(std::abs(prefab.boundsMin.x + prefab.boundsMax.x) < 1e-3f);
+    CHECK(std::abs(prefab.boundsMin.z + prefab.boundsMax.z) < 1e-3f);
+    CHECK(prefab.size().x >= 3.9f && prefab.size().y >= 3.2f);
+
+    const std::filesystem::path tmpPath = "voxel_game_unit_test.prefab";
+    CHECK(savePrefabToFile(tmpPath, prefab));
+    const auto loaded = loadPrefabFromFile(tmpPath);
+    CHECK(loaded.has_value());
+    if (loaded) {
+        CHECK(loaded->name == "test_house");
+        CHECK(loaded->pieces.size() == 2U);
+        CHECK(std::abs(loaded->size().x - prefab.size().x) < 1e-3f);
+        CHECK(loaded->pieces[0].volume.solidCount == prefab.pieces[0].volume.solidCount);
+    }
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
 }
 
 } // namespace
@@ -1666,6 +1825,8 @@ int main() {
     testValheimHeightmapSystem();
     testSplineRiverAndDynamicWater();
     testFortniteBuildSystem();
+    testMainMenuUi();
+    testPrefabCalCenterSaveLoad();
 
     if (gFailures > 0) {
         std::fprintf(stderr, "Tests FAILED: %d assertion(s) failed.\n", gFailures);

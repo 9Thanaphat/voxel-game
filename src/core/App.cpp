@@ -192,6 +192,7 @@ App::App(const AppConfig& config)
 
     const auto* glRenderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     const auto* glVerStr = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+
     std::printf(
         "OpenGL initialized: %s | %s (GLAD %d.%d)\n",
         glRenderer ? glRenderer : "unknown",
@@ -238,6 +239,9 @@ App::App(const AppConfig& config)
 
     registry_.emplace<Transform>(playerEntity_, controller.body.eyePosition(), -90.0f, -15.0f);
     registry_.emplace<Camera>(playerEntity_);
+
+    // Show Main Menu on normal launch; skip automatically in headless smoke tests.
+    mainMenuUi_.setOpen(!config_.smokeTest);
 
     std::printf(
         "World streaming ready: seed=%d, radius=(%dH, %dV), workers=%u, spawn=(%d, %.1f, %d)\n",
@@ -442,13 +446,195 @@ void App::toggleCraftUi() {
     }
 }
 
+void App::enterPrefabEditor() {
+    prefabEditorMode_ = true;
+    calculatedPrefab_.reset();
+    clearBuildPieces();
+    woodCount_ = 999;
+    buildPieceCounts_ = {{99, 99, 99, 99}};
+
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    ctrl.flyMode = true;
+    ctrl.hotbarIndex = 0U;
+    prefabAnchorWorld_ = glm::vec3{
+        std::floor(ctrl.body.position.x / kBuildGridSize) * kBuildGridSize,
+        world_->sampleHeightmapY(ctrl.body.position.x, ctrl.body.position.z).value_or(ctrl.body.position.y - 2.0f),
+        std::floor(ctrl.body.position.z / kBuildGridSize) * kBuildGridSize,
+    };
+
+    mainMenuUi_.setOpen(false);
+    setMouseCaptured(true);
+    chat_.addMessage(
+        "Prefab Editor: 1-4 Build | R Rotate | X Carve | F6: CAL & Center | F7: SAVE | F8: Menu",
+        glm::vec3{0.48f, 0.96f, 0.78f},
+        elapsedSec_);
+}
+
+void App::exitPrefabEditorToMenu() {
+    prefabEditorMode_ = false;
+    calculatedPrefab_.reset();
+    clearBuildPieces();
+    setMouseCaptured(false);
+    mainMenuUi_.setOpen(true);
+}
+
+void App::calculatePrefabBounds() {
+    PrefabData prefab{};
+    glm::vec3 shift{0.0f};
+    if (!buildAndCenterPrefab(buildPieces_, "custom_prefab", prefab, shift)) {
+        chat_.addMessage(
+            "CAL failed: place at least 1 build piece first!",
+            glm::vec3{1.0f, 0.56f, 0.42f},
+            elapsedSec_);
+        return;
+    }
+
+    // Re-center every placed piece around prefabAnchorWorld_ (with bottom flush on anchor Y)
+    const glm::vec3 anchorGround{
+        prefabAnchorWorld_.x,
+        world_->sampleHeightmapY(prefabAnchorWorld_.x, prefabAnchorWorld_.z).value_or(prefabAnchorWorld_.y),
+        prefabAnchorWorld_.z,
+    };
+    const glm::vec3 applyDelta = shift + anchorGround;
+    for (auto& [key, p] : buildPieces_) {
+        p.worldCenter += applyDelta;
+        if (auto eIt = buildPieceEntities_.find(key); eIt != buildPieceEntities_.end()) {
+            registry_.get<BuildPieceEntity>(eIt->second).data.worldCenter = p.worldCenter;
+        }
+    }
+    prefabAnchorWorld_ = anchorGround;
+    calculatedPrefab_ = prefab;
+
+    const glm::vec3 sz = prefab.size();
+    char buf[160]{};
+    std::snprintf(
+        buf, sizeof(buf),
+        "CAL OK! Centered & Collision Box: %.2f x %.2f x %.2f m (%zu pieces). Press F7 to SAVE.",
+        static_cast<f64>(sz.x), static_cast<f64>(sz.y), static_cast<f64>(sz.z),
+        prefab.pieces.size());
+    chat_.addMessage(buf, glm::vec3{0.42f, 1.0f, 0.68f}, elapsedSec_);
+}
+
+void App::saveCurrentPrefab() {
+    if (!calculatedPrefab_.has_value()) {
+        calculatePrefabBounds();
+    }
+    if (!calculatedPrefab_.has_value() || calculatedPrefab_->empty()) {
+        return;
+    }
+
+    char fname[64]{};
+    std::snprintf(fname, sizeof(fname), "prefab_%02u.prefab", nextPrefabIndex_);
+    const std::filesystem::path savePath = std::filesystem::current_path() / "assets" / "prefabs" / fname;
+    calculatedPrefab_->name = std::string("prefab_") + std::to_string(nextPrefabIndex_);
+
+    if (savePrefabToFile(savePath, *calculatedPrefab_)) {
+        ++nextPrefabIndex_;
+        char buf[192]{};
+        std::snprintf(buf, sizeof(buf), "SAVED Prefab -> assets/prefabs/%s", fname);
+        chat_.addMessage(buf, glm::vec3{0.52f, 0.96f, 1.0f}, elapsedSec_);
+    } else {
+        chat_.addMessage(
+            "Failed to save prefab file!",
+            glm::vec3{1.0f, 0.42f, 0.42f},
+            elapsedSec_);
+    }
+}
+
 void App::clearBuildPieces() {
     for (const entt::entity e : registry_.view<BuildPieceEntity>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<WoodDebris>()) {
         registry_.destroy(e);
     }
     buildPieces_.clear();
     buildPieceEntities_.clear();
     buildPreview_.reset();
+}
+
+void App::spawnWoodDebrisChips(const std::vector<glm::vec3>& positions, const glm::vec3& origin) {
+    // Keep total active physics debris bounded for silky FPS during heavy chiseling
+    constexpr std::size_t kMaxActiveDebris = 240U;
+    std::vector<std::pair<f32, entt::entity>> existing;
+    auto view = registry_.view<const WoodDebris>();
+    for (const auto [e, d] : view.each()) {
+        existing.emplace_back(d.ageSec, e);
+    }
+    if (existing.size() + positions.size() > kMaxActiveDebris) {
+        std::sort(existing.begin(), existing.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first; // oldest first
+        });
+        const std::size_t needDrop = (existing.size() + positions.size()) - kMaxActiveDebris;
+        const std::size_t dropCount = std::min(needDrop, existing.size());
+        for (std::size_t i = 0; i < dropCount; ++i) {
+            registry_.destroy(existing[i].second);
+        }
+    }
+
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        const glm::vec3& wp = positions[i];
+        glm::vec3 outDir = wp - origin;
+        const f32 len = glm::length(outDir);
+        outDir = (len > 1e-4f) ? (outDir / len) : glm::vec3{0.0f, 1.0f, 0.0f};
+        const f32 jitterX = static_cast<f32>(static_cast<i32>(i % 7U) - 3) * 0.38f;
+        const f32 jitterZ = static_cast<f32>(static_cast<i32>((i * 3U) % 7U) - 3) * 0.38f;
+
+        const entt::entity e = registry_.create();
+        WoodDebris deb{};
+        deb.position = wp;
+        deb.velocity = glm::vec3{
+            outDir.x * 1.4f + jitterX,
+            1.1f + static_cast<f32>(i % 4U) * 0.45f,
+            outDir.z * 1.4f + jitterZ,
+        };
+        deb.color = (i % 3U == 0U)
+            ? glm::vec3{0.50f, 0.33f, 0.19f}
+            : ((i & 1U) ? glm::vec3{0.68f, 0.48f, 0.28f} : glm::vec3{0.60f, 0.41f, 0.24f});
+        deb.spin = static_cast<f32>(i) * 0.9f;
+        deb.maxAgeSec = 4.5f + static_cast<f32>(i % 5U) * 0.35f;
+        registry_.emplace<WoodDebris>(e, deb);
+    }
+}
+
+void App::updateWoodDebris(f32 dt) {
+    std::vector<entt::entity> expired;
+    auto view = registry_.view<WoodDebris>();
+    for (const auto [e, deb] : view.each()) {
+        deb.ageSec += dt;
+        if (deb.ageSec >= deb.maxAgeSec) {
+            expired.push_back(e);
+            continue;
+        }
+        deb.velocity.y = std::max(deb.velocity.y - 18.0f * dt, -20.0f);
+        deb.position += deb.velocity * dt;
+
+        // Land & bounce on BOTH terrain heightmap and placed Floors/Ramps/Roofs
+        std::optional<f32> floorY;
+        if (world_->isHeightmapMode()) {
+            floorY = world_->sampleHeightmapY(deb.position.x, deb.position.z);
+        }
+        if (!buildPieces_.empty()) {
+            if (const auto buildY = sampleBuildSupportY(
+                    deb.position.x, deb.position.y + 0.12f, deb.position.z, buildPieces_);
+                buildY.has_value()) {
+                floorY = floorY.has_value() ? std::max(*floorY, *buildY) : buildY;
+            }
+        }
+        if (floorY.has_value() && deb.position.y < *floorY + 0.0625f) {
+            deb.position.y = *floorY + 0.0625f;
+            if (deb.velocity.y < -0.6f) {
+                deb.velocity.y = -deb.velocity.y * 0.30f;
+            } else {
+                deb.velocity.y = 0.0f;
+            }
+            deb.velocity.x *= 0.72f;
+            deb.velocity.z *= 0.72f;
+        }
+    }
+    for (const entt::entity e : expired) {
+        registry_.destroy(e);
+    }
 }
 
 void App::tryPlaceBuildPiece() {
@@ -472,34 +658,88 @@ void App::tryPlaceBuildPiece() {
         return;
     }
 
-    const BuildPieceData piece = buildPreview_->piece;
+    BuildPieceData piece = buildPreview_->piece;
+    piece.volume = makeBuildPieceVolume(piece.key.type);
+    const BuildPieceMeshData cpuMesh = buildPieceVolumeMesh(piece.volume);
+    BuildPieceGpuMesh gpuMesh = renderer_->uploadBuildPieceMesh(cpuMesh);
+
     const entt::entity e = registry_.create();
-    registry_.emplace<BuildPieceEntity>(e, BuildPieceEntity{piece});
-    buildPieces_.emplace(piece.key, piece);
-    buildPieceEntities_.emplace(piece.key, e);
+    registry_.emplace<BuildPieceEntity>(e, BuildPieceEntity{piece, std::move(gpuMesh)});
+    buildPieces_.emplace(piece.key, std::move(piece));
+    buildPieceEntities_.emplace(buildPreview_->piece.key, e);
     --buildPieceCounts_[ctrl.hotbarIndex];
     placeCooldown_ = 0.20f;
 }
 
-void App::tryDemolishBuildPiece() {
+void App::tryChiselAddVoxel() {
     if (!world_->isHeightmapMode() || buildPieces_.empty()) {
         return;
     }
     const auto& transform = registry_.get<Transform>(playerEntity_);
-    const auto hitKey = raycastBuildPieces(
+    const glm::vec3 fwd = transform.forward();
+    const auto hit = raycastBuildPiecesHit(transform.position, fwd, 14.0f, buildPieces_);
+    if (!hit.has_value()) {
+        return;
+    }
+    auto it = buildPieces_.find(hit->key);
+    if (it == buildPieces_.end() || it->second.volume.voxels.empty()) {
+        return;
+    }
+    constexpr std::array<f32, 4> kChiselRadii{{0.08f, 0.22f, 0.42f, 0.68f}};
+    const f32 radius = kChiselRadii[static_cast<std::size_t>(std::clamp(chiselSizeIndex_, 0, 3))];
+    // Nudge slightly back toward camera so added voxels stick to the visible face
+    const glm::vec3 placePos = hit->hitPos - fwd * 0.08f;
+    if (addBuildPieceVoxelsAtWorldPoint(it->second, placePos, radius) > 0) {
+        if (auto eIt = buildPieceEntities_.find(hit->key); eIt != buildPieceEntities_.end()) {
+            auto& bp = registry_.get<BuildPieceEntity>(eIt->second);
+            bp.data = it->second;
+            bp.mesh = renderer_->uploadBuildPieceMesh(buildPieceVolumeMesh(it->second.volume));
+        }
+        placeCooldown_ = 0.14f;
+    }
+}
+
+void App::tryDemolishBuildPiece(bool carveOnly) {
+    if (!world_->isHeightmapMode() || buildPieces_.empty()) {
+        return;
+    }
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const auto hit = raycastBuildPiecesHit(
         transform.position, transform.forward(), 14.0f, buildPieces_);
-    if (!hitKey.has_value()) {
+    if (!hit.has_value()) {
         return;
     }
 
-    auto it = buildPieces_.find(*hitKey);
+    auto it = buildPieces_.find(hit->key);
     if (it == buildPieces_.end()) {
         return;
     }
+
+    // Teardown-style 0.125m micro-voxel carving (Chisel LMB or X); Shift+X demolishes whole piece.
+    if (carveOnly && !it->second.volume.voxels.empty()) {
+        constexpr std::array<f32, 4> kChiselRadii{{0.08f, 0.22f, 0.42f, 0.68f}};
+        const f32 radius = kChiselRadii[static_cast<std::size_t>(std::clamp(chiselSizeIndex_, 0, 3))];
+        const BuildCarveResult carve = carveBuildPieceAtWorldPoint(it->second, hit->hitPos, radius);
+        if (carve.removedVoxels > 0) {
+            spawnWoodDebrisChips(carve.debrisWorldPositions, transform.position);
+            if (!carve.shattered) {
+                if (auto eIt = buildPieceEntities_.find(hit->key); eIt != buildPieceEntities_.end()) {
+                    auto& bp = registry_.get<BuildPieceEntity>(eIt->second);
+                    bp.data = it->second;
+                    bp.mesh = renderer_->uploadBuildPieceMesh(buildPieceVolumeMesh(it->second.volume));
+                }
+                breakCooldown_ = 0.16f;
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+
     i32 refunded = it->second.woodCost;
     i32 collapsedCount = 0;
 
-    if (auto eIt = buildPieceEntities_.find(*hitKey); eIt != buildPieceEntities_.end()) {
+    if (auto eIt = buildPieceEntities_.find(hit->key); eIt != buildPieceEntities_.end()) {
         registry_.destroy(eIt->second);
         buildPieceEntities_.erase(eIt);
     }
@@ -530,7 +770,7 @@ void App::tryDemolishBuildPiece() {
     if (collapsedCount > 0) {
         std::snprintf(
             buf, sizeof(buf),
-            "Demolished! %d unsupported piece(s) collapsed (+%d Wood, Total: %d)",
+            "Shattered! %d unsupported piece(s) collapsed (+%d Wood, Total: %d)",
             collapsedCount, refunded, woodCount_);
     } else {
         std::snprintf(
@@ -848,6 +1088,21 @@ void App::processEvents() {
                 break;
 
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                if (mainMenuUi_.isOpen()) {
+                    if (event.button.button == SDL_BUTTON_LEFT) {
+                        const MainMenuAction action = mainMenuUi_.onMouseDown(
+                            event.button.x, event.button.y, viewportWidth_, viewportHeight_);
+                        if (action == MainMenuAction::Play) {
+                            mainMenuUi_.setOpen(false);
+                            setMouseCaptured(true);
+                        } else if (action == MainMenuAction::PrefabEditor) {
+                            enterPrefabEditor();
+                        } else if (action == MainMenuAction::Exit) {
+                            running_ = false;
+                        }
+                    }
+                    break;
+                }
                 if (chat_.isOpen()) {
                     break;
                 }
@@ -898,9 +1153,14 @@ void App::processEvents() {
                         if (event.button.button == SDL_BUTTON_LEFT) {
                             leftMouseHeld_ = true;
                             tryPlaceBuildPiece();
+                        }
+                    } else if (world_->isHeightmapMode() && ctrl.hotbarIndex == 7U) {
+                        if (event.button.button == SDL_BUTTON_LEFT) {
+                            leftMouseHeld_ = true;
+                            tryDemolishBuildPiece(true);
                         } else if (event.button.button == SDL_BUTTON_RIGHT) {
                             rightMouseHeld_ = true;
-                            tryDemolishBuildPiece();
+                            tryChiselAddVoxel();
                         }
                     } else if (event.button.button == SDL_BUTTON_LEFT) {
                         leftMouseHeld_ = true;
@@ -951,7 +1211,10 @@ void App::processEvents() {
             }
 
             case SDL_EVENT_MOUSE_MOTION:
-                if (worldGenUi_.isOpen()) {
+                if (mainMenuUi_.isOpen()) {
+                    mainMenuUi_.onMouseMove(
+                        event.motion.x, event.motion.y, viewportWidth_, viewportHeight_);
+                } else if (worldGenUi_.isOpen()) {
                     worldGenUi_.onMouseMove(
                         event.motion.x, event.motion.y, viewportWidth_, viewportHeight_);
                 } else if (craftUi_.isOpen()) {
@@ -971,6 +1234,15 @@ void App::processEvents() {
 
             case SDL_EVENT_KEY_DOWN: {
                 const SDL_Scancode sc = event.key.scancode;
+                if (mainMenuUi_.isOpen()) {
+                    if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_SPACE) {
+                        mainMenuUi_.setOpen(false);
+                        setMouseCaptured(true);
+                    } else if (sc == SDL_SCANCODE_ESCAPE) {
+                        running_ = false;
+                    }
+                    break;
+                }
                 if (chat_.isOpen()) {
                     if (sc == SDL_SCANCODE_ESCAPE) {
                         closeChat();
@@ -1007,7 +1279,8 @@ void App::processEvents() {
                 } else if (sc == SDL_SCANCODE_R) {
                     buildRotOffset_ = static_cast<u8>((buildRotOffset_ + 1U) & 3U);
                 } else if (sc == SDL_SCANCODE_X) {
-                    tryDemolishBuildPiece();
+                    const bool shiftHeld = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                    tryDemolishBuildPiece(!shiftHeld);
                 } else if (sc == SDL_SCANCODE_E) {
                     tryInteractTargetedBlock();
                 } else if (sc == SDL_SCANCODE_G) {
@@ -1022,7 +1295,15 @@ void App::processEvents() {
                         mapDirty_ = true;
                     }
                 } else if (sc == SDL_SCANCODE_T) {
-                    timePreset_ = (timePreset_ + 1) % 3;
+                    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+                    if (world_->isHeightmapMode() && ctrl.hotbarIndex == 7U) {
+                        chiselSizeIndex_ = (chiselSizeIndex_ + 1) % 4;
+                        char buf[64]{};
+                        std::snprintf(buf, sizeof(buf), "Chisel Size: %dx", chiselSizeIndex_ + 1);
+                        chat_.addMessage(buf, glm::vec3{0.62f, 0.96f, 1.0f}, elapsedSec_);
+                    } else {
+                        timePreset_ = (timePreset_ + 1) % 3;
+                    }
                 } else if (sc == SDL_SCANCODE_F1) {
                     wireframe_ = !wireframe_;
                 } else if (sc == SDL_SCANCODE_F2) {
@@ -1032,6 +1313,12 @@ void App::processEvents() {
                     ctrl.body.onGround = false;
                 } else if (sc == SDL_SCANCODE_F3) {
                     showMobPaths_ = !showMobPaths_;
+                } else if (sc == SDL_SCANCODE_F6 && prefabEditorMode_) {
+                    calculatePrefabBounds();
+                } else if (sc == SDL_SCANCODE_F7 && prefabEditorMode_) {
+                    saveCurrentPrefab();
+                } else if (sc == SDL_SCANCODE_F8 && prefabEditorMode_) {
+                    exitPrefabEditorToMenu();
                 } else if (sc == SDL_SCANCODE_F5) {
                     reloadFoliageTextures();
                     chat_.addMessage(
@@ -1059,7 +1346,12 @@ void App::update(f32 dt) {
     auto& transform = registry_.get<Transform>(playerEntity_);
     auto& ctrl = registry_.get<PlayerController>(playerEntity_);
 
-    const bool allowInput = !chat_.isOpen() && !worldGenUi_.isOpen() && !craftUi_.isOpen();
+    const bool allowInput = !mainMenuUi_.isOpen() && !chat_.isOpen() && !worldGenUi_.isOpen() && !craftUi_.isOpen();
+    if (mainMenuUi_.isOpen()) {
+        // Gentle scenic pan over the live 3D world while on the Main Menu
+        transform.yawDeg += dt * 4.5f;
+        transform.pitchDeg = -14.0f;
+    }
 
     if (ctrl.flyMode) {
         if (allowInput) {
@@ -1189,6 +1481,7 @@ void App::update(f32 dt) {
     syncTreesWithWorld();
     updateTrees(dt);
     updateDroppedItems(dt);
+    updateWoodDebris(dt);
     updateMobs(dt);
     handleBlockEditing(dt);
 }
@@ -1643,7 +1936,7 @@ int App::run() {
 
         std::optional<BrushRingOverlay> brushRing;
         std::optional<BuildGhostOverlay> buildGhost;
-        const bool anyUiOpen = mapOpen_ || chat_.isOpen() || worldGenUi_.isOpen() || craftUi_.isOpen();
+        const bool anyUiOpen = mainMenuUi_.isOpen() || mapOpen_ || chat_.isOpen() || worldGenUi_.isOpen() || craftUi_.isOpen();
         if (world_->isHeightmapMode() && !anyUiOpen) {
             const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
             if (ctrl.hotbarIndex >= 4U && ctrl.hotbarIndex <= 6U && terrainHit_.has_value()) {
@@ -1666,7 +1959,16 @@ int App::run() {
             buildPieceCounts_,
             woodCount_,
             world_->isHeightmapMode(),
+            chiselSizeIndex_,
         };
+
+        std::optional<PrefabBoundsOverlay> prefabBounds;
+        if (prefabEditorMode_ && calculatedPrefab_.has_value()) {
+            prefabBounds = PrefabBoundsOverlay{
+                prefabAnchorWorld_ + calculatedPrefab_->boundsMin,
+                prefabAnchorWorld_ + calculatedPrefab_->boundsMax,
+            };
+        }
 
         const bool showMapNow = mapOpen_ || (config_.smokeTest && smokeRenderedFrames == 5);
         const RenderStats renderStats = renderer_->renderFrame(
@@ -1676,7 +1978,7 @@ int App::run() {
             viewportHeight_,
             wireframe_,
             selectedBlock,
-            !config_.smokeTest && !chat_.isOpen() && !worldGenUi_.isOpen() && !craftUi_.isOpen(),
+            !config_.smokeTest && !mainMenuUi_.isOpen() && !chat_.isOpen() && !worldGenUi_.isOpen() && !craftUi_.isOpen(),
             showMapNow,
             daylight,
             &chat_,
@@ -1686,7 +1988,10 @@ int App::run() {
             brushRing,
             &craftUi_,
             buildGhost,
-            &hotbarHud);
+            &hotbarHud,
+            &mainMenuUi_,
+            prefabBounds,
+            prefabEditorMode_);
         SDL_GL_SwapWindow(window_.get());
 
         ++fpsFrames;
@@ -1709,7 +2014,8 @@ int App::run() {
                     std::fprintf(stderr, "Smoke test failed: OpenGL error 0x%X\n", err);
                     return 1;
                 }
-                std::printf(
+
+    std::printf(
                     "Smoke test passed (%.2fs, loaded=%u, meshed=%u, drawn=%u, culled=%u, tris=%u, GL_NO_ERROR)\n",
                     elapsedSec,
                     worldStats.loadedChunks,

@@ -96,47 +96,43 @@ struct FoliageMeshData {
 
 [[nodiscard]] BranchMeshData buildBranchUnitMesh() {
     BranchMeshData mesh;
-    // Smooth 8-sided tapered cylindrical limb (radius 1 in XZ, height 0..1 in Y)
-    // plus a closed tip cap so branch ends and trunk bends look round and organic.
-    constexpr i32 kSides = 8;
-    constexpr f32 kTwoPi = 6.28318530717958647692f;
-    mesh.vertices.reserve(static_cast<std::size_t>((kSides + 1) * 2 + 1));
-    mesh.indices.reserve(static_cast<std::size_t>(kSides * 9));
+    // Crisp 4-sided square voxel trunk/branch (radius 1 in XZ, height 0..1 in Y)
+    // with flat per-face normals so branches match the stepped micro-voxel terrain.
+    constexpr std::array<glm::vec3, 4> kBot = {{
+        {-0.82f, 0.0f, -0.82f},
+        { 0.82f, 0.0f, -0.82f},
+        { 0.82f, 0.0f,  0.82f},
+        {-0.82f, 0.0f,  0.82f},
+    }};
+    constexpr std::array<glm::vec3, 4> kTop = {{
+        {-0.82f, 1.0f, -0.82f},
+        { 0.82f, 1.0f, -0.82f},
+        { 0.82f, 1.0f,  0.82f},
+        {-0.82f, 1.0f,  0.82f},
+    }};
 
-    for (i32 i = 0; i <= kSides; ++i) {
-        const f32 ang = (kTwoPi * static_cast<f32>(i % kSides)) / static_cast<f32>(kSides);
-        const f32 cx = std::cos(ang);
-        const f32 cz = std::sin(ang);
-        const glm::vec3 radialNormal{cx, 0.08f, cz};
-        mesh.vertices.push_back(CpuBranchVertex{{cx, 0.0f, cz}, glm::normalize(radialNormal)});
-        mesh.vertices.push_back(CpuBranchVertex{{cx, 1.0f, cz}, glm::normalize(radialNormal)});
-    }
+    mesh.vertices.reserve(20U);
+    mesh.indices.reserve(30U);
 
-    for (i32 i = 0; i < kSides; ++i) {
-        const u32 b0 = static_cast<u32>(i * 2);
-        const u32 t0 = b0 + 1U;
-        const u32 b1 = b0 + 2U;
-        const u32 t1 = b0 + 3U;
-        // CCW outward winding: cross(t0 - b0, b1 - b0) points radially outward
-        mesh.indices.push_back(b0);
-        mesh.indices.push_back(t0);
-        mesh.indices.push_back(t1);
-        mesh.indices.push_back(b0);
-        mesh.indices.push_back(t1);
-        mesh.indices.push_back(b1);
-    }
+    auto appendFace = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& c, const glm::vec3& d, const glm::vec3& n) {
+        const u32 base = static_cast<u32>(mesh.vertices.size());
+        mesh.vertices.push_back(CpuBranchVertex{a, n});
+        mesh.vertices.push_back(CpuBranchVertex{b, n});
+        mesh.vertices.push_back(CpuBranchVertex{c, n});
+        mesh.vertices.push_back(CpuBranchVertex{d, n});
+        mesh.indices.push_back(base + 0U);
+        mesh.indices.push_back(base + 1U);
+        mesh.indices.push_back(base + 2U);
+        mesh.indices.push_back(base + 0U);
+        mesh.indices.push_back(base + 2U);
+        mesh.indices.push_back(base + 3U);
+    };
 
-    // Domed end-cap vertex at y = 1.05 to seal branch tips cleanly
-    const u32 apexIdx = static_cast<u32>(mesh.vertices.size());
-    mesh.vertices.push_back(CpuBranchVertex{{0.0f, 1.05f, 0.0f}, {0.0f, 1.0f, 0.0f}});
-    for (i32 i = 0; i < kSides; ++i) {
-        const u32 t0 = static_cast<u32>(i * 2 + 1);
-        const u32 t1 = static_cast<u32>((i + 1) * 2 + 1);
-        mesh.indices.push_back(t0);
-        mesh.indices.push_back(apexIdx);
-        mesh.indices.push_back(t1);
-    }
-
+    appendFace(kBot[1], kBot[0], kTop[0], kTop[1], { 0.0f, 0.0f, -1.0f}); // -Z
+    appendFace(kBot[2], kBot[1], kTop[1], kTop[2], { 1.0f, 0.0f,  0.0f}); // +X
+    appendFace(kBot[3], kBot[2], kTop[2], kTop[3], { 0.0f, 0.0f,  1.0f}); // +Z
+    appendFace(kBot[0], kBot[3], kTop[3], kTop[0], {-1.0f, 0.0f,  0.0f}); // -X
+    appendFace(kTop[0], kTop[3], kTop[2], kTop[1], { 0.0f, 1.0f,  0.0f}); // +Y cap
     return mesh;
 }
 
@@ -146,9 +142,8 @@ struct FoliageMeshData {
     mesh.indices.reserve(18U);
 
     // 3 intersecting 2D foliage cards arranged at 0, 60, and 120 degrees around Y,
-    // each gently tilted (~17 deg) so clusters read as full 3D foliage tufts from
+    // each gently tilted (~17 deg) so clusters read as full 3D leafy bushes from
     // side, 3/4, bottom-up, and top-down views alike.
-    // Right-side-up UVs: top (+Y) -> v = 0.0, bottom (-Y) -> v = 1.0.
     auto appendQuad = [&](const glm::vec3& botLeft,
                           const glm::vec3& botRight,
                           const glm::vec3& topRight,
@@ -169,8 +164,8 @@ struct FoliageMeshData {
 
     constexpr f32 kHalfW = 0.80f;
     constexpr f32 kHalfH = 0.74f;
-    constexpr std::array<f32, 3> kYaws = {0.0f, 1.04719755f, 2.09439510f}; // 0, 60, 120 deg
-    constexpr std::array<f32, 3> kTilts = {0.29f, -0.31f, 0.27f};         // ~17 deg alternating tilt
+    constexpr std::array<f32, 3> kYaws = {0.0f, 1.04719755f, 2.09439510f};
+    constexpr std::array<f32, 3> kTilts = {0.29f, -0.31f, 0.27f};
 
     for (std::size_t p = 0; p < 3; ++p) {
         const f32 cy = std::cos(kYaws[p]);
@@ -1172,6 +1167,37 @@ RiverGpuMesh Renderer::uploadRiverMesh(const RiverRibbonMeshData& meshData) cons
     return gpu;
 }
 
+BuildPieceGpuMesh Renderer::uploadBuildPieceMesh(const BuildPieceMeshData& meshData) const {
+    BuildPieceGpuMesh gpu;
+    if (meshData.empty()) {
+        return gpu;
+    }
+
+    gpu.vao = gl::createVertexArray();
+    gpu.vbo = gl::createBuffer();
+    gpu.ebo = gl::createBuffer();
+
+    const auto vBytes = static_cast<GLsizeiptr>(meshData.vertices.size() * sizeof(BuildPieceVertex));
+    const auto iBytes = static_cast<GLsizeiptr>(meshData.indices.size() * sizeof(u32));
+    glNamedBufferStorage(gpu.vbo.id(), vBytes, meshData.vertices.data(), 0);
+    glNamedBufferStorage(gpu.ebo.id(), iBytes, meshData.indices.data(), 0);
+
+    glVertexArrayVertexBuffer(
+        gpu.vao.id(), 0, gpu.vbo.id(), 0, static_cast<GLsizei>(sizeof(BuildPieceVertex)));
+    glVertexArrayElementBuffer(gpu.vao.id(), gpu.ebo.id());
+
+    glEnableVertexArrayAttrib(gpu.vao.id(), 0);
+    glVertexArrayAttribFormat(gpu.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(BuildPieceVertex, pos)));
+    glVertexArrayAttribBinding(gpu.vao.id(), 0, 0);
+
+    glEnableVertexArrayAttrib(gpu.vao.id(), 1);
+    glVertexArrayAttribFormat(gpu.vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(BuildPieceVertex, normal)));
+    glVertexArrayAttribBinding(gpu.vao.id(), 1, 0);
+
+    gpu.indexCount = static_cast<u32>(meshData.indices.size());
+    return gpu;
+}
+
 void Renderer::updateMapTexture(i32 width, i32 height, const u8* rgbaPixels) {
     if (width <= 0 || height <= 0 || !rgbaPixels) {
         return;
@@ -1209,7 +1235,10 @@ RenderStats Renderer::renderFrame(
     std::optional<BrushRingOverlay> brushRing,
     const CraftUi* craftUi,
     std::optional<BuildGhostOverlay> buildGhost,
-    const HotbarHudState* hotbarHud) const {
+    const HotbarHudState* hotbarHud,
+    const MainMenuUi* mainMenuUi,
+    std::optional<PrefabBoundsOverlay> prefabBounds,
+    bool prefabEditorMode) const {
     const i32 safeWidth = std::max(viewportWidth, 1);
     const i32 safeHeight = std::max(viewportHeight, 1);
 
@@ -1777,13 +1806,62 @@ RenderStats Renderer::renderFrame(
                 entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(blockLight));
             glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
 
-            const auto& mesh = buildMeshes_[typeIdx];
-            glBindVertexArray(mesh.vao.id());
-            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mesh.vertexCount));
-            stats.trianglesDrawn += mesh.vertexCount / 3U;
+            if (!bp.mesh.empty()) {
+                glBindVertexArray(bp.mesh.vao.id());
+                glDrawElements(
+                    GL_TRIANGLES,
+                    static_cast<GLsizei>(bp.mesh.indexCount),
+                    GL_UNSIGNED_INT,
+                    nullptr);
+                stats.trianglesDrawn += bp.mesh.indexCount / 3U;
+            } else {
+                const auto& mesh = buildMeshes_[typeIdx];
+                glBindVertexArray(mesh.vao.id());
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mesh.vertexCount));
+                stats.trianglesDrawn += mesh.vertexCount / 3U;
+            }
         }
         if (boundEntityShader) {
             glBindVertexArray(cubeVao_.id());
+        }
+
+        // ---------------- Pass 1.585: flying 0.125m Teardown-style wood debris chips ----------------
+        const auto debrisView = registry.view<const WoodDebris>();
+        for (const auto [entity, deb] : debrisView.each()) {
+            if (!boundEntityShader) {
+                glUseProgram(entityProgram_.id());
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                glProgramUniform1i(
+                    entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                glBindVertexArray(cubeVao_.id());
+                boundEntityShader = true;
+            }
+            const f32 remain = 1.0f - std::clamp(deb.ageSec / deb.maxAgeSec, 0.0f, 1.0f);
+            const f32 shrink = std::clamp(remain / 0.25f, 0.0f, 1.0f);
+            const f32 sz = kBuildVoxelSize * shrink;
+            const bool isMoving = (glm::dot(deb.velocity, deb.velocity) > 0.08f);
+            glm::mat4 m = glm::translate(glm::mat4{1.0f}, deb.position);
+            m = glm::rotate(m, isMoving ? (deb.spin + deb.ageSec * 7.5f) : deb.spin, glm::vec3{0.6f, 0.8f, 0.3f});
+            m = glm::scale(m, glm::vec3{sz});
+            const glm::vec3 zeroLight{0.0f};
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(m));
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(deb.color));
+            glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
         }
 
         // ---------------- Pass 1.59: natural stone-rimmed mountain spring heads ----------------
@@ -2082,6 +2160,19 @@ RenderStats Renderer::renderFrame(
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kBoxTriVertCount));
     }
 
+    if (prefabBounds.has_value()) {
+        const glm::vec3 ext = glm::max(prefabBounds->worldMax - prefabBounds->worldMin, glm::vec3{0.1f});
+        glm::mat4 model = glm::translate(glm::mat4{1.0f}, prefabBounds->worldMin);
+        model = glm::scale(model, ext);
+        const glm::mat4 mvp = viewProj * model;
+        const glm::vec4 boxColor{0.22f, 1.0f, 0.62f, 0.95f};
+        glProgramUniformMatrix4fv(
+            overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+        glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(boxColor));
+        glBindVertexArray(boxVao_.id());
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kBoxTriVertCount));
+    }
+
     // 3D terrain-following mob path ribbons + destination markers
     if (drawMobPaths) {
         std::vector<glm::vec3> pathVerts;
@@ -2193,8 +2284,10 @@ RenderStats Renderer::renderFrame(
     const f32 vw = static_cast<f32>(safeWidth);
     const f32 vh = static_cast<f32>(safeHeight);
 
-    // 1. Bottom-Center 10-Slot Hotbar (hidden while full map is open)
-    if (!drawMap) {
+    const bool menuOpen = (mainMenuUi != nullptr && mainMenuUi->isOpen());
+
+    // 1. Bottom-Center 10-Slot Hotbar (hidden while full map or main menu is open)
+    if (!drawMap && !menuOpen) {
         if (const auto* ctrl = registry.try_get<PlayerController>(cameraEntity)) {
             constexpr u32 kSlotCount = static_cast<u32>(kHotbarBlocks.size());
             constexpr f32 kSlotSize = 44.0f;
@@ -2253,36 +2346,44 @@ RenderStats Renderer::renderFrame(
                 if (showHmHotbar && i < 4U) {
                     const auto bType = static_cast<BuildPieceType>(i);
                     const i32 owned = hotbarHud->buildCounts[i];
-                    const glm::vec3 col = buildPieceColor(bType);
                     appendTextQuad(
                         uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
                         kFontSolidGlyph,
-                        owned > 0 ? glm::vec4{col, 1.0f} : glm::vec4{col * 0.45f, 0.72f});
+                        owned > 0 ? glm::vec4{0.18f, 0.18f, 0.20f, 0.88f}
+                                  : glm::vec4{0.08f, 0.08f, 0.09f, 0.72f});
                     appendTextString(
                         uiVerts, sx + 10.0f, sy + 17.0f, 1.0f,
                         buildPieceShortName(bType),
-                        owned > 0 ? glm::vec4{1.0f, 0.98f, 0.90f, 1.0f}
-                                  : glm::vec4{0.68f, 0.70f, 0.74f, 0.85f});
+                        owned > 0 ? glm::vec4{1.0f, 1.0f, 1.0f, 0.96f}
+                                  : glm::vec4{0.58f, 0.58f, 0.60f, 0.80f});
                     char cntBuf[16]{};
                     std::snprintf(cntBuf, sizeof(cntBuf), "%d", owned);
                     const f32 cntW = static_cast<f32>(std::strlen(cntBuf)) * static_cast<f32>(kFontGlyphSize);
                     appendTextString(
                         uiVerts, sx + kSlotSize - cntW - 3.0f, sy + kSlotSize - 11.0f, 1.0f,
                         cntBuf,
-                        owned > 0 ? glm::vec4{0.62f, 1.0f, 0.68f, 1.0f}
-                                  : glm::vec4{0.92f, 0.44f, 0.42f, 0.95f});
+                        owned > 0 ? glm::vec4{1.0f, 1.0f, 1.0f, 0.96f}
+                                  : glm::vec4{0.58f, 0.58f, 0.60f, 0.80f});
                 } else if (showHmHotbar && i >= 4U && i <= 6U) {
                     const char* toolLbl = (i == 4U) ? "UP" : ((i == 5U) ? "DN" : "FLT");
-                    const glm::vec3 toolCol = (i == 4U)
-                        ? glm::vec3{0.96f, 0.74f, 0.28f}
-                        : ((i == 5U) ? glm::vec3{0.82f, 0.48f, 0.28f}
-                                     : glm::vec3{0.32f, 0.80f, 0.96f});
                     appendTextQuad(
                         uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
-                        kFontSolidGlyph, glm::vec4{toolCol * 0.75f, 0.92f});
+                        kFontSolidGlyph, glm::vec4{0.18f, 0.18f, 0.20f, 0.88f});
                     appendTextString(
                         uiVerts, sx + (i == 6U ? 10.0f : 14.0f), sy + 17.0f, 1.0f,
-                        toolLbl, glm::vec4{1.0f, 0.98f, 0.92f, 1.0f});
+                        toolLbl, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
+                } else if (showHmHotbar && i == 7U) {
+                    appendTextQuad(
+                        uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
+                        kFontSolidGlyph, glm::vec4{0.18f, 0.18f, 0.20f, 0.88f});
+                    appendTextString(
+                        uiVerts, sx + 10.0f, sy + 17.0f, 1.0f,
+                        "CSL", glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
+                    char szBuf[8]{};
+                    std::snprintf(szBuf, sizeof(szBuf), "%dx", hotbarHud->chiselSizeIndex + 1);
+                    appendTextString(
+                        uiVerts, sx + kSlotSize - 19.0f, sy + kSlotSize - 11.0f, 1.0f,
+                        szBuf, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
                 } else {
                     const BlockId bid = kHotbarBlocks[i];
                     if (bid != BlockId::Air) {
@@ -2325,8 +2426,8 @@ RenderStats Renderer::renderFrame(
                     1.0f,
                     keyLabel,
                     isSelected
-                        ? glm::vec4{1.0f, 0.96f, 0.72f, 1.0f}
-                        : glm::vec4{0.72f, 0.76f, 0.84f, 0.90f});
+                        ? glm::vec4{1.0f, 1.0f, 1.0f, 1.0f}
+                        : glm::vec4{0.75f, 0.75f, 0.78f, 0.88f});
             }
 
             // Selected slot label & Wood badge above the hotbar
@@ -2335,17 +2436,17 @@ RenderStats Renderer::renderFrame(
                 std::snprintf(badge, sizeof(badge), "WOOD: %d  [C] Craft", hotbarHud->woodCount);
                 appendTextString(
                     uiVerts, barX, barY - 34.0f, 1.35f, badge,
-                    glm::vec4{1.0f, 0.88f, 0.45f, 0.96f});
+                    glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
 
                 if (selectedIdx < 4U) {
                     const auto bType = static_cast<BuildPieceType>(selectedIdx);
                     char hint[80]{};
                     std::snprintf(
-                        hint, sizeof(hint), "%s (%d) | [R] Rot | [X] Demolish",
+                        hint, sizeof(hint), "%s (%d) | [R] Rot | Shift+[X] Del",
                         buildPieceName(bType), hotbarHud->buildCounts[selectedIdx]);
                     appendTextString(
                         uiVerts, barX, barY - 18.0f, 1.35f,
-                        hint, glm::vec4{0.82f, 0.94f, 1.0f, 0.96f});
+                        hint, glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
                 } else if (selectedIdx >= 4U && selectedIdx <= 6U) {
                     const char* modeLbl = (selectedIdx == 4U)
                         ? "Soft Brush: Raise Terrain"
@@ -2353,7 +2454,16 @@ RenderStats Renderer::renderFrame(
                                                : "Soft Brush: Flatten Terrain");
                     appendTextString(
                         uiVerts, barX, barY - 18.0f, 1.35f,
-                        modeLbl, glm::vec4{0.82f, 0.94f, 1.0f, 0.96f});
+                        modeLbl, glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
+                } else if (selectedIdx == 7U) {
+                    char cslHint[80]{};
+                    std::snprintf(
+                        cslHint, sizeof(cslHint),
+                        "Chisel (%dx) | LMB: Carve | RMB: Add | [T] Size",
+                        hotbarHud->chiselSizeIndex + 1);
+                    appendTextString(
+                        uiVerts, barX, barY - 18.0f, 1.35f,
+                        cslHint, glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
                 }
             } else if (ctrl->selectedBlock() != BlockId::Air) {
                 const std::string_view label = blockName(ctrl->selectedBlock());
@@ -2366,13 +2476,21 @@ RenderStats Renderer::renderFrame(
                     barY - 18.0f,
                     kLabelScale,
                     label,
-                    glm::vec4{1.0f, 0.98f, 0.88f, 0.95f});
+                    glm::vec4{1.0f, 1.0f, 1.0f, 0.95f});
             }
         }
     }
 
+    // Standard fixed UI theme: translucent black panels + crisp white text
+    constexpr glm::vec4 kUiBg{0.02f, 0.02f, 0.03f, 0.78f};
+    constexpr glm::vec4 kUiBorder{1.0f, 1.0f, 1.0f, 0.24f};
+    constexpr glm::vec4 kUiBtn{0.09f, 0.09f, 0.11f, 0.80f};
+    constexpr glm::vec4 kUiBtnHover{0.22f, 0.22f, 0.25f, 0.92f};
+    constexpr glm::vec4 kUiText{1.0f, 1.0f, 1.0f, 0.96f};
+    constexpr glm::vec4 kUiTextDim{0.76f, 0.76f, 0.78f, 0.88f};
+
     // 2. Chat & Command Console Overlay (bottom-left, above hotbar clearance)
-    if (chat != nullptr) {
+    if (chat != nullptr && !menuOpen) {
         constexpr f32 kScale = 2.0f;
         constexpr f32 kLineHeight = 20.0f;
         constexpr f32 kMarginX = 16.0f;
@@ -2414,7 +2532,7 @@ RenderStats Renderer::renderFrame(
                 const f32 histHeight = static_cast<f32>(visible.size()) * kLineHeight + 12.0f;
                 const f32 histTop = (open ? (inputY - 6.0f) : (vh - kMarginBottom)) - histHeight;
 
-                const f32 bgAlpha = open ? 0.68f : 0.42f * visible.front().alpha;
+                const f32 bgAlpha = open ? 0.78f : 0.48f * visible.front().alpha;
                 appendTextQuad(
                     uiVerts,
                     kMarginX,
@@ -2422,7 +2540,7 @@ RenderStats Renderer::renderFrame(
                     kPanelWidth,
                     histHeight,
                     kFontSolidGlyph,
-                    glm::vec4{0.04f, 0.05f, 0.08f, bgAlpha});
+                    glm::vec4{0.02f, 0.02f, 0.03f, bgAlpha});
 
                 for (std::size_t i = 0; i < visible.size(); ++i) {
                     const auto& vl = visible[visible.size() - 1 - i];
@@ -2433,7 +2551,7 @@ RenderStats Renderer::renderFrame(
                         lineY,
                         kScale,
                         vl.msg->text,
-                        glm::vec4{vl.msg->color, vl.alpha});
+                        glm::vec4{1.0f, 1.0f, 1.0f, vl.alpha * 0.95f});
                 }
             }
 
@@ -2445,7 +2563,7 @@ RenderStats Renderer::renderFrame(
                     kPanelWidth,
                     inputBoxHeight,
                     kFontSolidGlyph,
-                    glm::vec4{0.03f, 0.04f, 0.07f, 0.85f});
+                    kUiBg);
 
                 const bool blinkOn = (static_cast<i64>(nowSec * 2.0) % 2) == 0;
                 std::string prompt = "> " + chat->input();
@@ -2458,7 +2576,7 @@ RenderStats Renderer::renderFrame(
                     inputY + 6.0f,
                     kScale,
                     prompt,
-                    glm::vec4{1.0f, 1.0f, 0.92f, 1.0f});
+                    kUiText);
             }
         }
     }
@@ -2468,85 +2586,70 @@ RenderStats Renderer::renderFrame(
         const WorldGenPanelLayout layout = worldGenUi->computeLayout(safeWidth, safeHeight);
         const UiRect& pr = layout.panelRect;
 
-        // Outer border & background
         appendTextQuad(
-            uiVerts, pr.x - 2.0f, pr.y - 2.0f, pr.w + 4.0f, pr.h + 4.0f,
-            kFontSolidGlyph, glm::vec4{0.30f, 0.54f, 0.85f, 0.85f});
+            uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f,
+            kFontSolidGlyph, kUiBorder);
         appendTextQuad(
             uiVerts, pr.x, pr.y, pr.w, pr.h,
-            kFontSolidGlyph, glm::vec4{0.05f, 0.07f, 0.11f, 0.90f});
+            kFontSolidGlyph, kUiBg);
 
-        // Header
         appendTextString(
             uiVerts, pr.x + 14.0f, pr.y + 16.0f, 1.75f,
-            "WORLD GEN [G]", glm::vec4{0.62f, 0.88f, 1.0f, 1.0f});
+            "WORLD GEN [G]", kUiText);
 
-        // Close button [X]
         const bool hoverClose = (worldGenUi->hoveredButton() == 3);
         appendTextQuad(
             uiVerts,
             layout.closeButtonRect.x, layout.closeButtonRect.y,
             layout.closeButtonRect.w, layout.closeButtonRect.h,
-            kFontSolidGlyph,
-            hoverClose ? glm::vec4{0.82f, 0.25f, 0.25f, 0.95f}
-                       : glm::vec4{0.20f, 0.16f, 0.20f, 0.90f});
+            kFontSolidGlyph, hoverClose ? kUiBtnHover : kUiBtn);
         appendTextString(
             uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f,
-            "X", glm::vec4{1.0f, 0.92f, 0.92f, 1.0f});
+            "X", kUiText);
 
-        // Seed display + [Random Seed] button
         char seedBuf[40]{};
         std::snprintf(seedBuf, sizeof(seedBuf), "Seed: %d", worldGenUi->draft().seed);
         appendTextString(
             uiVerts, pr.x + 14.0f, layout.seedButtonRect.y + 5.0f, 1.5f,
-            seedBuf, glm::vec4{0.94f, 0.95f, 0.98f, 1.0f});
+            seedBuf, kUiText);
 
         const bool hoverSeed = (worldGenUi->hoveredButton() == 0);
         appendTextQuad(
             uiVerts,
             layout.seedButtonRect.x, layout.seedButtonRect.y,
             layout.seedButtonRect.w, layout.seedButtonRect.h,
-            kFontSolidGlyph,
-            hoverSeed ? glm::vec4{0.28f, 0.46f, 0.72f, 0.95f}
-                      : glm::vec4{0.16f, 0.26f, 0.42f, 0.92f});
+            kFontSolidGlyph, hoverSeed ? kUiBtnHover : kUiBtn);
         appendTextString(
             uiVerts, layout.seedButtonRect.x + 12.0f, layout.seedButtonRect.y + 6.0f, 1.5f,
-            "New Seed", glm::vec4{0.96f, 0.98f, 1.0f, 1.0f});
+            "New Seed", kUiText);
 
-        // 8 Parameter Sliders
         for (std::size_t i = 0; i < WorldGenPanelLayout::kSliderCount; ++i) {
             const SliderVisualInfo& s = layout.sliders[i];
             const bool active = (worldGenUi->activeSlider() == static_cast<int>(i));
 
-            // Label on left, formatted value on right
             appendTextString(
                 uiVerts, s.trackRect.x, s.trackRect.y - 16.0f, 1.5f,
-                s.label, glm::vec4{0.86f, 0.90f, 0.96f, 1.0f});
+                s.label, kUiTextDim);
 
             const f32 valW = static_cast<f32>(s.valueText.size()) *
                              static_cast<f32>(kFontGlyphSize) * 1.5f;
             appendTextString(
                 uiVerts, s.trackRect.x + s.trackRect.w - valW, s.trackRect.y - 16.0f, 1.5f,
-                s.valueText,
-                active ? glm::vec4{1.0f, 0.90f, 0.45f, 1.0f}
-                       : glm::vec4{0.58f, 0.92f, 0.72f, 1.0f});
+                s.valueText, kUiText);
 
-            // Track background
             appendTextQuad(
                 uiVerts, s.trackRect.x, s.trackRect.y, s.trackRect.w, s.trackRect.h,
-                kFontSolidGlyph, glm::vec4{0.14f, 0.17f, 0.24f, 1.0f});
+                kFontSolidGlyph, glm::vec4{0.12f, 0.12f, 0.14f, 0.90f});
 
-            // Active fill
             const f32 fillW = s.trackRect.w * s.normalized;
             if (fillW > 0.5f) {
                 appendTextQuad(
                     uiVerts, s.trackRect.x, s.trackRect.y, fillW, s.trackRect.h,
                     kFontSolidGlyph,
-                    active ? glm::vec4{1.0f, 0.78f, 0.30f, 1.0f}
-                           : glm::vec4{0.32f, 0.68f, 0.96f, 1.0f});
+                    active ? glm::vec4{1.0f, 1.0f, 1.0f, 0.95f}
+                           : glm::vec4{0.72f, 0.72f, 0.75f, 0.90f});
             }
 
-            // Knob handle
             constexpr f32 kKnobW = 10.0f;
             constexpr f32 kKnobH = 16.0f;
             const f32 knobX = std::clamp(
@@ -2556,35 +2659,28 @@ RenderStats Renderer::renderFrame(
             const f32 knobY = s.trackRect.y + (s.trackRect.h - kKnobH) * 0.5f;
             appendTextQuad(
                 uiVerts, knobX, knobY, kKnobW, kKnobH,
-                kFontSolidGlyph,
-                active ? glm::vec4{1.0f, 0.96f, 0.75f, 1.0f}
-                       : glm::vec4{0.92f, 0.95f, 1.0f, 1.0f});
+                kFontSolidGlyph, kUiText);
         }
 
-        // Bottom buttons: [Apply & Regen] [Reset]
         const bool hoverApply = (worldGenUi->hoveredButton() == 1);
         appendTextQuad(
             uiVerts,
             layout.applyButtonRect.x, layout.applyButtonRect.y,
             layout.applyButtonRect.w, layout.applyButtonRect.h,
-            kFontSolidGlyph,
-            hoverApply ? glm::vec4{0.24f, 0.66f, 0.40f, 0.98f}
-                       : glm::vec4{0.16f, 0.48f, 0.30f, 0.95f});
+            kFontSolidGlyph, hoverApply ? kUiBtnHover : kUiBtn);
         appendTextString(
             uiVerts, layout.applyButtonRect.x + 28.0f, layout.applyButtonRect.y + 8.0f, 1.5f,
-            "Apply & Regen", glm::vec4{0.96f, 1.0f, 0.96f, 1.0f});
+            "Apply & Regen", kUiText);
 
         const bool hoverReset = (worldGenUi->hoveredButton() == 2);
         appendTextQuad(
             uiVerts,
             layout.resetButtonRect.x, layout.resetButtonRect.y,
             layout.resetButtonRect.w, layout.resetButtonRect.h,
-            kFontSolidGlyph,
-            hoverReset ? glm::vec4{0.46f, 0.36f, 0.24f, 0.98f}
-                       : glm::vec4{0.30f, 0.24f, 0.18f, 0.95f});
+            kFontSolidGlyph, hoverReset ? kUiBtnHover : kUiBtn);
         appendTextString(
             uiVerts, layout.resetButtonRect.x + 36.0f, layout.resetButtonRect.y + 8.0f, 1.5f,
-            "Reset", glm::vec4{1.0f, 0.94f, 0.88f, 1.0f});
+            "Reset", kUiText);
     }
 
     // 4. Crafting Panel (centered, toggled via [C])
@@ -2593,35 +2689,31 @@ RenderStats Renderer::renderFrame(
             craftUi->computeLayout(safeWidth, safeHeight, hotbarHud->woodCount, hotbarHud->buildCounts);
         const UiRect& pr = layout.panelRect;
 
-        // Border & background card
         appendTextQuad(
-            uiVerts, pr.x - 2.0f, pr.y - 2.0f, pr.w + 4.0f, pr.h + 4.0f,
-            kFontSolidGlyph, glm::vec4{0.85f, 0.64f, 0.30f, 0.90f});
+            uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f,
+            kFontSolidGlyph, kUiBorder);
         appendTextQuad(
             uiVerts, pr.x, pr.y, pr.w, pr.h,
-            kFontSolidGlyph, glm::vec4{0.06f, 0.07f, 0.11f, 0.94f});
+            kFontSolidGlyph, kUiBg);
 
         appendTextString(
             uiVerts, pr.x + 16.0f, pr.y + 16.0f, 1.85f,
-            "CRAFTING [C]", glm::vec4{1.0f, 0.88f, 0.52f, 1.0f});
+            "CRAFTING [C]", kUiText);
 
         char woodBuf[48]{};
         std::snprintf(woodBuf, sizeof(woodBuf), "Wood Available: %d", hotbarHud->woodCount);
         appendTextString(
             uiVerts, pr.x + 16.0f, pr.y + 42.0f, 1.4f,
-            woodBuf, glm::vec4{0.72f, 0.96f, 0.64f, 1.0f});
+            woodBuf, kUiTextDim);
 
-        // Close button [X]
         appendTextQuad(
             uiVerts,
             layout.closeButtonRect.x, layout.closeButtonRect.y,
             layout.closeButtonRect.w, layout.closeButtonRect.h,
-            kFontSolidGlyph,
-            craftUi->hoveredClose() ? glm::vec4{0.82f, 0.25f, 0.25f, 0.95f}
-                                    : glm::vec4{0.20f, 0.16f, 0.20f, 0.90f});
+            kFontSolidGlyph, craftUi->hoveredClose() ? kUiBtnHover : kUiBtn);
         appendTextString(
             uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f,
-            "X", glm::vec4{1.0f, 0.92f, 0.92f, 1.0f});
+            "X", kUiText);
 
         for (std::size_t i = 0; i < CraftPanelLayout::kRecipeCount; ++i) {
             const CraftRecipeLayout& rec = layout.recipes[i];
@@ -2629,41 +2721,95 @@ RenderStats Renderer::renderFrame(
 
             appendTextQuad(
                 uiVerts, rec.rowRect.x, rec.rowRect.y, rec.rowRect.w, rec.rowRect.h,
-                kFontSolidGlyph,
-                hovered ? glm::vec4{0.15f, 0.18f, 0.25f, 0.96f}
-                        : glm::vec4{0.10f, 0.12f, 0.17f, 0.92f});
+                kFontSolidGlyph, hovered ? kUiBtnHover : kUiBtn);
 
-            // Color swatch for the build piece
             appendTextQuad(
                 uiVerts, rec.rowRect.x + 10.0f, rec.rowRect.y + 11.0f, 22.0f, 22.0f,
-                kFontSolidGlyph, glm::vec4{buildPieceColor(rec.type), 1.0f});
+                kFontSolidGlyph, glm::vec4{0.20f, 0.20f, 0.22f, 0.90f});
 
             appendTextString(
                 uiVerts, rec.rowRect.x + 42.0f, rec.rowRect.y + 8.0f, 1.5f,
-                rec.name, glm::vec4{0.96f, 0.96f, 0.98f, 1.0f});
+                rec.name, kUiText);
 
             char infoBuf[64]{};
             std::snprintf(infoBuf, sizeof(infoBuf), "Cost: %d Wood  |  Owned: %d", rec.woodCost, rec.ownedCount);
             appendTextString(
                 uiVerts, rec.rowRect.x + 42.0f, rec.rowRect.y + 26.0f, 1.2f,
-                infoBuf, glm::vec4{0.78f, 0.84f, 0.90f, 0.95f});
+                infoBuf, kUiTextDim);
 
-            // Craft button
-            glm::vec4 btnCol = rec.canCraft
-                ? (hovered ? glm::vec4{0.24f, 0.68f, 0.42f, 0.98f}
-                           : glm::vec4{0.16f, 0.50f, 0.30f, 0.95f})
-                : glm::vec4{0.24f, 0.24f, 0.28f, 0.82f};
             appendTextQuad(
                 uiVerts,
                 rec.craftButtonRect.x, rec.craftButtonRect.y,
                 rec.craftButtonRect.w, rec.craftButtonRect.h,
-                kFontSolidGlyph, btnCol);
+                kFontSolidGlyph,
+                rec.canCraft ? (hovered ? kUiBtnHover : kUiBtn)
+                             : glm::vec4{0.06f, 0.06f, 0.07f, 0.65f});
             appendTextString(
                 uiVerts, rec.craftButtonRect.x + 18.0f, rec.craftButtonRect.y + 9.0f, 1.4f,
-                "Craft",
-                rec.canCraft ? glm::vec4{0.98f, 1.0f, 0.96f, 1.0f}
-                             : glm::vec4{0.58f, 0.60f, 0.64f, 0.85f});
+                "Craft", rec.canCraft ? kUiText : kUiTextDim);
         }
+    }
+
+    // 5. Main Menu Overlay (centered card over live world: Play / Prefab / Exit)
+    if (menuOpen) {
+        const MainMenuLayout layout = mainMenuUi->computeLayout(safeWidth, safeHeight);
+        const UiRect& pr = layout.panelRect;
+
+        appendTextQuad(
+            uiVerts, 0.0f, 0.0f, vw, vh,
+            kFontSolidGlyph, glm::vec4{0.0f, 0.0f, 0.0f, 0.45f});
+
+        appendTextQuad(
+            uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f,
+            kFontSolidGlyph, kUiBorder);
+        appendTextQuad(
+            uiVerts, pr.x, pr.y, pr.w, pr.h,
+            kFontSolidGlyph, kUiBg);
+
+        constexpr const char* kTitle = "VOXEL GAME";
+        constexpr f32 kTitleScale = 3.0f;
+        const f32 titleW = static_cast<f32>(std::strlen(kTitle)) * static_cast<f32>(kFontGlyphSize) * kTitleScale;
+        appendTextString(
+            uiVerts, std::floor(pr.x + (pr.w - titleW) * 0.5f), pr.y + 28.0f,
+            kTitleScale, kTitle, kUiText);
+
+        constexpr const char* kSub = "Explore  |  Build  |  Survive";
+        constexpr f32 kSubScale = 1.25f;
+        const f32 subW = static_cast<f32>(std::strlen(kSub)) * static_cast<f32>(kFontGlyphSize) * kSubScale;
+        appendTextString(
+            uiVerts, std::floor(pr.x + (pr.w - subW) * 0.5f), pr.y + 64.0f,
+            kSubScale, kSub, kUiTextDim);
+
+        constexpr f32 kBtnScale = 2.0f;
+        auto drawMenuBtn = [&](const UiRect& r, const char* lbl, bool hovered) {
+            appendTextQuad(uiVerts, r.x - 1.0f, r.y - 1.0f, r.w + 2.0f, r.h + 2.0f, kFontSolidGlyph, kUiBorder);
+            appendTextQuad(uiVerts, r.x, r.y, r.w, r.h, kFontSolidGlyph, hovered ? kUiBtnHover : kUiBtn);
+            const f32 lw = static_cast<f32>(std::strlen(lbl)) * static_cast<f32>(kFontGlyphSize) * kBtnScale;
+            appendTextString(uiVerts, std::floor(r.x + (r.w - lw) * 0.5f), r.y + 14.0f, kBtnScale, lbl, kUiText);
+        };
+
+        drawMenuBtn(layout.playButtonRect, "PLAY", mainMenuUi->hoveredButton() == 0);
+        drawMenuBtn(layout.prefabButtonRect, "PREFAB", mainMenuUi->hoveredButton() == 1);
+        drawMenuBtn(layout.exitButtonRect, "EXIT", mainMenuUi->hoveredButton() == 2);
+    }
+
+    // 6. Prefab Editor top banner (when active)
+    if (prefabEditorMode && !menuOpen) {
+        constexpr const char* kBar = "PREFAB EDITOR  |  [F6] CAL & Center  |  [F7] SAVE  |  [F8] Menu";
+        constexpr f32 kScale = 1.45f;
+        const f32 textW = static_cast<f32>(std::strlen(kBar)) * static_cast<f32>(kFontGlyphSize) * kScale;
+        const f32 boxW = textW + 28.0f;
+        const f32 boxH = 30.0f;
+        const f32 bx = std::floor((vw - boxW) * 0.5f);
+        const f32 by = 14.0f;
+        appendTextQuad(
+            uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f,
+            kFontSolidGlyph, kUiBorder);
+        appendTextQuad(
+            uiVerts, bx, by, boxW, boxH,
+            kFontSolidGlyph, kUiBg);
+        appendTextString(
+            uiVerts, bx + 14.0f, by + 9.0f, kScale, kBar, kUiText);
     }
 
     if (!uiVerts.empty()) {

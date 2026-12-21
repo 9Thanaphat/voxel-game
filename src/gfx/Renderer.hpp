@@ -2,6 +2,7 @@
 
 #include "core/ChatSystem.hpp"
 #include "core/CraftUi.hpp"
+#include "core/MainMenuUi.hpp"
 #include "core/WorldGenUi.hpp"
 #include "ecs/Components.hpp"
 #include "gfx/GlHandle.hpp"
@@ -51,6 +52,12 @@ struct HotbarHudState {
     std::array<i32, 4> buildCounts{};
     i32 woodCount = 0;
     bool isHeightmap = false;
+    i32 chiselSizeIndex = 1; // 0..3 -> 1x, 2x, 3x, 4x
+};
+
+struct PrefabBoundsOverlay {
+    glm::vec3 worldMin{0.0f};
+    glm::vec3 worldMax{0.0f};
 };
 
 /// Main-thread OpenGL 4.6 DSA renderer with 3D view-frustum culling,
@@ -74,6 +81,9 @@ public:
     /// Uploads a flowing river/waterfall ribbon mesh into GPU buffers (DSA).
     [[nodiscard]] RiverGpuMesh uploadRiverMesh(const RiverRibbonMeshData& meshData) const;
 
+    /// Uploads a carved 0.125m micro-voxel build piece mesh into GPU buffers (DSA).
+    [[nodiscard]] BuildPieceGpuMesh uploadBuildPieceMesh(const BuildPieceMeshData& meshData) const;
+
     /// Uploads or updates the 2D RGBA8 top-down map texture on the main thread.
     void updateMapTexture(i32 width, i32 height, const u8* rgbaPixels);
 
@@ -95,7 +105,10 @@ public:
         std::optional<BrushRingOverlay> brushRing = std::nullopt,
         const CraftUi* craftUi = nullptr,
         std::optional<BuildGhostOverlay> buildGhost = std::nullopt,
-        const HotbarHudState* hotbarHud = nullptr) const;
+        const HotbarHudState* hotbarHud = nullptr,
+        const MainMenuUi* mainMenuUi = nullptr,
+        std::optional<PrefabBoundsOverlay> prefabBounds = std::nullopt,
+        bool prefabEditorMode = false) const;
 
 private:
     struct WaterDraw {
