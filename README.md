@@ -1,14 +1,12 @@
 # Voxel Game (C++20)
 
-3D voxel engine foundation built with **C++20**, **SDL3**, **OpenGL 4.6 Core (DSA / GLAD2)**, **EnTT**, **GLM**, and **FastNoiseLite**.
+3D voxel & micro-voxel terrain sandbox built with **C++20**, **SDL3**, **OpenGL 4.6 Core (DSA / GLAD2)**, **EnTT**, **GLM**, and **FastNoiseLite**.
 
 ## Features
-- Strict **RAII** ownership for SDL3 (`SdlSession`, `UniqueWindow`, `UniqueGlContext`) and OpenGL 4.6 handles (`gl::Buffer`, `gl::VertexArray`, `gl::Program`).
-- **3D Cubic Chunk Engine (`16×16×16`)** with **Uniform Chunk Compaction** (empty air / solid chunks allocate zero heap memory) and **2D Column Metadata** caching (`ColumnCoord{x, z}`).
-- **Multithreaded `ChunkWorkerPool`** (`std::jthread` + `std::stop_token`) using immutable 27-chunk `ChunkNeighborhood` snapshots (lock-free meshing, zero OpenGL calls off the main thread).
-- **Realistic Multi-Noise World Generation (`FastNoiseLite`)**: Domain-warped Continentalness, Erosion, Ridged Peaks & Valleys, meandering rivers, slope-based cliff/snow/gravel/ice materials, 3D overhangs, and dual-noise Spaghetti + Cheese caves (`worldY ∈ [-128, +239]`).
-- **3D View-Frustum Culling** + bounded GPU uploads per frame (`<= 10` chunks/frame) + live window-title HUD stats.
-- **8-byte packed voxel vertex** (`uvec2`, 4-byte geometry + 4-byte light) with neighbor-aware face culling, greedy meshing, 4-level vertex Ambient Occlusion (AO) with diagonal flip fix, and 4-channel colored voxel lighting.
+- **Strict RAII & Single-Thread GL**: `SdlSession`, `UniqueWindow`, `UniqueGlContext`, `gl::Buffer`, `gl::VertexArray`, `gl::Program`, and `World` destroyed in strict dependency order; pure CPU `voxel_world` static library verified via headless CTest.
+- **Standalone Main Menu & World Loading Screen**: Clean monochrome Main Menu (`PLAY` / `PREFAB` / `EXIT`) without background world generation; pressing **Play** streams surrounding terrain behind a loading progress bar before entering gameplay, and **Prefab** loads into a flat **Superflat** build world.
+- **Adaptive Heightmap Overworld + Underground 3D Mines**: Multi-noise continents, mountains, spline rivers with Mei et al. (2007) virtual-pipe shallow-water simulation, directional sun shadows, and `[E]` entry into instanced 3D voxel mines (`16×16×16` greedy-meshed chunks with 4-channel `Sky + RGB` lighting).
+- **Dynamic Trees, Terraforming & 0.125m Chisel Building**: Choppable growing trees, circular Raise/Lower/Flatten terraform brushes, Floor/Wall/Ramp/Roof construction with structural collapse, `0.125m` micro-voxel chisel carving that detaches floating voxel islands as tumbling rigid bodies, and a **Prefab Editor** (`F6` center/bounds, `F7` save).
 
 ## Build, Test & Run (Windows / Clang + Ninja)
 
@@ -19,7 +17,7 @@ cmake --preset clang-debug
 # Build
 cmake --build --preset clang-debug
 
-# Run pure CPU unit tests (Chunk, TerrainGenerator, Mesher, Frustum, WorkerPool)
+# Run pure CPU unit tests
 ctest --test-dir build/debug --output-on-failure
 
 # Run end-to-end GPU + multithreaded streaming smoke test
@@ -37,18 +35,17 @@ cmake --build --preset clang-release
 ```
 
 ## Controls
-- **Left Click**: Capture mouse / **Break block** (click or hold)
-- **Right Click**: **Place selected block** (prevents placing inside player collider)
-- **1–9, 0 / Mouse Wheel**: Select hotbar slot (`1-5`: Grass/Dirt/Stone/Sand/Wood, `6-0`: Warm/Blue/Green/Purple/Red Colored Lamps)
-- **W / A / S / D**: Walk / Fly horizontally
-- **Space**: Jump (Walk) / Swim up (Water) / Fly up (Fly)
-- **Left Shift**: Swim down (Water) / Fly down (Fly)
-- **Left Ctrl**: Sprint
-- **Enter / `/`**: Open **Chat & Commands** (`/help`, `/time set day|sunset|night`, `/fly [on|off]`, `/tp x y z`, `/clear`; Up/Down for history)
-- **T**: Cycle time of day (`DAY` → `SUNSET` → `NIGHT`) to test colored lights
-- **F1**: Toggle wireframe mode
-- **F2**: Toggle **Walk (Physics)** ↔ **Free Fly** mode
-- **F3**: Toggle mob AI path visualization
-- **G**: Toggle **World Gen Sliders** (drag sliders to adjust mountain height, ridges, warp, water, snow, overhangs, caves, and seed live)
-- **M**: Toggle **Top-Down Map** (scroll mouse wheel to zoom while open)
-- **Esc**: Close panel/chat/map / Release mouse / Quit
+- **Main Menu**: `PLAY` (Overworld with loading bar), `PREFAB` (Superflat Prefab Editor), `EXIT`
+- **1–5**: Tools (`1` Axe, `2` Pickaxe, `3` Shovel [`LMB` Dig/+Dirt, `RMB` Raise, `T` Flatten], `4` Chisel [`T` Size], `5` Storage Crate `BOX`)
+- **B**: Tap to toggle **Build Mode**, Hold (`>= 0.18s`) to open **Radial Build Wheel** (`Floor`/`Wall`/`Ramp`/`Roof` + `Wood`/`Stone`/`Dirt`); in Build Mode: `LMB` place (consumes materials), `RMB` exit, `Q` cycle material, `R` rotate, `Shift+X` demolish & refund material
+- **C**: Toggle **Resources Bag** (`Wood`, `Stone`, `Dirt`, `Copper Ore`, `Iron Ore`, `Food`)
+- **E**: Open targeted Storage Crate (3×3 UI) / Enter or exit Underground Mine layer
+- **V**: Toggle **Colony Roster & NPC Inspector** (Stats, 6-slot inventory, role cycle, Stockpile/Home deposit preference)
+- **W / A / S / D / Space / Left Shift / Left Ctrl**: Move, Jump/Swim/Fly, Crouch/Down, Sprint
+- **Enter / `/`**: Open Chat & Slash Commands (`/help`, `/time set day|sunset|night`, `/time speed <x>`, `/fly`, `/tp x y z`, `/spawn`, `/grow`, `/reload_textures`)
+- **T**: Toggle Shovel Dig/Flatten mode (slot `3`), cycle Chisel brush size (slot `4`), or cycle time of day (`DAY` → `SUNSET` → `NIGHT`)
+- **G**: Toggle World Gen Sliders (Overworld Play mode)
+- **M**: Toggle Top-Down Map with Colony territory, Stockpile, and NPC role markers (`Mouse Wheel` to zoom)
+- **F1 / F2 / F3 / F5**: Wireframe / Toggle Fly / Mob Paths / Reload foliage PNG textures
+- **F6 / F7 / F8** (Prefab Mode): Calculate & center bounds / Save `.prefab` / Return to Main Menu
+- **Esc**: Close UI panel / Release mouse / Cancel loading to Menu / Quit

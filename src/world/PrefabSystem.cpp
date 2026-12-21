@@ -88,6 +88,7 @@ bool buildAndCenterPrefab(
         }
         PrefabPieceRecord rec{};
         rec.key = key;
+        rec.material = p.material;
         rec.localCenter = p.worldCenter - bottomCenter;
         rec.yawRad = p.yawRad;
         rec.woodCost = p.woodCost;
@@ -112,7 +113,7 @@ bool savePrefabToFile(const std::filesystem::path& path, const PrefabData& prefa
         return false;
     }
 
-    out << "VOXEL_PREFAB_V1\n";
+    out << "VOXEL_PREFAB_V2\n";
     out << prefab.name << "\n";
     out << prefab.boundsMin.x << ' ' << prefab.boundsMin.y << ' ' << prefab.boundsMin.z << '\n';
     out << prefab.boundsMax.x << ' ' << prefab.boundsMax.y << ' ' << prefab.boundsMax.z << '\n';
@@ -121,6 +122,7 @@ bool savePrefabToFile(const std::filesystem::path& path, const PrefabData& prefa
     for (const PrefabPieceRecord& rec : prefab.pieces) {
         out << static_cast<int>(rec.key.type) << ' '
             << static_cast<int>(rec.key.rot) << ' '
+            << static_cast<int>(rec.material) << ' '
             << rec.key.gx << ' ' << rec.key.gy << ' ' << rec.key.gz << ' '
             << rec.localCenter.x << ' ' << rec.localCenter.y << ' ' << rec.localCenter.z << ' '
             << rec.yawRad << ' ' << rec.woodCost << ' '
@@ -146,13 +148,23 @@ std::optional<PrefabData> loadPrefabFromFile(const std::filesystem::path& path) 
     }
 
     std::string header;
-    if (!std::getline(in, header) || header != "VOXEL_PREFAB_V1") {
+    if (!std::getline(in, header)) {
+        return std::nullopt;
+    }
+    if (!header.empty() && header.back() == '\r') {
+        header.pop_back();
+    }
+    const bool isV2 = (header == "VOXEL_PREFAB_V2");
+    if (!isV2 && header != "VOXEL_PREFAB_V1") {
         return std::nullopt;
     }
 
     PrefabData prefab{};
     if (!std::getline(in, prefab.name)) {
         return std::nullopt;
+    }
+    if (!prefab.name.empty() && prefab.name.back() == '\r') {
+        prefab.name.pop_back();
     }
     if (!(in >> prefab.boundsMin.x >> prefab.boundsMin.y >> prefab.boundsMin.z)) {
         return std::nullopt;
@@ -170,8 +182,14 @@ std::optional<PrefabData> loadPrefabFromFile(const std::filesystem::path& path) 
         PrefabPieceRecord rec{};
         int typeInt = 0;
         int rotInt = 0;
-        if (!(in >> typeInt >> rotInt
-                 >> rec.key.gx >> rec.key.gy >> rec.key.gz
+        int matInt = 0;
+        if (!(in >> typeInt >> rotInt)) {
+            return std::nullopt;
+        }
+        if (isV2 && !(in >> matInt)) {
+            return std::nullopt;
+        }
+        if (!(in >> rec.key.gx >> rec.key.gy >> rec.key.gz
                  >> rec.localCenter.x >> rec.localCenter.y >> rec.localCenter.z
                  >> rec.yawRad >> rec.woodCost
                  >> rec.volume.sizeX >> rec.volume.sizeY >> rec.volume.sizeZ
@@ -181,6 +199,7 @@ std::optional<PrefabData> loadPrefabFromFile(const std::filesystem::path& path) 
         }
         rec.key.type = static_cast<BuildPieceType>(std::clamp(typeInt, 0, 3));
         rec.key.rot = static_cast<u8>(rotInt & 3);
+        rec.material = static_cast<BuildMaterial>(std::clamp(matInt, 0, 2));
 
         if (rec.volume.sizeX <= 0 || rec.volume.sizeY <= 0 || rec.volume.sizeZ <= 0 ||
             rec.volume.sizeX > 128 || rec.volume.sizeY > 128 || rec.volume.sizeZ > 128) {

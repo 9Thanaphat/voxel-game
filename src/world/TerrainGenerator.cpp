@@ -178,6 +178,12 @@ TerrainGenerator::TerrainGenerator(const TerrainConfig& config)
 }
 
 SurfaceSample TerrainGenerator::sampleSurface(f32 wx, f32 wz) const noexcept {
+    if (config_.preset == TerrainPreset::Superflat) {
+        (void)wx;
+        (void)wz;
+        return SurfaceSample{config_.flatHeight, 0.5f, 0.0f, 0.0f, BiomeId::Plains};
+    }
+
     f32 warpedX = wx;
     f32 warpedZ = wz;
     if (config_.warpAmp > 0.01f) {
@@ -325,6 +331,33 @@ std::shared_ptr<const ColumnMeta> TerrainGenerator::generateColumn(ColumnCoord c
         meta->skirtMinY = 0;
         meta->shellMinChunkY = 0;
         meta->shellMaxChunkY = 2;
+        return meta;
+    }
+
+    if (config_.preset == TerrainPreset::Superflat) {
+        const auto flatH = static_cast<i16>(std::floor(config_.flatHeight));
+        const f32 fracH = config_.flatHeight - std::floor(config_.flatHeight);
+        const auto subStep = static_cast<u8>(
+            std::clamp(static_cast<i32>(std::floor(fracH * 4.0f)), 0, 3));
+        meta->surfaceHeight.fill(flatH);
+        meta->localMinHeight.fill(flatH);
+        meta->slope.fill(0.0f);
+        meta->overhangStrength.fill(0.0f);
+        meta->temperature.fill(0.0f);
+        meta->biome.fill(BiomeId::Plains);
+        meta->halfStep.fill(subStep);
+        meta->minSurfaceHeight = flatH;
+        meta->maxSurfaceHeight = flatH;
+        meta->maxPossibleSolidY = flatH;
+        meta->skirtMinY = flatH;
+
+        const i32 crust = std::max(config_.crustDepth, 2);
+        const i32 minNeededY = std::min<i32>(static_cast<i32>(flatH), config_.waterLevel) - crust;
+        const i32 maxNeededY = std::max<i32>(static_cast<i32>(flatH), config_.waterLevel);
+        meta->shellMinChunkY = static_cast<i16>(
+            std::clamp(floorDivChunk(minNeededY), config_.minChunkY, config_.maxChunkY));
+        meta->shellMaxChunkY = static_cast<i16>(
+            std::clamp(floorDivChunk(maxNeededY), config_.minChunkY, config_.maxChunkY));
         return meta;
     }
 

@@ -1102,6 +1102,11 @@ void World::ensureRiverRegionLoaded(
         return;
     }
 
+    if (generator_->config().preset == TerrainPreset::Superflat) {
+        riverRegions_.emplace(region, RiverRegionSlot{});
+        return;
+    }
+
     // Rivers are now simulated physically by the Cities: Skylines Virtual-Pipe Shallow-Water Solver
     // (no static floating ribbon mesh) so digging next to any river makes real water pour into your trench!
     RiverRegionSlot slot{};
@@ -1661,6 +1666,66 @@ WorldStats World::update(
         }
     }
     return stats;
+}
+
+WorldLoadProgress World::loadProgress(const glm::vec3& centerPos) const noexcept {
+    const ChunkCoord center = worldToChunkCoord(centerPos.x, centerPos.y, centerPos.z);
+    const u32 total = static_cast<u32>(columnOffsets_.size());
+    if (total == 0U) {
+        return WorldLoadProgress{0U, 0U, 1.0f, true};
+    }
+
+    u32 completed = 0U;
+    f32 accum = 0.0f;
+
+    if (isHeightmapMode()) {
+        for (const ColumnCoord& offset : columnOffsets_) {
+            const ColumnCoord col{center.x + offset.x, center.z + offset.z};
+            const bool hasMeta = columns_.contains(col);
+            const auto hmIt = heightmapSlots_.find(col);
+            const bool hasData = (hmIt != heightmapSlots_.end() && hmIt->second.data != nullptr);
+            const bool hasMesh =
+                hasData && (hmIt->second.entity != entt::null) && !hmIt->second.meshDirty;
+
+            accum += (hasMeta ? 0.25f : 0.0f) + (hasData ? 0.35f : 0.0f) + (hasMesh ? 0.40f : 0.0f);
+            if (hasMesh) {
+                ++completed;
+            }
+        }
+    } else {
+        for (const ColumnCoord& offset : columnOffsets_) {
+            const ColumnCoord col{center.x + offset.x, center.z + offset.z};
+            const auto colIt = columns_.find(col);
+            if (colIt == columns_.end()) {
+                continue;
+            }
+
+            const ColumnMeta& meta = *colIt->second;
+            u32 chunkCount = 0U;
+            u32 chunkReady = 0U;
+            for (i32 cy = meta.shellMinChunkY; cy <= meta.shellMaxChunkY; ++cy) {
+                ++chunkCount;
+                const auto slIt = slots_.find(ChunkCoord{col.x, cy, col.z});
+                if (slIt != slots_.end() && slIt->second.data != nullptr &&
+                    !slIt->second.meshDirty && !slIt->second.meshInFlight) {
+                    ++chunkReady;
+                }
+            }
+
+            if (chunkCount == 0U || chunkReady == chunkCount) {
+                ++completed;
+                accum += 1.0f;
+            } else {
+                accum += 0.25f + 0.75f * (static_cast<f32>(chunkReady) / static_cast<f32>(chunkCount));
+            }
+        }
+    }
+
+    const bool ready = (completed == total);
+    const f32 frac = ready
+        ? 1.0f
+        : std::clamp(accum / static_cast<f32>(total), 0.0f, 0.999f);
+    return WorldLoadProgress{completed, total, frac, ready};
 }
 
 } // namespace voxel

@@ -217,4 +217,9 @@ struct FallingBuildChunk {
     BuildPieceGpuMesh mesh{};
 };
 
+/// Tag linking a physical NPC capsule entity to its canonical NpcRecord in ColonyManager.
+struct ColonistTag {
+    u32 npcId = 0U;
+};
+
 } // namespace voxel

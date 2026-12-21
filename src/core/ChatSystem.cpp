@@ -171,6 +171,7 @@ void ChatSystem::executeLine(
         addMessage("--- Available Commands ---", kColorInfo, nowSec);
         addMessage("/help                   - Show this help", kColorInfo, nowSec);
         addMessage("/time set <day|sunset|night> - Change time", kColorInfo, nowSec);
+        addMessage("/time speed <mult>       - Set day/night speed", kColorInfo, nowSec);
         addMessage("/fly [on|off]           - Toggle fly mode", kColorInfo, nowSec);
         addMessage("/tp <x> <y> <z>         - Teleport player", kColorInfo, nowSec);
         addMessage("/spawn [count]          - Spawn wandering cubes", kColorInfo, nowSec);
@@ -186,6 +187,20 @@ void ChatSystem::executeLine(
     }
 
     if (cmd == "time") {
+        if (tokens.size() == 3 && toLowerAscii(tokens[1]) == "speed") {
+            f32 speed = 1.0f;
+            if (!parseFloatStrict(tokens[2], speed) || speed < 0.0f || speed > 120.0f) {
+                addMessage("Usage: /time speed <0..120>", kColorError, nowSec);
+                return;
+            }
+            if (callbacks.setTimeSpeed) {
+                callbacks.setTimeSpeed(speed);
+            }
+            char buf[64]{};
+            std::snprintf(buf, sizeof(buf), "Time speed set to %.2fx", static_cast<f64>(speed));
+            addMessage(buf, kColorSuccess, nowSec);
+            return;
+        }
         std::string arg;
         if (tokens.size() == 3 && toLowerAscii(tokens[1]) == "set") {
             arg = toLowerAscii(tokens[2]);

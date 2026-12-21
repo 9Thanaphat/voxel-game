@@ -160,9 +160,13 @@ WorldGenUiAction WorldGenUi::onMouseDown(f32 mx, f32 my, i32 vw, i32 vh) {
     }
 
     if (layout.resetButtonRect.contains(mx, my)) {
+        const TerrainPreset savedPreset = draft_.preset;
+        const f32 savedFlatHeight = draft_.flatHeight;
         const i32 savedMinY = draft_.minChunkY;
         const i32 savedMaxY = draft_.maxChunkY;
         draft_ = TerrainConfig{};
+        draft_.preset = savedPreset;
+        draft_.flatHeight = savedFlatHeight;
         draft_.minChunkY = savedMinY;
         draft_.maxChunkY = savedMaxY;
         return WorldGenUiAction::Regenerate;

@@ -70,4 +70,34 @@ void MainMenuUi::onMouseMove(f32 mx, f32 my, i32 vw, i32 vh) noexcept {
     }
 }
 
+LoadingBarLayout computeLoadingBarLayout(i32 vw, i32 vh, f32 progress) noexcept {
+    LoadingBarLayout layout{};
+    const f32 fw = static_cast<f32>(std::max(vw, 1));
+    const f32 fh = static_cast<f32>(std::max(vh, 1));
+
+    constexpr f32 kPanelW = 460.0f;
+    constexpr f32 kPanelH = 154.0f;
+    constexpr f32 kTrackW = 396.0f;
+    constexpr f32 kTrackH = 20.0f;
+
+    const f32 px = std::floor((fw - kPanelW) * 0.5f);
+    const f32 py = std::floor((fh - kPanelH) * 0.5f);
+    layout.panelRect = UiRect{px, py, kPanelW, kPanelH};
+
+    const f32 tx = std::floor(px + (kPanelW - kTrackW) * 0.5f);
+    const f32 ty = py + 84.0f;
+    layout.trackRect = UiRect{tx, ty, kTrackW, kTrackH};
+
+    const f32 clamped = std::clamp(progress, 0.0f, 1.0f);
+    constexpr f32 kInnerPad = 2.0f;
+    const f32 maxFillW = std::max(0.0f, kTrackW - kInnerPad * 2.0f);
+    layout.fillRect = UiRect{
+        tx + kInnerPad,
+        ty + kInnerPad,
+        std::floor(maxFillW * clamped),
+        std::max(0.0f, kTrackH - kInnerPad * 2.0f),
+    };
+    return layout;
+}
+
 } // namespace voxel

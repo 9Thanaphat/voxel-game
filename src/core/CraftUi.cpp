@@ -1,6 +1,7 @@
 #include "core/CraftUi.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace voxel {
 
@@ -95,6 +96,23 @@ void CraftUi::onMouseMove(
             break;
         }
     }
+}
+
+UiRect CraftUi::computeResourcesCloseRect(i32 vw, i32 vh) noexcept {
+    constexpr f32 kPanelW = 340.0f;
+    constexpr f32 kPanelH = 266.0f;
+    const f32 px = std::floor((static_cast<f32>(std::max(vw, 1)) - kPanelW) * 0.5f);
+    const f32 py = std::floor((static_cast<f32>(std::max(vh, 1)) - kPanelH) * 0.5f);
+    return UiRect{px + kPanelW - 36.0f, py + 12.0f, 24.0f, 22.0f};
+}
+
+bool CraftUi::onResourcesCloseDown(f32 mx, f32 my, i32 vw, i32 vh) const noexcept {
+    return open_ && computeResourcesCloseRect(vw, vh).contains(mx, my);
+}
+
+void CraftUi::onResourcesMouseMove(f32 mx, f32 my, i32 vw, i32 vh) noexcept {
+    hoveredRecipe_ = -1;
+    hoveredClose_ = open_ && computeResourcesCloseRect(vw, vh).contains(mx, my);
 }
 
 } // namespace voxel

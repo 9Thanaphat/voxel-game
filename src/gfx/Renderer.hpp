@@ -1,15 +1,20 @@
 #pragma once
 
+#include "core/BuildWheelUi.hpp"
 #include "core/ChatSystem.hpp"
+#include "core/ColonyUi.hpp"
 #include "core/CraftUi.hpp"
 #include "core/MainMenuUi.hpp"
+#include "core/StorageUi.hpp"
 #include "core/WorldGenUi.hpp"
 #include "ecs/Components.hpp"
 #include "gfx/GlHandle.hpp"
 #include "gfx/TextureLoader.hpp"
 #include "world/ChunkMesher.hpp"
+#include "world/ColonySystem.hpp"
 #include "world/HeightmapMesher.hpp"
 #include "world/RiverSystem.hpp"
+#include "world/ToolSystem.hpp"
 
 #include <entt/entt.hpp>
 #include <glm/vec3.hpp>
@@ -49,10 +54,13 @@ struct BuildGhostOverlay {
 };
 
 struct HotbarHudState {
-    std::array<i32, 4> buildCounts{};
-    i32 woodCount = 0;
+    PlayerMaterials materials{};
     bool isHeightmap = false;
-    i32 chiselSizeIndex = 1; // 0..3 -> 1x, 2x, 3x, 4x
+    bool buildMode = false;
+    bool shovelFlattenMode = false;
+    i32 chiselSizeIndex = 2; // 0..3 -> 1x, 2x, 3x, 4x
+    BuildPieceType buildType = BuildPieceType::Floor;
+    BuildMaterial buildMaterial = BuildMaterial::Wood;
 };
 
 struct PrefabBoundsOverlay {
@@ -108,7 +116,15 @@ public:
         const HotbarHudState* hotbarHud = nullptr,
         const MainMenuUi* mainMenuUi = nullptr,
         std::optional<PrefabBoundsOverlay> prefabBounds = std::nullopt,
-        bool prefabEditorMode = false) const;
+        bool prefabEditorMode = false,
+        bool renderWorldScene = true,
+        const LoadingOverlayState* loadingOverlay = nullptr,
+        const ColonyManager* colony = nullptr,
+        const ColonyUi* colonyUi = nullptr,
+        const StorageUi* storageUi = nullptr,
+        std::optional<u32> targetedCrateId = std::nullopt,
+        const char* clockText = nullptr,
+        const BuildWheelUi* buildWheelUi = nullptr) const;
 
 private:
     struct WaterDraw {
@@ -207,6 +223,9 @@ private:
     GLint locEntityShadowsEnabled_ = -1;
     gl::VertexArray cubeVao_;
     gl::Buffer cubeVbo_;
+    gl::VertexArray capsuleVao_;
+    gl::Buffer capsuleVbo_;
+    u32 capsuleVertCount_ = 0;
     gl::VertexArray pathVao_;
     gl::Buffer pathVbo_;
 

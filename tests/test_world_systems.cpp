@@ -1,11 +1,18 @@
+#include "core/BuildWheelUi.hpp"
 #include "core/ChatSystem.hpp"
+#include "core/ColonyUi.hpp"
 #include "core/CraftUi.hpp"
 #include "core/MainMenuUi.hpp"
+#include "core/StorageUi.hpp"
 #include "core/Types.hpp"
 #include "core/WorldGenUi.hpp"
 #include "gfx/Frustum.hpp"
 #include "world/BuildSystem.hpp"
+#include "world/ColonySystem.hpp"
+#include "world/DayNightCycle.hpp"
 #include "world/PrefabSystem.hpp"
+#include "world/StorageSystem.hpp"
+#include "world/ToolSystem.hpp"
 #include "world/Chunk.hpp"
 #include "world/ChunkMesher.hpp"
 #include "world/ChunkWorkerPool.hpp"
@@ -1762,6 +1769,7 @@ void testPrefabCalCenterSaveLoad() {
     std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> pieces;
     BuildPieceData floor{};
     floor.key = BuildCellKey{3, 2, -4, BuildPieceType::Floor, 0};
+    floor.material = BuildMaterial::Stone;
     floor.worldCenter = buildPieceWorldCenter(floor.key);
     floor.yawRad = buildPieceYawRad(floor.key);
     floor.woodCost = 2;
@@ -1770,6 +1778,7 @@ void testPrefabCalCenterSaveLoad() {
 
     BuildPieceData wall{};
     wall.key = BuildCellKey{3, 2, -4, BuildPieceType::Wall, 0};
+    wall.material = BuildMaterial::Dirt;
     wall.worldCenter = buildPieceWorldCenter(wall.key);
     wall.yawRad = buildPieceYawRad(wall.key);
     wall.woodCost = 2;
@@ -1795,9 +1804,203 @@ void testPrefabCalCenterSaveLoad() {
         CHECK(loaded->pieces.size() == 2U);
         CHECK(std::abs(loaded->size().x - prefab.size().x) < 1e-3f);
         CHECK(loaded->pieces[0].volume.solidCount == prefab.pieces[0].volume.solidCount);
+        bool sawStoneFloor = false;
+        bool sawDirtWall = false;
+        for (const PrefabPieceRecord& rec : loaded->pieces) {
+            if (rec.key.type == BuildPieceType::Floor && rec.material == BuildMaterial::Stone) {
+                sawStoneFloor = true;
+            }
+            if (rec.key.type == BuildPieceType::Wall && rec.material == BuildMaterial::Dirt) {
+                sawDirtWall = true;
+            }
+        }
+        CHECK(sawStoneFloor);
+        CHECK(sawDirtWall);
     }
     std::error_code ec;
     std::filesystem::remove(tmpPath, ec);
+}
+
+void testLoadingBarAndSuperflatTerrain() {
+    using namespace voxel;
+
+    const LoadingBarLayout emptyBar = computeLoadingBarLayout(1280, 720, -0.5f);
+    const LoadingBarLayout halfBar = computeLoadingBarLayout(1280, 720, 0.5f);
+    const LoadingBarLayout fullBar = computeLoadingBarLayout(1280, 720, 1.5f);
+    CHECK(emptyBar.panelRect.w > emptyBar.trackRect.w);
+    CHECK(emptyBar.fillRect.w == 0.0f);
+    CHECK(halfBar.fillRect.w > 0.0f && halfBar.fillRect.w < fullBar.fillRect.w);
+    CHECK(fullBar.fillRect.w > 380.0f && fullBar.fillRect.w <= fullBar.trackRect.w);
+
+    TerrainConfig flatCfg{};
+    flatCfg.preset = TerrainPreset::Superflat;
+    flatCfg.flatHeight = 15.0f;
+    flatCfg.waterLevel = 4;
+    TerrainGenerator flatGen(flatCfg);
+
+    const SurfaceSample sA = flatGen.sampleSurface(-256.5f, 412.25f);
+    const SurfaceSample sB = flatGen.sampleSurface(819.75f, -120.5f);
+    CHECK(sA.baseHeight == 15.0f);
+    CHECK(sB.baseHeight == 15.0f);
+    CHECK(sA.biome == BiomeId::Plains);
+    CHECK(sB.overhangStrength == 0.0f);
+
+    const auto colMeta = flatGen.generateColumn(ColumnCoord{3, -2});
+    CHECK(colMeta->minSurfaceHeight == 15);
+    CHECK(colMeta->maxSurfaceHeight == 15);
+    CHECK(colMeta->slopeAt(8, 8) == 0.0f);
+
+    const auto hm = generateHeightmapChunk(flatGen, ColumnCoord{-1, 2});
+    CHECK(hm->minHeight() == 16.0f);
+    CHECK(hm->maxHeight() == 16.0f);
+    CHECK(hm->sampleLocalTriangleHeight(4.3f, 9.7f) == 16.0f);
+}
+
+void testDayNightStorageAndColonySystems() {
+    using namespace voxel;
+
+    // 1. Day/Night Cycle
+    DayNightState clock{};
+    clock.dayLengthSec = 100.0f;
+    clock.setHour(23.0f);
+    CHECK(clock.isNight());
+    CHECK(clock.sunIntensity() < 0.25f);
+    clock.advance(20.0f); // +4.8 hours -> Day 2, ~03:48
+    CHECK(clock.dayNumber == 2U);
+    clock.setHour(12.0f);
+    CHECK(!clock.isNight());
+    CHECK(clock.sunIntensity() > 0.9f);
+    char clkBuf[32]{};
+    clock.formatClock(clkBuf, sizeof(clkBuf));
+    CHECK(std::string(clkBuf).find("DAY 2") == 0U);
+
+    // 2. 9-Slot Storage Crate
+    StorageCrate crate{};
+    crate.maxStackPerSlot = 10;
+    crate.worldPos = glm::vec3{5.0f, 16.0f, 5.0f};
+    CHECK(crate.isEmpty());
+    CHECK(crate.addItem(ResourceId::Wood, 25) == 25);
+    CHECK(crate.totalCount() == 25);
+    CHECK(crate.removeFromSlot(0U, 4) == 4);
+    CHECK(crate.totalCount() == 21);
+    CHECK(crate.addItem(ResourceId::Wood, 200) == 69); // 9 * 10 - 21 = 69 remaining capacity
+    CHECK(crate.isFull());
+    const auto hit = raycastStorageCrates(
+        glm::vec3{5.0f, 16.4f, 0.0f},
+        glm::vec3{0.0f, 0.0f, 1.0f},
+        10.0f,
+        {crate});
+    CHECK(hit.has_value() && hit->crateId == crate.crateId);
+
+    // 3. Colony Manager, Stats, Tree Reservation, Territory & Tier 2 Abstract Sim
+    ColonyManager colony;
+    colony.initializeVillage(glm::vec3{0.0f, 16.0f, 0.0f}, 28.0f, 1337);
+    CHECK(colony.initialized());
+    CHECK(colony.npcs().size() == 5U);
+    CHECK(colony.crates().size() == 6U); // 1 stockpile + 5 home crates
+    CHECK(colony.territory().contains(glm::vec3{10.0f, 16.0f, 10.0f}));
+    CHECK(!colony.territory().contains(glm::vec3{40.0f, 16.0f, 0.0f}));
+
+    // Verify 2 Lumberjacks never reserve the same tree
+    std::vector<TreeCandidate> trees = {
+        {101ULL, glm::vec3{5.0f, 16.0f, 5.0f}},
+        {102ULL, glm::vec3{9.0f, 16.0f, 5.0f}},
+    };
+    ColonyTask t1{}, t2{};
+    CHECK(colony.tryReserveTree(1U, glm::vec3{0.0f, 16.0f, 0.0f}, trees, t1));
+    CHECK(colony.tryReserveTree(2U, glm::vec3{0.0f, 16.0f, 0.0f}, trees, t2));
+    CHECK(t1.targetEntityKey != t2.targetEntityKey);
+
+    // Tier 2 Abstract Simulation during day produces Wood without physics
+    const i32 woodBefore = colony.totalResourceCount(ResourceId::Wood);
+    for (int i = 0; i < 40; ++i) {
+        colony.stepAbstractBackground(1.0f, false);
+    }
+    const NpcRecord* lj = colony.findNpc(1U);
+    CHECK(lj != nullptr);
+    const i32 woodAfter = colony.totalResourceCount(ResourceId::Wood) + (lj ? lj->inventory.totalCount() : 0);
+    CHECK(woodAfter > woodBefore);
+
+    // Night rests NPCs and recovers stamina
+    colony.stepAbstractBackground(2.0f, true);
+    CHECK(colony.findNpc(1U)->state == NpcAiState::Resting);
+
+    // 4. ColonyUi & StorageUi pure-CPU layout / hit-testing
+    ColonyUi cUi;
+    cUi.setOpen(true);
+    const ColonyPanelLayout cLayout = cUi.computeLayout(1280, 720, colony.npcs().size());
+    CHECK(cUi.onMouseDown(
+              cLayout.cycleRoleRect.x + 8.0f,
+              cLayout.cycleRoleRect.y + 8.0f,
+              1280, 720, colony).kind == ColonyUiActionKind::CycleRole);
+
+    StorageUi sUi;
+    sUi.open(colony.stockpileCrateId());
+    const StoragePanelLayout sLayout = sUi.computeLayout(1280, 720);
+    const StorageUiAction takeAct = sUi.onMouseDown(
+        sLayout.slotRects[4].x + 10.0f,
+        sLayout.slotRects[4].y + 10.0f,
+        1280, 720);
+    CHECK(takeAct.kind == StorageUiActionKind::TakeSlot && takeAct.slotIndex == 4U);
+
+    const StorageUiAction depStone = sUi.onMouseDown(
+        sLayout.depositResourceRects[1].x + 8.0f,
+        sLayout.depositResourceRects[1].y + 8.0f,
+        1280, 720);
+    CHECK(depStone.kind == StorageUiActionKind::DepositResource && depStone.resource == ResourceId::Stone);
+
+    const StorageUiAction depAll = sUi.onMouseDown(
+        sLayout.depositAllRect.x + 12.0f,
+        sLayout.depositAllRect.y + 8.0f,
+        1280, 720);
+    CHECK(depAll.kind == StorageUiActionKind::DepositAll);
+    sUi.onMouseMove(sLayout.depositAllRect.x + 12.0f, sLayout.depositAllRect.y + 8.0f, 1280, 720);
+    CHECK(sUi.hoveredDepositAll());
+}
+
+void testBuildWheelAndToolMaterials() {
+    using namespace voxel;
+
+    PlayerMaterials mats{};
+    mats.add(ResourceId::Wood, 5);
+    mats.add(ResourceId::Stone, 3);
+    mats.add(ResourceId::Dirt, 4);
+    CHECK(mats.has(ResourceId::Wood, 5));
+    CHECK(!mats.consume(ResourceId::Stone, 4)); // Insufficient -> unchanged
+    CHECK(mats.get(ResourceId::Stone) == 3);
+    CHECK(mats.consume(ResourceId::Stone, 2));
+    CHECK(mats.get(ResourceId::Stone) == 1);
+
+    CHECK(blockToResource(BlockId::Stone) == ResourceId::Stone);
+    CHECK(blockToResource(BlockId::DeepStone) == ResourceId::Stone);
+    CHECK(blockToResource(BlockId::Dirt) == ResourceId::Dirt);
+    CHECK(blockToResource(BlockId::Grass) == ResourceId::Dirt);
+    CHECK(blockToResource(BlockId::OreIron) == ResourceId::IronOre);
+    CHECK(toolTreeDamage(ToolType::Axe) > toolTreeDamage(ToolType::Pickaxe));
+    CHECK(buildMaterialToResource(BuildMaterial::Dirt) == ResourceId::Dirt);
+
+    BuildWheelUi wheel;
+    wheel.open(BuildPieceType::Floor, BuildMaterial::Wood);
+    const BuildWheelLayout wl = wheel.computeLayout(1280, 720);
+    wheel.onMouseMove(wl.centerX + 100.0f, wl.centerY, 1280, 720);
+    CHECK(wheel.selectedType() == BuildPieceType::Wall);
+    wheel.onMouseMove(wl.centerX, wl.centerY + 90.0f, 1280, 720);
+    CHECK(wheel.selectedType() == BuildPieceType::Ramp);
+    wheel.onMouseMove(wl.centerX - 100.0f, wl.centerY, 1280, 720);
+    CHECK(wheel.selectedType() == BuildPieceType::Roof);
+    wheel.onMouseMove(wl.materialRects[1].x + 10.0f, wl.materialRects[1].y + 10.0f, 1280, 720);
+    CHECK(wheel.selectedMaterial() == BuildMaterial::Stone);
+    wheel.cycleMaterial(1);
+    CHECK(wheel.selectedMaterial() == BuildMaterial::Dirt);
+
+    CraftUi bagUi;
+    bagUi.setOpen(true);
+    const UiRect bagClose = CraftUi::computeResourcesCloseRect(1280, 720);
+    bagUi.onResourcesMouseMove(bagClose.x + 4.0f, bagClose.y + 4.0f, 1280, 720);
+    CHECK(bagUi.hoveredClose());
+    CHECK(bagUi.onResourcesCloseDown(bagClose.x + 4.0f, bagClose.y + 4.0f, 1280, 720));
+    bagUi.onResourcesMouseMove(10.0f, 10.0f, 1280, 720);
+    CHECK(!bagUi.hoveredClose());
 }
 
 } // namespace
@@ -1830,6 +2033,9 @@ int main() {
     testFortniteBuildSystem();
     testMainMenuUi();
     testPrefabCalCenterSaveLoad();
+    testLoadingBarAndSuperflatTerrain();
+    testDayNightStorageAndColonySystems();
+    testBuildWheelAndToolMaterials();
 
     if (gFailures > 0) {
         std::fprintf(stderr, "Tests FAILED: %d assertion(s) failed.\n", gFailures);

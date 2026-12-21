@@ -68,6 +68,11 @@ public:
         i32 woodCount,
         const std::array<i32, 4>& ownedCounts);
 
+    /// Layout & hit-testing for the compact Resources Bag view ([C]).
+    [[nodiscard]] static UiRect computeResourcesCloseRect(i32 vw, i32 vh) noexcept;
+    [[nodiscard]] bool onResourcesCloseDown(f32 mx, f32 my, i32 vw, i32 vh) const noexcept;
+    void onResourcesMouseMove(f32 mx, f32 my, i32 vw, i32 vh) noexcept;
+
 private:
     bool open_ = false;
     int hoveredRecipe_ = -1;

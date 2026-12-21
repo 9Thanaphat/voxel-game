@@ -44,6 +44,13 @@ struct WorldStats {
     u32 cachedColumns = 0;
 };
 
+struct WorldLoadProgress {
+    u32 completedColumns = 0;
+    u32 totalColumns = 0;
+    f32 progress = 0.0f; // Normalized [0..1]
+    bool ready = false;
+};
+
 struct TopBlockSample {
     BlockId block = BlockId::Air;
     i32 y = 0;
@@ -67,6 +74,9 @@ public:
         entt::registry& registry,
         Renderer& renderer,
         const glm::vec3& cameraForward = glm::vec3{0.0f});
+
+    /// Measures streaming readiness & normalized loading progress across columnOffsets_ around centerPos.
+    [[nodiscard]] WorldLoadProgress loadProgress(const glm::vec3& centerPos) const noexcept;
 
     /// Returns the block at world integer coordinates (Air if chunk not yet loaded).
     [[nodiscard]] BlockId getBlock(i32 wx, i32 wy, i32 wz) const noexcept;

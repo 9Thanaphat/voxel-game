@@ -439,7 +439,25 @@ void appendEntityQuad(
     return out;
 }
 
-[[nodiscard]] glm::vec3 buildPieceColor(BuildPieceType type) noexcept {
+[[nodiscard]] glm::vec3 buildPieceColor(BuildPieceType type, BuildMaterial material = BuildMaterial::Wood) noexcept {
+    if (material == BuildMaterial::Stone) {
+        switch (type) {
+            case BuildPieceType::Floor: return {0.57f, 0.58f, 0.60f};
+            case BuildPieceType::Wall:  return {0.49f, 0.51f, 0.54f};
+            case BuildPieceType::Ramp:  return {0.54f, 0.55f, 0.58f};
+            case BuildPieceType::Roof:  return {0.44f, 0.46f, 0.49f};
+        }
+        return {0.52f, 0.53f, 0.56f};
+    }
+    if (material == BuildMaterial::Dirt) {
+        switch (type) {
+            case BuildPieceType::Floor: return {0.48f, 0.34f, 0.21f};
+            case BuildPieceType::Wall:  return {0.42f, 0.29f, 0.18f};
+            case BuildPieceType::Ramp:  return {0.52f, 0.37f, 0.23f};
+            case BuildPieceType::Roof:  return {0.38f, 0.26f, 0.16f};
+        }
+        return {0.45f, 0.32f, 0.20f};
+    }
     switch (type) {
         case BuildPieceType::Floor: return {0.66f, 0.46f, 0.27f};
         case BuildPieceType::Wall:  return {0.58f, 0.39f, 0.22f};
@@ -1002,6 +1020,78 @@ Renderer::Renderer(
     uploadOverlayMesh(crosshairVao_, crosshairVbo_, kCrosshairTris.data(), kCrosshairTris.size());
     uploadOverlayMesh(arrowVao_, arrowVbo_, kArrowTris.data(), kArrowTris.size());
     uploadMapQuadMesh(mapQuadVao_, mapQuadVbo_);
+    // Upload procedural 3D Capsule mesh (height=1.0, radius=0.32, bottom at y=0) for NPC colonists.
+    auto buildCapsuleVerts = [](i32 slices, i32 rings) -> std::vector<EntityVertex> {
+        constexpr f32 kRadius = 0.32f;
+        constexpr f32 kCylHalf = 0.18f;
+        constexpr f32 kCenterY = 0.50f;
+        constexpr f32 kPi = 3.14159265359f;
+        constexpr f32 kTwoPi = 6.28318530718f;
+
+        auto makeSpherePt = [](f32 phi, f32 theta, f32 centerY) noexcept -> EntityVertex {
+            const f32 nx = std::sin(phi) * std::cos(theta);
+            const f32 ny = std::cos(phi);
+            const f32 nz = std::sin(phi) * std::sin(theta);
+            return EntityVertex{
+                glm::vec3{nx * kRadius, centerY + ny * kRadius, nz * kRadius},
+                glm::vec3{nx, ny, nz},
+            };
+        };
+
+        std::vector<EntityVertex> verts;
+        verts.reserve(static_cast<std::size_t>(slices * (rings * 2 + 1) * 6));
+
+        // Upper hemisphere (phi: 0 .. pi/2)
+        const f32 topCenter = kCenterY + kCylHalf;
+        for (i32 r = 0; r < rings; ++r) {
+            const f32 phi0 = (0.5f * kPi) * static_cast<f32>(r) / static_cast<f32>(rings);
+            const f32 phi1 = (0.5f * kPi) * static_cast<f32>(r + 1) / static_cast<f32>(rings);
+            for (i32 s = 0; s < slices; ++s) {
+                const f32 t0 = kTwoPi * static_cast<f32>(s) / static_cast<f32>(slices);
+                const f32 t1 = kTwoPi * static_cast<f32>(s + 1) / static_cast<f32>(slices);
+                const EntityVertex a = makeSpherePt(phi0, t0, topCenter);
+                const EntityVertex b = makeSpherePt(phi0, t1, topCenter);
+                const EntityVertex c = makeSpherePt(phi1, t1, topCenter);
+                const EntityVertex d = makeSpherePt(phi1, t0, topCenter);
+                verts.push_back(a); verts.push_back(b); verts.push_back(c);
+                verts.push_back(c); verts.push_back(d); verts.push_back(a);
+            }
+        }
+
+        // Cylinder body
+        const f32 botCenter = kCenterY - kCylHalf;
+        for (i32 s = 0; s < slices; ++s) {
+            const f32 t0 = kTwoPi * static_cast<f32>(s) / static_cast<f32>(slices);
+            const f32 t1 = kTwoPi * static_cast<f32>(s + 1) / static_cast<f32>(slices);
+            const glm::vec3 n0{std::cos(t0), 0.0f, std::sin(t0)};
+            const glm::vec3 n1{std::cos(t1), 0.0f, std::sin(t1)};
+            const EntityVertex a{glm::vec3{n0.x * kRadius, topCenter, n0.z * kRadius}, n0};
+            const EntityVertex b{glm::vec3{n1.x * kRadius, topCenter, n1.z * kRadius}, n1};
+            const EntityVertex c{glm::vec3{n1.x * kRadius, botCenter, n1.z * kRadius}, n1};
+            const EntityVertex d{glm::vec3{n0.x * kRadius, botCenter, n0.z * kRadius}, n0};
+            verts.push_back(a); verts.push_back(b); verts.push_back(c);
+            verts.push_back(c); verts.push_back(d); verts.push_back(a);
+        }
+
+        // Lower hemisphere (phi: pi/2 .. pi)
+        for (i32 r = 0; r < rings; ++r) {
+            const f32 phi0 = 0.5f * kPi + (0.5f * kPi) * static_cast<f32>(r) / static_cast<f32>(rings);
+            const f32 phi1 = 0.5f * kPi + (0.5f * kPi) * static_cast<f32>(r + 1) / static_cast<f32>(rings);
+            for (i32 s = 0; s < slices; ++s) {
+                const f32 t0 = kTwoPi * static_cast<f32>(s) / static_cast<f32>(slices);
+                const f32 t1 = kTwoPi * static_cast<f32>(s + 1) / static_cast<f32>(slices);
+                const EntityVertex a = makeSpherePt(phi0, t0, botCenter);
+                const EntityVertex b = makeSpherePt(phi0, t1, botCenter);
+                const EntityVertex c = makeSpherePt(phi1, t1, botCenter);
+                const EntityVertex d = makeSpherePt(phi1, t0, botCenter);
+                verts.push_back(a); verts.push_back(b); verts.push_back(c);
+                verts.push_back(c); verts.push_back(d); verts.push_back(a);
+            }
+        }
+        return verts;
+    };
+
+    uploadEntityVertList(capsuleVao_, capsuleVbo_, capsuleVertCount_, buildCapsuleVerts(16, 6));
     uploadEntityCubeMesh(cubeVao_, cubeVbo_);
 
     // Build-piece unit meshes matching src/world/BuildSystem.cpp dimensions
@@ -1238,17 +1328,58 @@ RenderStats Renderer::renderFrame(
     const HotbarHudState* hotbarHud,
     const MainMenuUi* mainMenuUi,
     std::optional<PrefabBoundsOverlay> prefabBounds,
-    bool prefabEditorMode) const {
+    bool prefabEditorMode,
+    bool renderWorldScene,
+    const LoadingOverlayState* loadingOverlay,
+    const ColonyManager* colony,
+    const ColonyUi* colonyUi,
+    const StorageUi* storageUi,
+    std::optional<u32> targetedCrateId,
+    const char* clockText,
+    const BuildWheelUi* buildWheelUi) const {
     const i32 safeWidth = std::max(viewportWidth, 1);
     const i32 safeHeight = std::max(viewportHeight, 1);
 
+    struct OverheadLabel {
+        f32 screenX = 0.0f;
+        f32 screenY = 0.0f;
+        std::string line1;
+        std::string line2;
+        bool highlighted = false;
+    };
+    std::vector<OverheadLabel> overheadLabels;
+
+    RenderStats stats{};
     const auto& camTransform = registry.get<Transform>(cameraEntity);
     const auto& camera = registry.get<Camera>(cameraEntity);
 
-    const f32 aspect = static_cast<f32>(safeWidth) / static_cast<f32>(safeHeight);
-    const glm::mat4 viewProj = camera.projectionMatrix(aspect) * camera.viewMatrix(camTransform);
-    const Frustum frustum = Frustum::fromViewProj(viewProj);
-    const glm::vec3 chunkExtent{static_cast<f32>(kChunkSize)};
+    if (renderWorldScene) {
+        const f32 aspect = static_cast<f32>(safeWidth) / static_cast<f32>(safeHeight);
+        const glm::mat4 viewProj = camera.projectionMatrix(aspect) * camera.viewMatrix(camTransform);
+        const Frustum frustum = Frustum::fromViewProj(viewProj);
+        const glm::vec3 chunkExtent{static_cast<f32>(kChunkSize)};
+
+        auto projectLabel = [&](const glm::vec3& worldPos,
+                                f32 maxDist,
+                                std::string line1,
+                                std::string line2,
+                                bool highlighted) {
+            const glm::vec3 delta = worldPos - camTransform.position;
+            if (glm::dot(delta, delta) > maxDist * maxDist) {
+                return;
+            }
+            const glm::vec4 clip = viewProj * glm::vec4(worldPos, 1.0f);
+            if (clip.w <= 0.1f) {
+                return;
+            }
+            const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+            if (ndc.x < -1.05f || ndc.x > 1.05f || ndc.y < -1.05f || ndc.y > 1.05f || ndc.z < -1.0f || ndc.z > 1.0f) {
+                return;
+            }
+            const f32 sx = (ndc.x * 0.5f + 0.5f) * static_cast<f32>(safeWidth);
+            const f32 sy = (1.0f - (ndc.y * 0.5f + 0.5f)) * static_cast<f32>(safeHeight);
+            overheadLabels.push_back(OverheadLabel{sx, sy, std::move(line1), std::move(line2), highlighted});
+        };
 
     // CPU-expands every visible tree skeleton into two shared instance streams:
     // all boxy branch segments in one buffer, all blocky foliage cubes in another.
@@ -1528,8 +1659,6 @@ RenderStats Renderer::renderFrame(
         voxelProgram_.id(), locVoxelLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
     glProgramUniform1i(voxelProgram_.id(), locVoxelShadowsEnabled_, shadowsEnabled ? 1 : 0);
 
-    RenderStats stats{};
-
     waterDraws_.clear();
     terrainWaterDraws_.clear();
 
@@ -1704,6 +1833,122 @@ RenderStats Renderer::renderFrame(
             stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
         }
 
+        // ---------------- Pass 1.54: Colony NPC Capsules + Storage Crates (Overworld only) ----------------
+        if (colony != nullptr && colony->initialized() && (hotbarHud == nullptr || hotbarHud->isHeightmap)) {
+            const auto colonistView = registry.view<const ColonistTag, const MobBody>();
+            if (capsuleVertCount_ > 0U) {
+                glUseProgram(entityProgram_.id());
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                glProgramUniform1i(
+                    entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                glBindVertexArray(capsuleVao_.id());
+                boundEntityShader = true;
+
+                const glm::vec3 zeroLight{0.0f};
+                for (const auto [entity, tag, mob] : colonistView.each()) {
+                    const NpcRecord* npc = colony->findNpc(tag.npcId);
+                    if (!npc) {
+                        continue;
+                    }
+                    const glm::vec3 pos = mob.body.position;
+                    if (!frustum.intersectsAabb(pos - glm::vec3{0.6f, 0.0f, 0.6f}, pos + glm::vec3{0.6f, 2.0f, 0.6f})) {
+                        continue;
+                    }
+                    const f32 capHeight = 1.65f;
+                    glm::mat4 model = glm::translate(glm::mat4{1.0f}, pos);
+                    model = glm::scale(model, glm::vec3{1.15f, capHeight, 1.15f});
+                    const glm::vec3 col = npcRoleColor(npc->role);
+                    glProgramUniformMatrix4fv(
+                        entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+                    glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(capsuleVertCount_));
+                    stats.trianglesDrawn += capsuleVertCount_ / 3U;
+
+                    projectLabel(
+                        pos + glm::vec3{0.0f, capHeight + 0.42f, 0.0f},
+                        36.0f,
+                        npc->name + " [" + npcRoleName(npc->role) + "]",
+                        npc->statusText,
+                        false);
+                }
+            }
+
+            // 9-slot Storage Crates rendered as wooden boxes (distinct shade per kind)
+            glBindVertexArray(cubeVao_.id());
+            const glm::vec3 zeroLight{0.0f};
+            for (const StorageCrate& crate : colony->crates()) {
+                const glm::vec3 boxCenter = crate.worldPos + glm::vec3{0.0f, 0.46f, 0.0f};
+                if (!frustum.intersectsAabb(boxCenter - glm::vec3{0.6f}, boxCenter + glm::vec3{0.6f})) {
+                    continue;
+                }
+                if (!boundEntityShader) {
+                    glUseProgram(entityProgram_.id());
+                    glProgramUniformMatrix4fv(
+                        entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                    glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                    glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                    glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                    glProgramUniformMatrix4fv(
+                        entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                    glProgramUniform1i(
+                        entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                    boundEntityShader = true;
+                }
+                const bool isTarget = targetedCrateId.has_value() && (*targetedCrateId == crate.crateId);
+                glm::vec3 col{0.58f, 0.40f, 0.22f}; // Player crate
+                if (crate.kind == StorageCrateKind::VillageStockpile) {
+                    col = glm::vec3{0.76f, 0.56f, 0.26f}; // Golden oak stockpile
+                } else if (crate.kind == StorageCrateKind::NpcHomeCrate) {
+                    col = glm::vec3{0.46f, 0.34f, 0.24f}; // Darker home crate
+                }
+                if (isTarget) {
+                    col = glm::min(col * 1.35f + glm::vec3{0.08f}, glm::vec3{1.0f});
+                }
+                glm::mat4 model = glm::translate(glm::mat4{1.0f}, boxCenter);
+                model = glm::scale(model, glm::vec3{0.92f, 0.92f, 0.92f});
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+                glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+
+                if (isTarget || glm::dot(boxCenter - camTransform.position, boxCenter - camTransform.position) < 14.0f * 14.0f) {
+                    char crateSub[48]{};
+                    std::snprintf(crateSub, sizeof(crateSub), "[E] Open (%d items)", crate.totalCount());
+                    projectLabel(
+                        crate.worldPos + glm::vec3{0.0f, 1.30f, 0.0f},
+                        16.0f,
+                        crate.label,
+                        isTarget ? crateSub : std::string{},
+                        isTarget);
+                }
+            }
+        }
+
         // ---------------- Pass 1.55: spinning dropped item entities ----------------
         const auto dropView = registry.view<const DroppedItem>();
         for (const auto [entity, drop] : dropView.each()) {
@@ -1798,7 +2043,7 @@ RenderStats Renderer::renderFrame(
             model = glm::rotate(model, data.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
 
             const glm::vec3 blockLight{0.0f};
-            const glm::vec3 col = buildPieceColor(data.key.type);
+            const glm::vec3 col = buildPieceColor(data.key.type, data.material);
             glProgramUniformMatrix4fv(
                 entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
             glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
@@ -2242,20 +2487,45 @@ RenderStats Renderer::renderFrame(
             }
             appendTargetMarker(pathVerts, ai.plannedPath.back(), 0.16f);
 
-            if (!pathVerts.empty()) {
-                glNamedBufferSubData(
-                    pathVbo_.id(),
-                    0,
-                    static_cast<GLsizeiptr>(pathVerts.size() * sizeof(glm::vec3)),
-                    pathVerts.data());
-                const glm::vec3 bright = glm::min(vis.color * 1.25f + glm::vec3{0.1f}, glm::vec3{1.0f});
-                const glm::vec4 pathColor{bright, 0.88f};
-                glProgramUniform4fv(
-                    overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(pathColor));
-                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(pathVerts.size()));
+                if (!pathVerts.empty()) {
+                    glNamedBufferSubData(
+                        pathVbo_.id(),
+                        0,
+                        static_cast<GLsizeiptr>(pathVerts.size() * sizeof(glm::vec3)),
+                        pathVerts.data());
+                    const glm::vec3 bright = glm::min(vis.color * 1.25f + glm::vec3{0.1f}, glm::vec3{1.0f});
+                    const glm::vec4 pathColor{bright, 0.88f};
+                    glProgramUniform4fv(
+                        overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(pathColor));
+                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(pathVerts.size()));
+                }
+            }
+
+            if (colony != nullptr && colony->initialized()) {
+                for (const NpcRecord& npc : colony->npcs()) {
+                    if (npc.plannedPath.size() < 2U) {
+                        continue;
+                    }
+                    pathVerts.clear();
+                    for (std::size_t i = 0; i + 1 < npc.plannedPath.size(); ++i) {
+                        appendRibbonSegment(pathVerts, npc.plannedPath[i], npc.plannedPath[i + 1], 0.055f);
+                    }
+                    appendTargetMarker(pathVerts, npc.plannedPath.back(), 0.16f);
+                    if (!pathVerts.empty()) {
+                        glNamedBufferSubData(
+                            pathVbo_.id(),
+                            0,
+                            static_cast<GLsizeiptr>(pathVerts.size() * sizeof(glm::vec3)),
+                            pathVerts.data());
+                        const glm::vec3 bright = glm::min(npcRoleColor(npc.role) * 1.2f + glm::vec3{0.12f}, glm::vec3{1.0f});
+                        const glm::vec4 pathColor{bright, 0.88f};
+                        glProgramUniform4fv(
+                            overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(pathColor));
+                        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(pathVerts.size()));
+                    }
+                }
             }
         }
-    }
 
     if (drawCrosshair && !drawMap) {
         glDisable(GL_DEPTH_TEST);
@@ -2324,6 +2594,13 @@ RenderStats Renderer::renderFrame(
 
         glEnable(GL_DEPTH_TEST);
     }
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, safeWidth, safeHeight);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        glClearColor(0.03f, 0.03f, 0.04f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
 
     // -------------------------------------------------------------------------
     // Batched 2D HUD Pass: 10-Slot Hotbar + Chat Console (1 draw call)
@@ -2335,9 +2612,10 @@ RenderStats Renderer::renderFrame(
     const f32 vh = static_cast<f32>(safeHeight);
 
     const bool menuOpen = (mainMenuUi != nullptr && mainMenuUi->isOpen());
+    const bool loadingOpen = (loadingOverlay != nullptr && loadingOverlay->active);
 
-    // 1. Bottom-Center 10-Slot Hotbar (hidden while full map or main menu is open)
-    if (!drawMap && !menuOpen) {
+    // 1. Bottom-Center 10-Slot Hotbar (hidden while full map, main menu, or loading is open)
+    if (renderWorldScene && !drawMap && !menuOpen && !loadingOpen) {
         if (const auto* ctrl = registry.try_get<PlayerController>(cameraEntity)) {
             constexpr u32 kSlotCount = static_cast<u32>(kHotbarBlocks.size());
             constexpr f32 kSlotSize = 44.0f;
@@ -2391,49 +2669,38 @@ RenderStats Renderer::renderFrame(
                         ? glm::vec4{0.18f, 0.21f, 0.28f, 0.95f}
                         : glm::vec4{0.09f, 0.11f, 0.16f, 0.90f});
 
-                // Block color icon swatch (or Build / Soft-Brush HUD in Heightmap Overworld)
+                // Tool hotbar (1:Axe, 2:Pickaxe, 3:Shovel, 4:Chisel, 5:Box) in Heightmap Overworld
                 const bool showHmHotbar = (hotbarHud != nullptr && hotbarHud->isHeightmap);
-                if (showHmHotbar && i < 4U) {
-                    const auto bType = static_cast<BuildPieceType>(i);
-                    const i32 owned = hotbarHud->buildCounts[i];
+                if (showHmHotbar && i < 5U) {
+                    const ToolType tool = toolForHotbarSlot(i);
+                    glm::vec4 badgeCol{0.18f, 0.18f, 0.20f, 0.88f};
+                    if (tool == ToolType::Axe) {
+                        badgeCol = glm::vec4{0.34f, 0.24f, 0.14f, 0.92f};
+                    } else if (tool == ToolType::Pickaxe) {
+                        badgeCol = glm::vec4{0.26f, 0.30f, 0.36f, 0.92f};
+                    } else if (tool == ToolType::Shovel) {
+                        badgeCol = glm::vec4{0.30f, 0.24f, 0.18f, 0.92f};
+                    } else if (tool == ToolType::CratePlacer) {
+                        badgeCol = glm::vec4{0.38f, 0.28f, 0.16f, 0.92f};
+                    }
                     appendTextQuad(
                         uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
-                        kFontSolidGlyph,
-                        owned > 0 ? glm::vec4{0.18f, 0.18f, 0.20f, 0.88f}
-                                  : glm::vec4{0.08f, 0.08f, 0.09f, 0.72f});
+                        kFontSolidGlyph, badgeCol);
                     appendTextString(
                         uiVerts, sx + 10.0f, sy + 17.0f, 1.0f,
-                        buildPieceShortName(bType),
-                        owned > 0 ? glm::vec4{1.0f, 1.0f, 1.0f, 0.96f}
-                                  : glm::vec4{0.58f, 0.58f, 0.60f, 0.80f});
-                    char cntBuf[16]{};
-                    std::snprintf(cntBuf, sizeof(cntBuf), "%d", owned);
-                    const f32 cntW = static_cast<f32>(std::strlen(cntBuf)) * static_cast<f32>(kFontGlyphSize);
-                    appendTextString(
-                        uiVerts, sx + kSlotSize - cntW - 3.0f, sy + kSlotSize - 11.0f, 1.0f,
-                        cntBuf,
-                        owned > 0 ? glm::vec4{1.0f, 1.0f, 1.0f, 0.96f}
-                                  : glm::vec4{0.58f, 0.58f, 0.60f, 0.80f});
-                } else if (showHmHotbar && i >= 4U && i <= 6U) {
-                    const char* toolLbl = (i == 4U) ? "UP" : ((i == 5U) ? "DN" : "FLT");
-                    appendTextQuad(
-                        uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
-                        kFontSolidGlyph, glm::vec4{0.18f, 0.18f, 0.20f, 0.88f});
-                    appendTextString(
-                        uiVerts, sx + (i == 6U ? 10.0f : 14.0f), sy + 17.0f, 1.0f,
-                        toolLbl, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
-                } else if (showHmHotbar && i == 7U) {
-                    appendTextQuad(
-                        uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
-                        kFontSolidGlyph, glm::vec4{0.18f, 0.18f, 0.20f, 0.88f});
-                    appendTextString(
-                        uiVerts, sx + 10.0f, sy + 17.0f, 1.0f,
-                        "CSL", glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
-                    char szBuf[8]{};
-                    std::snprintf(szBuf, sizeof(szBuf), "%dx", hotbarHud->chiselSizeIndex + 1);
-                    appendTextString(
-                        uiVerts, sx + kSlotSize - 19.0f, sy + kSlotSize - 11.0f, 1.0f,
-                        szBuf, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
+                        toolShortName(tool), glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
+                    if (tool == ToolType::Chisel) {
+                        char szBuf[8]{};
+                        std::snprintf(szBuf, sizeof(szBuf), "%dx", hotbarHud->chiselSizeIndex + 1);
+                        appendTextString(
+                            uiVerts, sx + kSlotSize - 19.0f, sy + kSlotSize - 11.0f, 1.0f,
+                            szBuf, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
+                    } else if (tool == ToolType::Shovel) {
+                        appendTextString(
+                            uiVerts, sx + kSlotSize - 24.0f, sy + kSlotSize - 11.0f, 0.95f,
+                            hotbarHud->shovelFlattenMode ? "FLT" : "DIG",
+                            glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
+                    }
                 } else {
                     const BlockId bid = kHotbarBlocks[i];
                     if (bid != BlockId::Air) {
@@ -2480,40 +2747,57 @@ RenderStats Renderer::renderFrame(
                         : glm::vec4{0.75f, 0.75f, 0.78f, 0.88f});
             }
 
-            // Selected slot label & Wood badge above the hotbar
+            // Materials summary & Build Mode / Tool hint above the hotbar
             if (hotbarHud != nullptr && hotbarHud->isHeightmap) {
-                char badge[48]{};
-                std::snprintf(badge, sizeof(badge), "WOOD: %d  [C] Craft", hotbarHud->woodCount);
+                char badge[96]{};
+                std::snprintf(
+                    badge, sizeof(badge),
+                    "WOOD:%d  STONE:%d  DIRT:%d  |  [C] Bag  |  [B] Build",
+                    hotbarHud->materials.get(ResourceId::Wood),
+                    hotbarHud->materials.get(ResourceId::Stone),
+                    hotbarHud->materials.get(ResourceId::Dirt));
                 appendTextString(
-                    uiVerts, barX, barY - 34.0f, 1.35f, badge,
+                    uiVerts, barX, barY - 34.0f, 1.25f, badge,
                     glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
 
-                if (selectedIdx < 4U) {
-                    const auto bType = static_cast<BuildPieceType>(selectedIdx);
-                    char hint[80]{};
+                if (hotbarHud->buildMode) {
+                    const ResourceId res = buildMaterialToResource(hotbarHud->buildMaterial);
+                    char hint[120]{};
                     std::snprintf(
-                        hint, sizeof(hint), "%s (%d) | [R] Rot | Shift+[X] Del",
-                        buildPieceName(bType), hotbarHud->buildCounts[selectedIdx]);
+                        hint, sizeof(hint),
+                        "BUILD: %s (Cost:%d / Have:%d) | [R] Rot | [Q] Mat | Hold [B] Wheel",
+                        buildPieceName(hotbarHud->buildType, hotbarHud->buildMaterial),
+                        buildPieceWoodCost(hotbarHud->buildType),
+                        hotbarHud->materials.get(res));
                     appendTextString(
-                        uiVerts, barX, barY - 18.0f, 1.35f,
+                        uiVerts, barX, barY - 18.0f, 1.25f,
+                        hint, glm::vec4{1.0f, 0.96f, 0.72f, 0.96f});
+                } else {
+                    const ToolType activeTool = toolForHotbarSlot(selectedIdx);
+                    char hint[96]{};
+                    if (activeTool == ToolType::Axe) {
+                        std::snprintf(hint, sizeof(hint), "Axe | LMB: Chop Trees (+Wood)");
+                    } else if (activeTool == ToolType::Pickaxe) {
+                        std::snprintf(hint, sizeof(hint), "Pickaxe | LMB: Mine Rock/Ore (+Stone)");
+                    } else if (activeTool == ToolType::Shovel) {
+                        std::snprintf(
+                            hint, sizeof(hint),
+                            "Shovel (%s) | LMB: %s | RMB: Raise | [T] Mode",
+                            hotbarHud->shovelFlattenMode ? "Flatten" : "Dig",
+                            hotbarHud->shovelFlattenMode ? "Flatten" : "Lower (+Dirt)");
+                    } else if (activeTool == ToolType::Chisel) {
+                        std::snprintf(
+                            hint, sizeof(hint),
+                            "Chisel (%dx) | LMB: Carve | RMB: Add | [T] Size",
+                            hotbarHud->chiselSizeIndex + 1);
+                    } else if (activeTool == ToolType::CratePlacer) {
+                        std::snprintf(hint, sizeof(hint), "Storage Crate (9 Slots) | LMB: Place | [E]: Open");
+                    } else {
+                        std::snprintf(hint, sizeof(hint), "Hold [B] for Build Wheel");
+                    }
+                    appendTextString(
+                        uiVerts, barX, barY - 18.0f, 1.25f,
                         hint, glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
-                } else if (selectedIdx >= 4U && selectedIdx <= 6U) {
-                    const char* modeLbl = (selectedIdx == 4U)
-                        ? "Soft Brush: Raise Terrain"
-                        : ((selectedIdx == 5U) ? "Soft Brush: Lower Terrain"
-                                               : "Soft Brush: Flatten Terrain");
-                    appendTextString(
-                        uiVerts, barX, barY - 18.0f, 1.35f,
-                        modeLbl, glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
-                } else if (selectedIdx == 7U) {
-                    char cslHint[80]{};
-                    std::snprintf(
-                        cslHint, sizeof(cslHint),
-                        "Chisel (%dx) | LMB: Carve | RMB: Add | [T] Size",
-                        hotbarHud->chiselSizeIndex + 1);
-                    appendTextString(
-                        uiVerts, barX, barY - 18.0f, 1.35f,
-                        cslHint, glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
                 }
             } else if (ctrl->selectedBlock() != BlockId::Air) {
                 const std::string_view label = blockName(ctrl->selectedBlock());
@@ -2539,8 +2823,44 @@ RenderStats Renderer::renderFrame(
     constexpr glm::vec4 kUiText{1.0f, 1.0f, 1.0f, 0.96f};
     constexpr glm::vec4 kUiTextDim{0.76f, 0.76f, 0.78f, 0.88f};
 
+    // 1B. Floating overhead nameplates for NPCs & nearby Storage Crates
+    if (renderWorldScene && !drawMap && !menuOpen && !loadingOpen) {
+        constexpr f32 kScale1 = 1.25f;
+        constexpr f32 kScale2 = 1.05f;
+        for (const OverheadLabel& lbl : overheadLabels) {
+            const f32 w1 = static_cast<f32>(lbl.line1.size()) * static_cast<f32>(kFontGlyphSize) * kScale1;
+            const f32 w2 = static_cast<f32>(lbl.line2.size()) * static_cast<f32>(kFontGlyphSize) * kScale2;
+            const f32 boxW = std::max(w1, w2) + 12.0f;
+            const f32 boxH = lbl.line2.empty() ? 18.0f : 31.0f;
+            const f32 bx = std::floor(lbl.screenX - boxW * 0.5f);
+            const f32 by = std::floor(lbl.screenY - boxH * 0.5f);
+            appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f,
+                           kFontSolidGlyph, lbl.highlighted ? glm::vec4{1.0f, 1.0f, 1.0f, 0.55f} : kUiBorder);
+            appendTextQuad(uiVerts, bx, by, boxW, boxH, kFontSolidGlyph, kUiBg);
+            appendTextString(uiVerts, std::floor(lbl.screenX - w1 * 0.5f), by + 4.0f,
+                             kScale1, lbl.line1, kUiText);
+            if (!lbl.line2.empty()) {
+                appendTextString(uiVerts, std::floor(lbl.screenX - w2 * 0.5f), by + 17.0f,
+                                 kScale2, lbl.line2, kUiTextDim);
+            }
+        }
+    }
+
+    // 1C. Top-right Day/Night clock badge during gameplay
+    if (renderWorldScene && clockText != nullptr && !drawMap && !menuOpen && !loadingOpen) {
+        constexpr f32 kClkScale = 1.35f;
+        const f32 textW = static_cast<f32>(std::strlen(clockText)) * static_cast<f32>(kFontGlyphSize) * kClkScale;
+        const f32 boxW = textW + 20.0f;
+        const f32 boxH = 26.0f;
+        const f32 bx = vw - boxW - 14.0f;
+        const f32 by = 14.0f;
+        appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, bx, by, boxW, boxH, kFontSolidGlyph, kUiBg);
+        appendTextString(uiVerts, bx + 10.0f, by + 7.0f, kClkScale, clockText, kUiText);
+    }
+
     // 2. Chat & Command Console Overlay (bottom-left, above hotbar clearance)
-    if (chat != nullptr && !menuOpen) {
+    if (renderWorldScene && chat != nullptr && !menuOpen && !loadingOpen) {
         constexpr f32 kScale = 2.0f;
         constexpr f32 kLineHeight = 20.0f;
         constexpr f32 kMarginX = 16.0f;
@@ -2733,81 +3053,263 @@ RenderStats Renderer::renderFrame(
             "Reset", kUiText);
     }
 
-    // 4. Crafting Panel (centered, toggled via [C])
-    if (craftUi != nullptr && craftUi->isOpen() && hotbarHud != nullptr) {
-        const CraftPanelLayout layout =
-            craftUi->computeLayout(safeWidth, safeHeight, hotbarHud->woodCount, hotbarHud->buildCounts);
-        const UiRect& pr = layout.panelRect;
+    // 4. Player Materials Bag Panel (repurposed from CraftUi, toggled via [C])
+    if (renderWorldScene && craftUi != nullptr && craftUi->isOpen() && hotbarHud != nullptr && !menuOpen && !loadingOpen) {
+        constexpr f32 kPanelW = 340.0f;
+        constexpr f32 kPanelH = 266.0f;
+        const f32 px = std::floor((vw - kPanelW) * 0.5f);
+        const f32 py = std::floor((vh - kPanelH) * 0.5f);
+        const UiRect closeRect = CraftUi::computeResourcesCloseRect(safeWidth, safeHeight);
 
-        appendTextQuad(
-            uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f,
-            kFontSolidGlyph, kUiBorder);
-        appendTextQuad(
-            uiVerts, pr.x, pr.y, pr.w, pr.h,
-            kFontSolidGlyph, kUiBg);
+        appendTextQuad(uiVerts, px - 1.0f, py - 1.0f, kPanelW + 2.0f, kPanelH + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, px, py, kPanelW, kPanelH, kFontSolidGlyph, kUiBg);
+        appendTextString(uiVerts, px + 16.0f, py + 15.0f, 1.75f, "RESOURCES [C]", kUiText);
 
-        appendTextString(
-            uiVerts, pr.x + 16.0f, pr.y + 16.0f, 1.85f,
-            "CRAFTING [C]", kUiText);
+        appendTextQuad(uiVerts, closeRect.x, closeRect.y, closeRect.w, closeRect.h,
+                       kFontSolidGlyph, craftUi->hoveredClose() ? kUiBtnHover : kUiBtn);
+        appendTextString(uiVerts, closeRect.x + 7.0f, closeRect.y + 5.0f, 1.5f, "X", kUiText);
 
-        char woodBuf[48]{};
-        std::snprintf(woodBuf, sizeof(woodBuf), "Wood Available: %d", hotbarHud->woodCount);
-        appendTextString(
-            uiVerts, pr.x + 16.0f, pr.y + 42.0f, 1.4f,
-            woodBuf, kUiTextDim);
-
-        appendTextQuad(
-            uiVerts,
-            layout.closeButtonRect.x, layout.closeButtonRect.y,
-            layout.closeButtonRect.w, layout.closeButtonRect.h,
-            kFontSolidGlyph, craftUi->hoveredClose() ? kUiBtnHover : kUiBtn);
-        appendTextString(
-            uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f,
-            "X", kUiText);
-
-        for (std::size_t i = 0; i < CraftPanelLayout::kRecipeCount; ++i) {
-            const CraftRecipeLayout& rec = layout.recipes[i];
-            const bool hovered = (craftUi->hoveredRecipe() == static_cast<int>(i));
-
-            appendTextQuad(
-                uiVerts, rec.rowRect.x, rec.rowRect.y, rec.rowRect.w, rec.rowRect.h,
-                kFontSolidGlyph, hovered ? kUiBtnHover : kUiBtn);
-
-            appendTextQuad(
-                uiVerts, rec.rowRect.x + 10.0f, rec.rowRect.y + 11.0f, 22.0f, 22.0f,
-                kFontSolidGlyph, glm::vec4{0.20f, 0.20f, 0.22f, 0.90f});
-
-            appendTextString(
-                uiVerts, rec.rowRect.x + 42.0f, rec.rowRect.y + 8.0f, 1.5f,
-                rec.name, kUiText);
-
-            char infoBuf[64]{};
-            std::snprintf(infoBuf, sizeof(infoBuf), "Cost: %d Wood  |  Owned: %d", rec.woodCost, rec.ownedCount);
-            appendTextString(
-                uiVerts, rec.rowRect.x + 42.0f, rec.rowRect.y + 26.0f, 1.2f,
-                infoBuf, kUiTextDim);
-
-            appendTextQuad(
-                uiVerts,
-                rec.craftButtonRect.x, rec.craftButtonRect.y,
-                rec.craftButtonRect.w, rec.craftButtonRect.h,
-                kFontSolidGlyph,
-                rec.canCraft ? (hovered ? kUiBtnHover : kUiBtn)
-                             : glm::vec4{0.06f, 0.06f, 0.07f, 0.65f});
-            appendTextString(
-                uiVerts, rec.craftButtonRect.x + 18.0f, rec.craftButtonRect.y + 9.0f, 1.4f,
-                "Craft", rec.canCraft ? kUiText : kUiTextDim);
+        constexpr std::array<ResourceId, 6> kList = {{
+            ResourceId::Wood,
+            ResourceId::Stone,
+            ResourceId::Dirt,
+            ResourceId::CopperOre,
+            ResourceId::IronOre,
+            ResourceId::Food,
+        }};
+        for (std::size_t i = 0; i < kList.size(); ++i) {
+            const f32 ry = py + 54.0f + static_cast<f32>(i) * 32.0f;
+            appendTextQuad(uiVerts, px + 16.0f, ry, kPanelW - 32.0f, 26.0f, kFontSolidGlyph, kUiBtn);
+            char rBuf[64]{};
+            std::snprintf(rBuf, sizeof(rBuf), "%-14s  x%d",
+                          resourceName(kList[i]), hotbarHud->materials.get(kList[i]));
+            appendTextString(uiVerts, px + 26.0f, ry + 8.0f, 1.35f, rBuf, kUiText);
         }
     }
 
-    // 5. Main Menu Overlay (centered card over live world: Play / Prefab / Exit)
+    // 4A. Radial Build Wheel Overlay (shown while holding [B])
+    if (renderWorldScene && buildWheelUi != nullptr && buildWheelUi->isOpen() && hotbarHud != nullptr && !menuOpen && !loadingOpen) {
+        const BuildWheelLayout wl = buildWheelUi->computeLayout(safeWidth, safeHeight);
+        const UiRect& br = wl.panelBackdropRect;
+        appendTextQuad(uiVerts, br.x - 1.0f, br.y - 1.0f, br.w + 2.0f, br.h + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, br.x, br.y, br.w, br.h, kFontSolidGlyph, kUiBg);
+
+        const char* title = "BUILD WHEEL  (Release [B] to Equip)";
+        const f32 tw = static_cast<f32>(std::strlen(title)) * static_cast<f32>(kFontGlyphSize) * 1.25f;
+        appendTextString(uiVerts, std::floor(wl.centerX - tw * 0.5f), br.y + 12.0f, 1.25f, title, kUiText);
+
+        // Center hub displaying selected piece & cost
+        const BuildPieceType selType = buildWheelUi->selectedType();
+        const BuildMaterial selMat = buildWheelUi->selectedMaterial();
+        const ResourceId selRes = buildMaterialToResource(selMat);
+        const i32 have = hotbarHud->materials.get(selRes);
+        const i32 cost = buildPieceWoodCost(selType);
+        appendTextQuad(uiVerts, wl.centerX - 66.0f, wl.centerY - 26.0f, 132.0f, 52.0f, kFontSolidGlyph, kUiBtn);
+        const char* centerLbl = buildPieceName(selType, selMat);
+        const f32 clw = static_cast<f32>(std::strlen(centerLbl)) * static_cast<f32>(kFontGlyphSize) * 1.15f;
+        appendTextString(uiVerts, std::floor(wl.centerX - clw * 0.5f), wl.centerY - 12.0f, 1.15f, centerLbl, kUiText);
+        char costBuf[32]{};
+        std::snprintf(costBuf, sizeof(costBuf), "Cost %d / %d", cost, have);
+        const f32 cbw = static_cast<f32>(std::strlen(costBuf)) * static_cast<f32>(kFontGlyphSize) * 1.0f;
+        appendTextString(uiVerts, std::floor(wl.centerX - cbw * 0.5f), wl.centerY + 8.0f, 1.0f,
+                         costBuf, (have >= cost) ? kUiTextDim : glm::vec4{1.0f, 0.55f, 0.45f, 0.95f});
+
+        constexpr std::array<const char*, 4> kPieceLabels = {{"FLOOR", "WALL", "RAMP", "ROOF"}};
+        for (std::size_t i = 0; i < 4U; ++i) {
+            const UiRect& r = wl.pieceRects[i];
+            const bool active = (static_cast<std::size_t>(selType) == i);
+            appendTextQuad(uiVerts, r.x - 1.0f, r.y - 1.0f, r.w + 2.0f, r.h + 2.0f,
+                           kFontSolidGlyph, active ? glm::vec4{1.0f, 1.0f, 1.0f, 0.72f} : kUiBorder);
+            appendTextQuad(uiVerts, r.x, r.y, r.w, r.h,
+                           kFontSolidGlyph, active ? kUiBtnHover : kUiBtn);
+            const f32 lw = static_cast<f32>(std::strlen(kPieceLabels[i])) * static_cast<f32>(kFontGlyphSize) * 1.5f;
+            appendTextString(uiVerts, std::floor(r.x + (r.w - lw) * 0.5f), r.y + 15.0f, 1.5f, kPieceLabels[i], kUiText);
+        }
+
+        constexpr std::array<BuildMaterial, 3> kMats = {{BuildMaterial::Wood, BuildMaterial::Stone, BuildMaterial::Dirt}};
+        for (std::size_t i = 0; i < 3U; ++i) {
+            const UiRect& r = wl.materialRects[i];
+            const bool active = (selMat == kMats[i]);
+            const i32 cnt = hotbarHud->materials.get(buildMaterialToResource(kMats[i]));
+            appendTextQuad(uiVerts, r.x - 1.0f, r.y - 1.0f, r.w + 2.0f, r.h + 2.0f,
+                           kFontSolidGlyph, active ? glm::vec4{1.0f, 1.0f, 1.0f, 0.72f} : kUiBorder);
+            appendTextQuad(uiVerts, r.x, r.y, r.w, r.h,
+                           kFontSolidGlyph, active ? kUiBtnHover : kUiBtn);
+            char mBuf[32]{};
+            std::snprintf(mBuf, sizeof(mBuf), "%s:%d", buildMaterialName(kMats[i]), cnt);
+            const f32 mw = static_cast<f32>(std::strlen(mBuf)) * static_cast<f32>(kFontGlyphSize) * 1.15f;
+            appendTextString(uiVerts, std::floor(r.x + (r.w - mw) * 0.5f), r.y + 12.0f, 1.15f,
+                             mBuf, (cnt > 0 || active) ? kUiText : kUiTextDim);
+        }
+    }
+
+    // 4B. Colony Roster & NPC Inspector UI (toggled with [V])
+    if (renderWorldScene && colonyUi != nullptr && colonyUi->isOpen() && colony != nullptr && !menuOpen && !loadingOpen) {
+        const auto& npcs = colony->npcs();
+        const ColonyPanelLayout layout = colonyUi->computeLayout(safeWidth, safeHeight, npcs.size());
+        const UiRect& pr = layout.panelRect;
+
+        appendTextQuad(uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, pr.x, pr.y, pr.w, pr.h, kFontSolidGlyph, kUiBg);
+
+        appendTextString(uiVerts, pr.x + 16.0f, pr.y + 14.0f, 1.8f, colony->villageName(), kUiText);
+        char summaryBuf[128]{};
+        std::snprintf(
+            summaryBuf, sizeof(summaryBuf),
+            "Wood: %d  |  NPCs: %zu  |  Tasks: %d  |  %s",
+            colony->totalResourceCount(ResourceId::Wood),
+            npcs.size(),
+            colony->activeTaskCount(),
+            clockText ? clockText : "");
+        appendTextString(uiVerts, pr.x + 16.0f, pr.y + 44.0f, 1.25f, summaryBuf, kUiTextDim);
+
+        appendTextQuad(uiVerts, layout.closeButtonRect.x, layout.closeButtonRect.y,
+                       layout.closeButtonRect.w, layout.closeButtonRect.h,
+                       kFontSolidGlyph, (colonyUi->hoveredButton() == 0) ? kUiBtnHover : kUiBtn);
+        appendTextString(uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f, "X", kUiText);
+
+        for (std::size_t i = 0; i < npcs.size(); ++i) {
+            const NpcRecord& npc = npcs[i];
+            const UiRect& rr = layout.npcRowRects[i];
+            const bool selected = (npc.npcId == colonyUi->selectedNpcId());
+            const bool hovered = (colonyUi->hoveredRow() == static_cast<int>(i));
+            appendTextQuad(uiVerts, rr.x - 1.0f, rr.y - 1.0f, rr.w + 2.0f, rr.h + 2.0f,
+                           kFontSolidGlyph, selected ? glm::vec4{1.0f, 1.0f, 1.0f, 0.55f} : kUiBorder);
+            appendTextQuad(uiVerts, rr.x, rr.y, rr.w, rr.h,
+                           kFontSolidGlyph, (selected || hovered) ? kUiBtnHover : kUiBtn);
+
+            const glm::vec3 rc = npcRoleColor(npc.role);
+            appendTextQuad(uiVerts, rr.x + 8.0f, rr.y + 12.0f, 10.0f, 24.0f, kFontSolidGlyph, glm::vec4{rc, 1.0f});
+            appendTextString(uiVerts, rr.x + 26.0f, rr.y + 9.0f, 1.4f, npc.name + " [" + npcRoleName(npc.role) + "]", kUiText);
+            appendTextString(uiVerts, rr.x + 26.0f, rr.y + 28.0f, 1.1f, npc.statusText, kUiTextDim);
+        }
+
+        if (const NpcRecord* sel = colony->findNpc(colonyUi->selectedNpcId())) {
+            const f32 rx = pr.x + 284.0f;
+            const f32 ry = pr.y + 84.0f;
+            appendTextString(uiVerts, rx, ry, 1.6f, sel->name + " - " + npcRoleName(sel->role), kUiText);
+
+            char stat1[96]{}, stat2[96]{}, stat3[96]{};
+            std::snprintf(stat1, sizeof(stat1), "HP: %d/%d   Stamina: %.0f/%.0f",
+                          sel->stats.hp, sel->stats.maxHp,
+                          static_cast<f64>(sel->stats.stamina), static_cast<f64>(sel->stats.maxStamina));
+            std::snprintf(stat2, sizeof(stat2), "Move: %.1fm/s  Work: %.2fx  Carry: %d/%d",
+                          static_cast<f64>(sel->stats.moveSpeed), static_cast<f64>(sel->stats.workSpeed),
+                          sel->inventory.totalCount(), sel->stats.carryCapacity);
+            std::snprintf(stat3, sizeof(stat3), "Skills  Wood:%u  Mine:%u  Farm:%u  Build:%u",
+                          sel->stats.woodcuttingSkill, sel->stats.miningSkill,
+                          sel->stats.farmingSkill, sel->stats.buildingSkill);
+            appendTextString(uiVerts, rx, ry + 30.0f, 1.2f, stat1, kUiTextDim);
+            appendTextString(uiVerts, rx, ry + 50.0f, 1.2f, stat2, kUiTextDim);
+            appendTextString(uiVerts, rx, ry + 70.0f, 1.2f, stat3, kUiTextDim);
+
+            appendTextString(uiVerts, rx, ry + 102.0f, 1.3f, "Personal Inventory (6 Slots):", kUiText);
+            for (std::size_t s = 0; s < NpcInventory::kMaxSlots; ++s) {
+                const ItemSlot& slot = sel->inventory.slots[s];
+                const f32 sx = rx + static_cast<f32>(s % 3U) * 124.0f;
+                const f32 sy = ry + 124.0f + static_cast<f32>(s / 3U) * 34.0f;
+                appendTextQuad(uiVerts, sx - 1.0f, sy - 1.0f, 118.0f, 28.0f, kFontSolidGlyph, kUiBorder);
+                appendTextQuad(uiVerts, sx, sy, 116.0f, 26.0f, kFontSolidGlyph, kUiBtn);
+                char slBuf[40]{};
+                if (slot.empty()) {
+                    std::snprintf(slBuf, sizeof(slBuf), "Empty");
+                } else {
+                    std::snprintf(slBuf, sizeof(slBuf), "%s x%d", resourceName(slot.item), slot.count);
+                }
+                appendTextString(uiVerts, sx + 6.0f, sy + 8.0f, 1.1f, slBuf, slot.empty() ? kUiTextDim : kUiText);
+            }
+
+            const char* prefLabel = sel->preferHomeStorage ? "Deposit: Home Crate" : "Deposit: Stockpile";
+            appendTextString(uiVerts, rx, ry + 206.0f, 1.2f,
+                             std::string("State: ") + npcAiStateName(sel->state) + " | " + prefLabel, kUiTextDim);
+
+            appendTextQuad(uiVerts, layout.cycleRoleRect.x, layout.cycleRoleRect.y,
+                           layout.cycleRoleRect.w, layout.cycleRoleRect.h,
+                           kFontSolidGlyph, (colonyUi->hoveredButton() == 1) ? kUiBtnHover : kUiBtn);
+            appendTextString(uiVerts, layout.cycleRoleRect.x + 18.0f, layout.cycleRoleRect.y + 9.0f,
+                             1.3f, "Cycle Role", kUiText);
+
+            appendTextQuad(uiVerts, layout.toggleDepositRect.x, layout.toggleDepositRect.y,
+                           layout.toggleDepositRect.w, layout.toggleDepositRect.h,
+                           kFontSolidGlyph, (colonyUi->hoveredButton() == 2) ? kUiBtnHover : kUiBtn);
+            appendTextString(uiVerts, layout.toggleDepositRect.x + 12.0f, layout.toggleDepositRect.y + 9.0f,
+                             1.25f, "Toggle Home/Stock", kUiText);
+        }
+    }
+
+    // 4C. 9-Slot Storage Crate UI (3x3 grid opened with [E])
+    if (renderWorldScene && storageUi != nullptr && storageUi->isOpen() && colony != nullptr && !menuOpen && !loadingOpen) {
+        if (const StorageCrate* crate = colony->findCrate(storageUi->activeCrateId())) {
+            const StoragePanelLayout layout = storageUi->computeLayout(safeWidth, safeHeight);
+            const UiRect& pr = layout.panelRect;
+
+            appendTextQuad(uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f, kFontSolidGlyph, kUiBorder);
+            appendTextQuad(uiVerts, pr.x, pr.y, pr.w, pr.h, kFontSolidGlyph, kUiBg);
+            appendTextString(uiVerts, pr.x + 18.0f, pr.y + 18.0f, 1.45f, crate->label, kUiText);
+
+            appendTextQuad(uiVerts, layout.closeButtonRect.x, layout.closeButtonRect.y,
+                           layout.closeButtonRect.w, layout.closeButtonRect.h,
+                           kFontSolidGlyph, storageUi->hoveredClose() ? kUiBtnHover : kUiBtn);
+            appendTextString(uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f, "X", kUiText);
+
+            for (std::size_t i = 0; i < StorageCrate::kSlotCount; ++i) {
+                const UiRect& sr = layout.slotRects[i];
+                const ItemSlot& slot = crate->slots[i];
+                const bool hovered = (storageUi->hoveredSlot() == static_cast<int>(i));
+                appendTextQuad(uiVerts, sr.x - 1.0f, sr.y - 1.0f, sr.w + 2.0f, sr.h + 2.0f, kFontSolidGlyph, kUiBorder);
+                appendTextQuad(uiVerts, sr.x, sr.y, sr.w, sr.h, kFontSolidGlyph, hovered ? kUiBtnHover : kUiBtn);
+                if (!slot.empty()) {
+                    appendTextString(uiVerts, sr.x + 8.0f, sr.y + 18.0f, 1.2f, resourceName(slot.item), kUiText);
+                    char cntBuf[24]{};
+                    std::snprintf(cntBuf, sizeof(cntBuf), "x%d", slot.count);
+                    appendTextString(uiVerts, sr.x + 8.0f, sr.y + 40.0f, 1.25f, cntBuf, kUiTextDim);
+                } else {
+                    appendTextString(uiVerts, sr.x + 14.0f, sr.y + 28.0f, 1.0f, "Empty", kUiTextDim);
+                }
+            }
+
+            appendTextString(uiVerts, pr.x + 18.0f, layout.depositResourceRects[0].y - 16.0f,
+                             1.0f, "Deposit from Bag:", kUiTextDim);
+
+            constexpr std::array<const char*, StoragePanelLayout::kDepositResourceCount> kShortResNames = {{
+                "Wood", "Stone", "Dirt", "Copper", "Iron", "Food",
+            }};
+            const auto resList = storageDepositResources();
+            for (std::size_t i = 0; i < StoragePanelLayout::kDepositResourceCount; ++i) {
+                const UiRect& dr = layout.depositResourceRects[i];
+                const bool hov = (storageUi->hoveredDepositIdx() == static_cast<int>(i));
+                const i32 have = hotbarHud ? hotbarHud->materials.get(resList[i]) : 0;
+                appendTextQuad(uiVerts, dr.x - 1.0f, dr.y - 1.0f, dr.w + 2.0f, dr.h + 2.0f,
+                               kFontSolidGlyph, kUiBorder);
+                appendTextQuad(uiVerts, dr.x, dr.y, dr.w, dr.h,
+                               kFontSolidGlyph, hov ? kUiBtnHover : kUiBtn);
+                const f32 nw = static_cast<f32>(std::strlen(kShortResNames[i])) * static_cast<f32>(kFontGlyphSize);
+                appendTextString(uiVerts, std::floor(dr.x + (dr.w - nw) * 0.5f), dr.y + 4.0f,
+                                 1.0f, kShortResNames[i], (have > 0) ? kUiText : kUiTextDim);
+                char cntBuf[16]{};
+                std::snprintf(cntBuf, sizeof(cntBuf), "+%d", have);
+                const f32 cw = static_cast<f32>(std::strlen(cntBuf)) * static_cast<f32>(kFontGlyphSize);
+                appendTextString(uiVerts, std::floor(dr.x + (dr.w - cw) * 0.5f), dr.y + 15.0f,
+                                 1.0f, cntBuf, (have > 0) ? kUiText : kUiTextDim);
+            }
+
+            appendTextQuad(uiVerts, layout.depositAllRect.x - 1.0f, layout.depositAllRect.y - 1.0f,
+                           layout.depositAllRect.w + 2.0f, layout.depositAllRect.h + 2.0f,
+                           kFontSolidGlyph, kUiBorder);
+            appendTextQuad(uiVerts, layout.depositAllRect.x, layout.depositAllRect.y,
+                           layout.depositAllRect.w, layout.depositAllRect.h,
+                           kFontSolidGlyph, storageUi->hoveredDepositAll() ? kUiBtnHover : kUiBtn);
+            constexpr const char* kDepAll = "Deposit All Materials";
+            const f32 daw = static_cast<f32>(std::strlen(kDepAll)) * static_cast<f32>(kFontGlyphSize) * 1.15f;
+            appendTextString(uiVerts, std::floor(layout.depositAllRect.x + (layout.depositAllRect.w - daw) * 0.5f),
+                             layout.depositAllRect.y + 9.0f, 1.15f, kDepAll, kUiText);
+        }
+    }
+
+    // 5. Main Menu Overlay (standalone clean backdrop: Play / Prefab / Exit)
     if (menuOpen) {
         const MainMenuLayout layout = mainMenuUi->computeLayout(safeWidth, safeHeight);
         const UiRect& pr = layout.panelRect;
-
-        appendTextQuad(
-            uiVerts, 0.0f, 0.0f, vw, vh,
-            kFontSolidGlyph, glm::vec4{0.0f, 0.0f, 0.0f, 0.45f});
 
         appendTextQuad(
             uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f,
@@ -2843,8 +3345,76 @@ RenderStats Renderer::renderFrame(
         drawMenuBtn(layout.exitButtonRect, "EXIT", mainMenuUi->hoveredButton() == 2);
     }
 
+    // 5B. World Loading Bar Overlay (centered monochrome card)
+    if (loadingOpen && !menuOpen) {
+        const LoadingBarLayout layout =
+            computeLoadingBarLayout(safeWidth, safeHeight, loadingOverlay->progress);
+        const UiRect& pr = layout.panelRect;
+        const UiRect& tr = layout.trackRect;
+        const UiRect& fr = layout.fillRect;
+
+        appendTextQuad(
+            uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f,
+            kFontSolidGlyph, kUiBorder);
+        appendTextQuad(
+            uiVerts, pr.x, pr.y, pr.w, pr.h,
+            kFontSolidGlyph, kUiBg);
+
+        const char* title = loadingOverlay->title ? loadingOverlay->title : "LOADING WORLD";
+        constexpr f32 kTitleScale = 2.0f;
+        const f32 titleW =
+            static_cast<f32>(std::strlen(title)) * static_cast<f32>(kFontGlyphSize) * kTitleScale;
+        appendTextString(
+            uiVerts, std::floor(pr.x + (pr.w - titleW) * 0.5f), pr.y + 24.0f,
+            kTitleScale, title, kUiText);
+
+        const char* sub = loadingOverlay->subtitle
+            ? loadingOverlay->subtitle
+            : "Generating surrounding terrain...";
+        constexpr f32 kSubScale = 1.25f;
+        const f32 subW =
+            static_cast<f32>(std::strlen(sub)) * static_cast<f32>(kFontGlyphSize) * kSubScale;
+        appendTextString(
+            uiVerts, std::floor(pr.x + (pr.w - subW) * 0.5f), pr.y + 52.0f,
+            kSubScale, sub, kUiTextDim);
+
+        // Progress bar track + crisp white border + fill bar
+        appendTextQuad(
+            uiVerts, tr.x - 1.0f, tr.y - 1.0f, tr.w + 2.0f, tr.h + 2.0f,
+            kFontSolidGlyph, kUiBorder);
+        appendTextQuad(
+            uiVerts, tr.x, tr.y, tr.w, tr.h,
+            kFontSolidGlyph, kUiBtn);
+        if (fr.w >= 1.0f) {
+            appendTextQuad(
+                uiVerts, fr.x, fr.y, fr.w, fr.h,
+                kFontSolidGlyph, kUiText);
+        }
+
+        const i32 pct = static_cast<i32>(std::lround(
+            std::clamp(loadingOverlay->progress, 0.0f, 1.0f) * 100.0f));
+        char pctBuf[64]{};
+        if (loadingOverlay->totalChunks > 0U) {
+            std::snprintf(
+                pctBuf,
+                sizeof(pctBuf),
+                "%d%%  (%u / %u chunks)",
+                pct,
+                loadingOverlay->loadedChunks,
+                loadingOverlay->totalChunks);
+        } else {
+            std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
+        }
+        constexpr f32 kPctScale = 1.35f;
+        const f32 pctW =
+            static_cast<f32>(std::strlen(pctBuf)) * static_cast<f32>(kFontGlyphSize) * kPctScale;
+        appendTextString(
+            uiVerts, std::floor(pr.x + (pr.w - pctW) * 0.5f), tr.y + tr.h + 14.0f,
+            kPctScale, pctBuf, kUiTextDim);
+    }
+
     // 6. Prefab Editor top banner (when active)
-    if (prefabEditorMode && !menuOpen) {
+    if (renderWorldScene && prefabEditorMode && !menuOpen && !loadingOpen) {
         constexpr const char* kBar = "PREFAB EDITOR  |  [F6] CAL & Center  |  [F7] SAVE  |  [F8] Menu";
         constexpr f32 kScale = 1.45f;
         const f32 textW = static_cast<f32>(std::strlen(kBar)) * static_cast<f32>(kFontGlyphSize) * kScale;
@@ -2864,6 +3434,8 @@ RenderStats Renderer::renderFrame(
 
     if (!uiVerts.empty()) {
         glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
         glNamedBufferSubData(
             textVbo_.id(),
             0,

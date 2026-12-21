@@ -70,8 +70,14 @@ struct ColumnMeta {
     }
 };
 
+enum class TerrainPreset : u8 {
+    Realistic = 0,
+    Superflat = 1,
+};
+
 struct TerrainConfig {
     WorldLayerType layerType = WorldLayerType::Overworld;
+    TerrainPreset preset = TerrainPreset::Realistic;
     i32 seed = 1337;
     i32 mineFloor = 1;
     i32 crustDepth = 6; // Diggable surface depth on Overworld before hitting Bedrock
@@ -79,6 +85,7 @@ struct TerrainConfig {
     i32 maxChunkY = 14;
     i32 waterLevel = 8;
     i32 snowLevel = 105;
+    f32 flatHeight = 15.0f;
     f32 continentFreq = 0.0014f; // Wider continents & RimWorld colony basins
     f32 ridgeFreq = 0.0042f;
     f32 warpAmp = 44.0f;

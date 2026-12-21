@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Types.hpp"
+#include "world/StorageSystem.hpp"
 
 #include <glm/vec3.hpp>
 
@@ -92,6 +93,34 @@ enum class BuildPieceType : u8 {
     Roof = 3,
 };
 
+enum class BuildMaterial : u8 {
+    Wood = 0,
+    Stone = 1,
+    Dirt = 2,
+};
+
+[[nodiscard]] constexpr const char* buildMaterialName(BuildMaterial mat) noexcept {
+    switch (mat) {
+        case BuildMaterial::Stone: return "Stone";
+        case BuildMaterial::Dirt:  return "Dirt";
+        case BuildMaterial::Wood:  return "Wood";
+    }
+    return "Wood";
+}
+
+[[nodiscard]] constexpr ResourceId buildMaterialToResource(BuildMaterial mat) noexcept {
+    switch (mat) {
+        case BuildMaterial::Stone: return ResourceId::Stone;
+        case BuildMaterial::Dirt:  return ResourceId::Dirt;
+        case BuildMaterial::Wood:  return ResourceId::Wood;
+    }
+    return ResourceId::Wood;
+}
+
+[[nodiscard]] constexpr BuildMaterial nextBuildMaterial(BuildMaterial mat) noexcept {
+    return static_cast<BuildMaterial>((static_cast<u8>(mat) + 1U) % 3U);
+}
+
 struct BuildCellKey {
     i32 gx = 0;
     i32 gy = 0;
@@ -115,6 +144,7 @@ struct BuildCellKeyHash {
 
 struct BuildPieceData {
     BuildCellKey key{};
+    BuildMaterial material = BuildMaterial::Wood;
     glm::vec3 worldCenter{0.0f}; // Pivot at bottom-center of piece in world space
     f32 yawRad = 0.0f;
     i32 woodCost = 2;
@@ -137,6 +167,25 @@ struct BuildPlacementPreview {
         case BuildPieceType::Roof:  return "Wood Roof";
     }
     return "Piece";
+}
+
+[[nodiscard]] constexpr const char* buildPieceName(BuildPieceType type, BuildMaterial mat) noexcept {
+    if (mat == BuildMaterial::Stone) {
+        switch (type) {
+            case BuildPieceType::Floor: return "Stone Floor";
+            case BuildPieceType::Wall:  return "Stone Wall";
+            case BuildPieceType::Ramp:  return "Stone Ramp";
+            case BuildPieceType::Roof:  return "Stone Roof";
+        }
+    } else if (mat == BuildMaterial::Dirt) {
+        switch (type) {
+            case BuildPieceType::Floor: return "Dirt Floor";
+            case BuildPieceType::Wall:  return "Dirt Wall";
+            case BuildPieceType::Ramp:  return "Dirt Ramp";
+            case BuildPieceType::Roof:  return "Dirt Roof";
+        }
+    }
+    return buildPieceName(type);
 }
 
 [[nodiscard]] constexpr const char* buildPieceShortName(BuildPieceType type) noexcept {

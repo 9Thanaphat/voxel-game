@@ -1,14 +1,20 @@
 #pragma once
 
+#include "core/BuildWheelUi.hpp"
 #include "core/ChatSystem.hpp"
+#include "core/ColonyUi.hpp"
 #include "core/CraftUi.hpp"
 #include "core/MainMenuUi.hpp"
 #include "core/SdlContext.hpp"
+#include "core/StorageUi.hpp"
 #include "core/Types.hpp"
 #include "core/WorldGenUi.hpp"
 #include "gfx/Renderer.hpp"
 #include "world/BuildSystem.hpp"
+#include "world/ColonySystem.hpp"
+#include "world/DayNightCycle.hpp"
 #include "world/PrefabSystem.hpp"
+#include "world/ToolSystem.hpp"
 #include "world/VoxelRaycast.hpp"
 #include "world/World.hpp"
 
@@ -26,6 +32,17 @@ struct AppConfig {
     i32 windowHeight = 720;
     WorldConfig world{};
     bool smokeTest = false;
+};
+
+enum class AppScreen : u8 {
+    MainMenu = 0,
+    Loading = 1,
+    Playing = 2,
+};
+
+enum class GameMode : u8 {
+    Overworld = 0,
+    PrefabSuperflat = 1,
 };
 
 struct PendingTreeRegrowth {
@@ -71,11 +88,29 @@ private:
     void closeChat();
     void toggleWorldGenUi();
     void toggleCraftUi();
+    void toggleColonyUi();
+    void openStorageUi(u32 crateId);
+    void closeStorageUi();
+    void closeBuildWheel(bool restoreMouse) noexcept;
+    void resetModalUiStates();
+    void restoreOverworldBuildEntities();
+    void initializeStarterVillage(i32 spawnX, i32 spawnZ);
+    void placeMockHouse(const glm::vec3& groundPos);
+    void spawnColonistEntities();
+    void suspendColonistEntities();
+    void updateColony(f32 dt);
+    void tryPlaceStorageCrate();
     void enterPrefabEditor();
     void exitPrefabEditorToMenu();
     void calculatePrefabBounds();
     void saveCurrentPrefab();
     void clearBuildPieces();
+    void clearWorldEntities(bool destroyMobs);
+    void resetPlayerToOverworldSpawn(bool flyMode);
+    void spawnInitialOverworldContent(i32 spawnX, i32 spawnZ);
+    void beginWorldSession(GameMode mode, bool showLoadingScreen);
+    void finishWorldLoading();
+    void exitToMainMenu();
     void tryPlaceBuildPiece();
     void tryChiselAddVoxel();
     void tryDemolishBuildPiece(bool carveOnly = true);
@@ -104,11 +139,31 @@ private:
     ChatSystem chat_;
     WorldGenUi worldGenUi_;
     CraftUi craftUi_;
+    ColonyUi colonyUi_;
+    StorageUi storageUi_;
+    BuildWheelUi buildWheelUi_;
     MainMenuUi mainMenuUi_;
+    DayNightState dayNight_;
+    ColonyManager colony_;
     bool restoreMouseAfterChat_ = false;
     bool restoreMouseAfterGenUi_ = false;
     bool restoreMouseAfterCraft_ = false;
+    bool restoreMouseAfterColonyUi_ = false;
+    bool restoreMouseAfterStorageUi_ = false;
+    bool restoreMouseAfterBuildWheel_ = false;
+    bool buildMode_ = false;
+    bool shovelFlattenMode_ = false;
+    bool bKeyHeld_ = false;
+    f32 bKeyHoldSec_ = 0.0f;
+    f32 digYieldAccum_ = 0.0f;
+    bool playerInColonyTerritory_ = false;
+    std::optional<StorageCrateHit> targetedCrate_;
     bool prefabEditorMode_ = false;
+    AppScreen screen_ = AppScreen::MainMenu;
+    GameMode activeGameMode_ = GameMode::Overworld;
+    glm::vec3 loadAnchorPos_{8.5f, 20.0f, 8.5f};
+    f32 loadingProgress_ = 0.0f;
+    WorldLoadProgress loadingStatus_{};
     std::optional<PrefabData> calculatedPrefab_;
     glm::vec3 prefabAnchorWorld_{0.0f};
     u32 nextPrefabIndex_ = 1U;
@@ -120,11 +175,13 @@ private:
     std::unordered_set<u64> choppedTreeKeys_;
     std::unordered_set<ColumnCoord, ColumnCoordHash> spawnedTreeColumns_;
     std::vector<PendingTreeRegrowth> pendingTreeRegrowth_;
-    i32 woodCount_ = 0;
-    std::array<i32, 4> buildPieceCounts_{{0, 0, 0, 0}};
+    PlayerMaterials materials_{};
     i32 chiselSizeIndex_ = 2; // 0: 1x (0.08m), 1: 2x (0.22m), 2: 3x (0.42m), 3: 4x (0.68m)
+    BuildPieceType activeBuildType_ = BuildPieceType::Floor;
+    BuildMaterial activeBuildMaterial_ = BuildMaterial::Wood;
     u8 buildRotOffset_ = 0;
     std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> buildPieces_;
+    std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> savedOverworldBuilds_;
     std::unordered_map<BuildCellKey, entt::entity, BuildCellKeyHash> buildPieceEntities_;
     std::optional<BuildPlacementPreview> buildPreview_;
 

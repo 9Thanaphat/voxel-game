@@ -27,25 +27,26 @@ This file defines mandatory invariants for all contributors and AI coding agents
 
 ## 3. OpenGL 4.6 Best Practices
 - Prefer **Direct State Access (DSA)** (`glCreateBuffers`, `glNamedBufferStorage`, `glCreateVertexArrays`, `glProgramUniform*`) over legacy global bind-state calls.
-- Keep vertex formats compact (`PackedVoxelVertex` = 4 bytes `uint32_t`). When extending to greedy meshing + texture arrays, keep vertex size <= 8 bytes (`uint32_t[2]`).
+- Keep vertex formats compact (`PackedVoxelVertex` = 8 bytes `uint32_t[2]` for voxel geometry + packed 4-channel light).
 - Verify `GL_NO_ERROR` and zero warnings from the OpenGL debug callback in Debug builds.
 
 ## 4. ECS (EnTT) Guidelines
 - **Never create 1 entity per voxel block.** Voxels live in contiguous `Chunk` arrays (`16x16x16` = 4 KiB).
-- Use EnTT for coarse simulation/render entities: Player, Camera, Chunks (`ChunkTag`, `ChunkGpuMesh`), Mobs, Items, Particles.
-
-## 6. UI Theme (Fixed Standard)
-- All in-game UI panels, menus, buttons, chat, and banners MUST use the unified monochrome theme:
-  - Translucent black background: `glm::vec4{0.02f, 0.02f, 0.03f, 0.78f}`
-  - Thin subtle white border: `glm::vec4{1.0f, 1.0f, 1.0f, 0.24f}`
-  - Button default / hover: `{0.09, 0.09, 0.11, 0.80}` / `{0.22, 0.22, 0.25, 0.92}`
-  - Crisp white text: `{1.0, 1.0, 1.0, 0.96}` (secondary: `{0.76, 0.76, 0.78, 0.88}`).
+- Use EnTT for coarse simulation/render entities: Player, Camera, Chunks (`ChunkTag`, `TerrainChunkTag`), Mobs, Trees, BuildPieces, Items, Particles.
 
 ## 5. Build & Verification
 - Always build with CMake presets before finishing a task:
   ```powershell
   cmake --preset clang-debug
   cmake --build --preset clang-debug
+  ctest --test-dir build/debug --output-on-failure
   .\build\debug\voxel_game.exe --smoke-test
   ```
 - Code must compile with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
+
+## 6. UI Theme (Fixed Standard)
+- All in-game UI panels, menus, buttons, chat, loading bar, and banners MUST use the unified monochrome theme:
+  - Translucent black background: `glm::vec4{0.02f, 0.02f, 0.03f, 0.78f}`
+  - Thin subtle white border: `glm::vec4{1.0f, 1.0f, 1.0f, 0.24f}`
+  - Button default / hover: `{0.09, 0.09, 0.11, 0.80}` / `{0.22, 0.22, 0.25, 0.92}`
+  - Crisp white text: `{1.0, 1.0, 1.0, 0.96}` (secondary: `{0.76, 0.76, 0.78, 0.88}`).

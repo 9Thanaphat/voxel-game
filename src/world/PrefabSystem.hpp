@@ -15,6 +15,7 @@ namespace voxel {
 
 struct PrefabPieceRecord {
     BuildCellKey key{};
+    BuildMaterial material = BuildMaterial::Wood;
     glm::vec3 localCenter{0.0f};
     f32 yawRad = 0.0f;
     i32 woodCost = 2;

@@ -19,6 +19,24 @@ struct MainMenuLayout {
     UiRect exitButtonRect{};
 };
 
+struct LoadingOverlayState {
+    bool active = false;
+    f32 progress = 0.0f; // Clamped [0..1]
+    u32 loadedChunks = 0;
+    u32 totalChunks = 0;
+    const char* title = "LOADING WORLD";
+    const char* subtitle = "Generating surrounding terrain...";
+};
+
+struct LoadingBarLayout {
+    UiRect panelRect{};
+    UiRect trackRect{};
+    UiRect fillRect{};
+};
+
+/// Computes centered loading panel + progress bar geometry inside (vw x vh).
+[[nodiscard]] LoadingBarLayout computeLoadingBarLayout(i32 vw, i32 vh, f32 progress) noexcept;
+
 /// Pure-CPU Main Menu UI with Play, Prefab, and Exit buttons.
 class MainMenuUi {
 public:

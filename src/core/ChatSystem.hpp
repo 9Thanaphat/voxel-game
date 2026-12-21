@@ -22,6 +22,7 @@ struct ChatMessage {
 /// Callbacks executed when slash commands run (decoupled from SDL/OpenGL).
 struct CommandCallbacks {
     std::function<void(i32)> setTimePreset;                   // 0:Day, 1:Sunset, 2:Night
+    std::function<void(f32)> setTimeSpeed;                    // /time speed <multiplier>
     std::function<bool(std::optional<bool>)> setFlyMode;      // nullopt=toggle; returns new state
     std::function<void(f32, f32, f32)> teleportPlayer;        // /tp x y z
     std::function<void(i32)> spawnMobs;                       // /spawn [count]
