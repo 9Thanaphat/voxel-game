@@ -144,6 +144,13 @@ add_library(voxel_world STATIC
     src/world/RiverSystem.cpp
     src/world/BuildSystem.cpp
     src/world/PrefabSystem.cpp
+    src/world/AnimationSystem.cpp
+    src/world/PlayerSkin.cpp
+    src/world/AssetCatalog.cpp
+    src/world/ModelImport.cpp
+    src/core/AssetBrowser.cpp
+    src/core/SkinEditor.cpp
+    src/core/AnimationEditor.cpp
 )
 
 target_include_directories(voxel_world PUBLIC

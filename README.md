@@ -49,3 +49,13 @@ cmake --build --preset clang-release
 - **F1 / F2 / F3 / F5**: Wireframe / Toggle Fly / Mob Paths / Reload foliage PNG textures
 - **F6 / F7 / F8** (Prefab Mode): Calculate & center bounds / Save `.prefab` / Return to Main Menu
 - **Esc**: Close UI panel / Release mouse / Cancel loading to Menu / Quit
+
+## Importing models in Asset Browser
+
+1. Open **Asset Browser** from the main menu and select **Import**.
+2. Choose a Wavefront `.obj` file. The model appears in the grid. Use the arrow buttons to change pages.
+3. Select the model to preview it in FPS or TPS. Right-drag the TPS viewport to orbit and use the wheel to zoom.
+4. Set its Type and Profile with the +/- buttons. **Edit animation** opens the selected shared profile with the imported mesh.
+5. To replace a held tool's visual model, choose the corresponding tool Type and press **Use in game**. Press it again to restore the built-in model. Press **Save** to apply changes.
+
+The importer supports OBJ positions and polygon faces, including relative vertex indices. Faces are triangulated and use flat normals. Models are centered horizontally and scaled to a maximum dimension of 0.7 world units, with the bottom at the grip origin. MTL materials, textures, skeletal rigs and animation files are not imported. Imported geometry and bindings are saved in the user's VoxelGame `assets.catalog` file. The source OBJ can be moved after saving.

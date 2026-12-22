@@ -5,6 +5,9 @@
 #include "core/ColonyUi.hpp"
 #include "core/CraftUi.hpp"
 #include "core/MainMenuUi.hpp"
+#include "core/AnimationEditor.hpp"
+#include "core/SkinEditor.hpp"
+#include "core/AssetBrowser.hpp"
 #include "core/StorageUi.hpp"
 #include "core/SpringSettingsUi.hpp"
 #include "core/WorldGenUi.hpp"
@@ -17,6 +20,7 @@
 #include "world/HeightmapMesher.hpp"
 #include "world/RiverSystem.hpp"
 #include "world/ToolSystem.hpp"
+#include "world/PlayerSkin.hpp"
 
 #include <entt/entt.hpp>
 #include <glm/vec3.hpp>
@@ -81,6 +85,15 @@ public:
         const std::filesystem::path& shaderDir,
         const std::filesystem::path& textureDir);
 
+    void setAnimationLibrary(const AnimationLibrary* library) noexcept { animations_ = library; }
+    void setAssetCatalog(const AssetCatalog* catalog) noexcept { assetCatalog_ = catalog; }
+    void updateImportedAssets(const AssetCatalog& catalog);
+    void renderAssetBrowser(const AssetBrowser& browser,i32 width,i32 height) const;
+    void updatePlayerSkin(const PlayerSkin& skin);
+    void renderSkinEditor(const SkinEditor& editor,i32 width,i32 height) const;
+    void renderAnimationEditor(const AnimationEditor& editor, i32 width, i32 height, const std::string& number,
+        std::optional<std::size_t> imported = std::nullopt) const;
+
     /// Re-reads assets/textures/foliage_*.png and re-uploads the texture array (F5).
     void reloadFoliageTextures();
 
@@ -132,6 +145,11 @@ public:
         const SpringSettingsUi* springSettingsUi = nullptr) const;
 
 private:
+    void setSkinNode(i32 node) const;
+    gl::Texture playerSkinTexture_;
+    GLint locUsePlayerSkin_=-1, locSkinNode_=-1;
+    const AnimationLibrary* animations_ = nullptr;
+    const AssetCatalog* assetCatalog_ = nullptr;
     struct WaterDraw {
         const GpuSubMesh* mesh;
         glm::vec3 origin;
@@ -271,6 +289,9 @@ private:
         u32 vertexCount = 0;
     };
     std::array<BuildUnitMesh, 4> buildMeshes_;
+    std::array<std::array<BuildUnitMesh, 5>, 4> toolMeshes_;
+    std::vector<BuildUnitMesh> importedMeshes_;
+    [[nodiscard]] const BuildUnitMesh* importedTool(ToolType tool) const noexcept;
 
     gl::Program riverProgram_;
     GLint locRiverViewProj_ = -1;

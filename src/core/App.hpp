@@ -5,6 +5,9 @@
 #include "core/ColonyUi.hpp"
 #include "core/CraftUi.hpp"
 #include "core/MainMenuUi.hpp"
+#include "core/AnimationEditor.hpp"
+#include "core/SkinEditor.hpp"
+#include "core/AssetBrowser.hpp"
 #include "core/SdlContext.hpp"
 #include "core/StorageUi.hpp"
 #include "core/SpringSettingsUi.hpp"
@@ -39,6 +42,9 @@ enum class AppScreen : u8 {
     MainMenu = 0,
     Loading = 1,
     Playing = 2,
+    AnimationEditor = 3,
+    SkinEditor = 4,
+    AssetBrowser = 5,
 };
 
 enum class GameMode : u8 {
@@ -146,6 +152,17 @@ private:
     SpringSettingsUi springSettingsUi_;
     BuildWheelUi buildWheelUi_;
     MainMenuUi mainMenuUi_;
+    AnimationEditor animationEditor_;
+    SkinEditor skinEditor_;
+    AssetBrowser assetBrowser_;
+    AssetCatalog assetCatalog_;
+    std::filesystem::path assetCatalogPath_;
+    bool animationFromBrowser_ = false;
+    PlayerSkin playerSkin_;
+    std::filesystem::path skinPath_;
+    AnimationLibrary animations_;
+    std::filesystem::path animationDirectory_;
+    std::string animationNumber_;
     DayNightState dayNight_;
     ColonyManager colony_;
     bool restoreMouseAfterChat_ = false;

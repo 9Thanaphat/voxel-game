@@ -2,6 +2,12 @@
 
 in vec3 v_WorldPos;
 in vec3 v_Normal;
+in vec3 v_LocalPos;
+in vec3 v_LocalNormal;
+
+uniform sampler2D u_PlayerSkin;
+uniform int u_UsePlayerSkin;
+uniform int u_SkinNode;
 
 uniform vec3 u_Color;
 uniform vec3 u_CameraPos;
@@ -17,6 +23,21 @@ uniform sampler2DShadow u_ShadowMap;
 uniform int u_ShadowsEnabled;
 
 out vec4 o_FragColor;
+
+vec3 playerSkinColor() {
+    vec3 p=v_LocalPos, n=v_LocalNormal;
+    int face=0;
+    vec2 uv;
+    if (n.x > 0.5) { face=0; uv=vec2(0.5-p.z,p.y); }
+    else if (n.x < -0.5) { face=1; uv=vec2(p.z+0.5,p.y); }
+    else if (n.y > 0.5) { face=2; uv=vec2(p.x+0.5,0.5-p.z); }
+    else if (n.y < -0.5) { face=3; uv=vec2(p.x+0.5,p.z+0.5); }
+    else if (n.z > 0.5) { face=4; uv=vec2(p.x+0.5,p.y); }
+    else { face=5; uv=vec2(0.5-p.x,p.y); }
+    ivec2 pixel=clamp(ivec2(floor(uv*16.0)),ivec2(0),ivec2(15));
+    vec4 sampled=texelFetch(u_PlayerSkin,ivec2(face*16,u_SkinNode*16)+pixel,0);
+    return sampled.a > 0.0 ? sampled.rgb : u_Color;
+}
 
 vec3 acesToneMap(vec3 x) {
     const float a = 2.51;
@@ -63,7 +84,8 @@ void main() {
     vec3 blockLightTerm = u_BlockLight * 1.35 * caveFaceShade;
 
     vec3 combinedLight = max(vec3(0.025), skyLightTerm + blockLightTerm);
-    vec3 graded = acesToneMap(u_Color * combinedLight * 1.12);
+    vec3 surfaceColor = u_UsePlayerSkin != 0 ? playerSkinColor() : u_Color;
+    vec3 graded = acesToneMap(surfaceColor * combinedLight * 1.12);
     float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
     graded = clamp(mix(vec3(luma), graded, 1.14), 0.0, 1.0);
 

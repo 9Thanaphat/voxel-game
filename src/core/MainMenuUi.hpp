@@ -10,6 +10,9 @@ enum class MainMenuAction : u8 {
     Play = 1,
     PrefabEditor = 2,
     Exit = 3,
+    AnimationEditor = 4,
+    SkinEditor = 5,
+    AssetBrowser = 6,
 };
 
 struct MainMenuLayout {
@@ -17,6 +20,9 @@ struct MainMenuLayout {
     UiRect playButtonRect{};
     UiRect prefabButtonRect{};
     UiRect exitButtonRect{};
+    UiRect animationButtonRect{};
+    UiRect skinButtonRect{};
+    UiRect assetButtonRect{};
 };
 
 struct LoadingOverlayState {

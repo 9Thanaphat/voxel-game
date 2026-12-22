@@ -7,19 +7,49 @@
 #include "world/SmoothTerrain.hpp"
 
 #include <glad/gl.h>
+#include <SDL3/SDL_dialog.h>
 #include <glm/glm.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
 namespace voxel {
 
 namespace {
+
+struct ModelDialogResult {
+    std::mutex mutex;
+    bool open=false, ready=false, failed=false;
+    std::optional<std::filesystem::path> path;
+};
+ModelDialogResult modelDialog;
+void SDLCALL modelDialogCallback(void*,const char* const* files,int) {
+    std::lock_guard lock(modelDialog.mutex);
+    modelDialog.failed=files==nullptr;
+    modelDialog.path.reset();
+    if (files && files[0]) {
+        std::u8string utf8;
+        for (const char* p=files[0];*p;++p) utf8.push_back(static_cast<char8_t>(static_cast<unsigned char>(*p)));
+        modelDialog.path=std::filesystem::path(utf8);
+    }
+    modelDialog.ready=true;
+}
+void openModelDialog(SDL_Window* window) {
+    {
+        std::lock_guard lock(modelDialog.mutex);
+        if (modelDialog.open) return;
+        modelDialog.open=true;
+    }
+    static const SDL_DialogFileFilter filter{"Wavefront OBJ","obj"};
+    SDL_ShowOpenFileDialog(modelDialogCallback,nullptr,window,&filter,1,nullptr,false);
+}
 
 [[nodiscard]] std::filesystem::path resolveShaderDir() {
     const std::filesystem::path localDir = std::filesystem::current_path() / "assets" / "shaders";
@@ -170,6 +200,18 @@ App::App(const AppConfig& config)
         GLAD_VERSION_MINOR(glVersion));
 
     renderer_ = std::make_unique<Renderer>(resolveShaderDir(), resolveTextureDir());
+    if (const char* data = std::getenv("LOCALAPPDATA")) animationDirectory_ = std::filesystem::path(data) / "VoxelGame" / "animations";
+    else if (const char* home = std::getenv("HOME")) animationDirectory_ = std::filesystem::path(home) / ".local/share/VoxelGame/animations";
+    else animationDirectory_ = std::filesystem::current_path() / "animations";
+    animations_.reload(animationDirectory_);
+    renderer_->setAnimationLibrary(&animations_);
+    assetCatalogPath_=animationDirectory_.parent_path()/"assets.catalog";
+    static_cast<void>(assetCatalog_.load(assetCatalogPath_));
+    renderer_->setAssetCatalog(&assetCatalog_);
+    renderer_->updateImportedAssets(assetCatalog_);
+    skinPath_=animationDirectory_.parent_path()/"player.skin";
+    static_cast<void>(playerSkin_.load(skinPath_));
+    renderer_->updatePlayerSkin(playerSkin_);
     {
         TerrainConfig initialDraft = config_.world.terrain;
         initialDraft.seed = config_.world.seed;
@@ -1963,8 +2005,162 @@ void App::updateMobs(f32 dt) {
 }
 
 void App::processEvents() {
+    std::optional<std::filesystem::path> importedPath;
+    bool dialogFailed=false;
+    {
+        std::lock_guard lock(modelDialog.mutex);
+        if (modelDialog.ready) {
+            importedPath=std::move(modelDialog.path);
+            dialogFailed=modelDialog.failed;
+            modelDialog.ready=modelDialog.open=false;
+        }
+    }
+    if (screen_==AppScreen::AssetBrowser) {
+        if (dialogFailed) assetBrowser_.message("File dialog failed");
+        if (importedPath) {
+            if (auto model=importObj(*importedPath)) {
+                assetBrowser_.imported(std::move(*model));
+                renderer_->updateImportedAssets(assetBrowser_.catalog());
+            } else assetBrowser_.message("Import failed. Check OBJ geometry and size.");
+        }
+    }
     SDL_Event event{};
     while (SDL_PollEvent(&event)) {
+        if (screen_ == AppScreen::AssetBrowser && event.type != SDL_EVENT_QUIT &&
+            event.type != SDL_EVENT_WINDOW_RESIZED) {
+            const auto exitBrowser=[&]() {
+                if (!assetBrowser_.requestExit()) return;
+                renderer_->updateImportedAssets(assetCatalog_);
+                screen_=AppScreen::MainMenu; mainMenuUi_.setOpen(true);
+            };
+            const auto saveBrowser=[&]() {
+                const bool ok=assetBrowser_.catalog().save(assetCatalogPath_);
+                assetBrowser_.saved(ok);
+                if (ok) assetCatalog_=assetBrowser_.catalog();
+            };
+            const auto loadBrowser=[&]() {
+                AssetCatalog loaded;
+                const bool ok=loaded.load(assetCatalogPath_);
+                assetBrowser_.loaded(ok,loaded);
+                if (ok) renderer_->updateImportedAssets(assetBrowser_.catalog());
+            };
+            if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+                const auto sc=event.key.scancode;
+                if (sc==SDL_SCANCODE_ESCAPE) exitBrowser();
+                else if (sc==SDL_SCANCODE_F) {
+                    const auto r=assetBrowserLayout(viewportWidth_,viewportHeight_).button(3);
+                    static_cast<void>(assetBrowser_.click(r.x+1,r.y+1,viewportWidth_,viewportHeight_));
+                } else if (sc==SDL_SCANCODE_S && (event.key.mod & SDL_KMOD_CTRL)) saveBrowser();
+                else if (sc==SDL_SCANCODE_O && (event.key.mod & SDL_KMOD_CTRL)) loadBrowser();
+                else if (sc==SDL_SCANCODE_SPACE) {
+                    const auto r=assetBrowserLayout(viewportWidth_,viewportHeight_).button(4);
+                    static_cast<void>(assetBrowser_.click(r.x+1,r.y+1,viewportWidth_,viewportHeight_));
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                const auto layout=assetBrowserLayout(viewportWidth_,viewportHeight_);
+                if (event.button.button==SDL_BUTTON_RIGHT && layout.preview.contains(event.button.x,event.button.y))
+                    assetBrowser_.drag(true);
+                else if (event.button.button==SDL_BUTTON_LEFT) {
+                    switch (assetBrowser_.click(event.button.x,event.button.y,viewportWidth_,viewportHeight_)) {
+                    case BrowserAction::Save: saveBrowser(); break;
+                    case BrowserAction::Load: loadBrowser(); break;
+                    case BrowserAction::Import: openModelDialog(window_.get()); break;
+                    case BrowserAction::Exit: exitBrowser(); break;
+                    case BrowserAction::Edit: {
+                        const auto target=profileTarget(assetBrowser_.catalog().binding(assetBrowser_.selected()).profile);
+                        if (target==AnimationTarget::Count) assetBrowser_.message("Select an animation profile first");
+                        else {
+                            animationEditor_.openTarget(animationDirectory_,target);
+                            animationFromBrowser_=true; screen_=AppScreen::AnimationEditor;
+                        }
+                        break;
+                    }
+                    default: break;
+                    }
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) assetBrowser_.drag(false);
+            else if (event.type == SDL_EVENT_MOUSE_MOTION) assetBrowser_.motion(event.motion.xrel,event.motion.yrel);
+            else if (event.type == SDL_EVENT_MOUSE_WHEEL) assetBrowser_.wheel(event.wheel.y);
+            continue;
+        }
+        if (screen_ == AppScreen::SkinEditor && event.type != SDL_EVENT_QUIT &&
+            event.type != SDL_EVENT_WINDOW_RESIZED) {
+            const auto exitSkin=[&]() {
+                if (!skinEditor_.requestExit()) return;
+                screen_=AppScreen::MainMenu; mainMenuUi_.setOpen(true);
+                renderer_->updatePlayerSkin(playerSkin_);
+            };
+            const auto saveSkin=[&]() {
+                if (skinEditor_.save(skinPath_)) playerSkin_=skinEditor_.skin();
+            };
+            if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+                const auto sc=event.key.scancode;
+                if (sc==SDL_SCANCODE_ESCAPE) exitSkin();
+                else if (sc==SDL_SCANCODE_F) skinEditor_.toggleView();
+                else if (sc==SDL_SCANCODE_S && (event.key.mod & SDL_KMOD_CTRL)) saveSkin();
+                else if (sc==SDL_SCANCODE_O && (event.key.mod & SDL_KMOD_CTRL)) skinEditor_.load(skinPath_);
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                const auto l=skinLayout(viewportWidth_,viewportHeight_);
+                const f32 x=event.button.x,y=event.button.y;
+                if (event.button.button==SDL_BUTTON_LEFT && l.button(4).contains(x,y)) exitSkin();
+                else if (event.button.button==SDL_BUTTON_LEFT && l.button(0).contains(x,y)) saveSkin();
+                else if (event.button.button==SDL_BUTTON_LEFT && l.button(1).contains(x,y)) skinEditor_.load(skinPath_);
+                else if (event.button.button==SDL_BUTTON_LEFT && l.button(2).contains(x,y)) skinEditor_.reset();
+                else if (event.button.button==SDL_BUTTON_LEFT && l.button(3).contains(x,y)) skinEditor_.toggleView();
+                else skinEditor_.down(x,y,event.button.button==SDL_BUTTON_RIGHT ? 3U : 1U,viewportWidth_,viewportHeight_);
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) skinEditor_.up();
+            else if (event.type == SDL_EVENT_MOUSE_MOTION) skinEditor_.move(event.motion.x,event.motion.y,
+                event.motion.xrel,event.motion.yrel,viewportWidth_,viewportHeight_);
+            else if (event.type == SDL_EVENT_MOUSE_WHEEL) skinEditor_.wheel(event.wheel.y);
+            continue;
+        }
+        if (screen_ == AppScreen::AnimationEditor && event.type != SDL_EVENT_QUIT &&
+            event.type != SDL_EVENT_WINDOW_RESIZED) {
+            const auto exitAnimation=[&]() {
+                if (!animationEditor_.requestExit()) return;
+                animations_.reload(animationDirectory_);
+                if (animationFromBrowser_) {
+                    animationFromBrowser_=false; screen_=AppScreen::AssetBrowser;
+                } else { screen_=AppScreen::MainMenu; mainMenuUi_.setOpen(true); }
+            };
+            if (event.type == SDL_EVENT_KEY_DOWN) {
+                const auto sc = event.key.scancode;
+                if (animationEditor_.editingNumber()) {
+                    if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+                        animationEditor_.acceptNumber(animationNumber_); SDL_StopTextInput(window_.get());
+                    } else if (sc == SDL_SCANCODE_BACKSPACE && !animationNumber_.empty()) animationNumber_.pop_back();
+                    else if (sc == SDL_SCANCODE_ESCAPE) { animationEditor_.cancelInput(); SDL_StopTextInput(window_.get()); }
+                } else if (!event.key.repeat) {
+                    if (sc == SDL_SCANCODE_ESCAPE) {
+                        exitAnimation();
+                    } else if (sc == SDL_SCANCODE_S && (event.key.mod & SDL_KMOD_CTRL)) { animationEditor_.save(); animations_.reload(animationDirectory_); }
+                    else if (sc == SDL_SCANCODE_W) animationEditor_.setMove(true);
+                    else if (sc == SDL_SCANCODE_E) animationEditor_.setMove(false);
+                    else if (sc == SDL_SCANCODE_F) animationEditor_.togglePerspective();
+                    else if (sc == SDL_SCANCODE_SPACE) animationEditor_.togglePlay();
+                    else if (sc == SDL_SCANCODE_I) animationEditor_.addKey();
+                    else if (sc == SDL_SCANCODE_DELETE) animationEditor_.deleteKey();
+                }
+            } else if (event.type == SDL_EVENT_TEXT_INPUT && animationEditor_.editingNumber() && event.text.text) {
+                if (animationNumber_.size() < 20) animationNumber_ += event.text.text;
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                const auto layout = animationEditorLayout(viewportWidth_, viewportHeight_);
+                if (event.button.button == SDL_BUTTON_LEFT && layout.control(11).contains(event.button.x, event.button.y)) {
+                    exitAnimation();
+                } else {
+                    const bool wasEditing = animationEditor_.editingNumber();
+                    const u8 button = event.button.button == SDL_BUTTON_RIGHT ? 2U :
+                        (event.button.button == SDL_BUTTON_MIDDLE ? 3U : 1U);
+                    animationEditor_.pointerDown(event.button.x, event.button.y, button, viewportWidth_, viewportHeight_);
+                    if (animationEditor_.editingNumber() && !wasEditing) { animationNumber_.clear(); SDL_StartTextInput(window_.get()); }
+                    else if (wasEditing && !animationEditor_.editingNumber()) SDL_StopTextInput(window_.get());
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) animationEditor_.pointerUp();
+            else if (event.type == SDL_EVENT_MOUSE_MOTION) animationEditor_.pointerMove(event.motion.x, event.motion.y,
+                event.motion.xrel, event.motion.yrel, viewportWidth_, viewportHeight_);
+            else if (event.type == SDL_EVENT_MOUSE_WHEEL) animationEditor_.wheel(event.wheel.y);
+            continue;
+        }
         switch (event.type) {
             case SDL_EVENT_QUIT:
                 running_ = false;
@@ -1996,6 +2192,19 @@ void App::processEvents() {
                             beginWorldSession(GameMode::Overworld, !config_.smokeTest);
                         } else if (action == MainMenuAction::PrefabEditor) {
                             enterPrefabEditor();
+                        } else if (action == MainMenuAction::AnimationEditor) {
+                            animationFromBrowser_=false;
+                            animationEditor_.open(animationDirectory_);
+                            mainMenuUi_.setOpen(false);
+                            screen_ = AppScreen::AnimationEditor;
+                        } else if (action == MainMenuAction::SkinEditor) {
+                            skinEditor_.open(playerSkin_);
+                            mainMenuUi_.setOpen(false);
+                            screen_=AppScreen::SkinEditor;
+                        } else if (action == MainMenuAction::AssetBrowser) {
+                            assetBrowser_.open(assetCatalog_);
+                            mainMenuUi_.setOpen(false);
+                            screen_=AppScreen::AssetBrowser;
                         } else if (action == MainMenuAction::Exit) {
                             running_ = false;
                         }
@@ -2382,6 +2591,11 @@ void App::processEvents() {
                     ctrl.body.onGround = false;
                 } else if (sc == SDL_SCANCODE_F3) {
                     showMobPaths_ = !showMobPaths_;
+                } else if (sc == SDL_SCANCODE_F4) {
+                    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+                    ctrl.thirdPerson = !ctrl.thirdPerson;
+                    chat_.addMessage(ctrl.thirdPerson ? "Camera: Third person" : "Camera: First person",
+                        glm::vec3{0.8f, 0.8f, 0.8f}, elapsedSec_);
                 } else if (sc == SDL_SCANCODE_F6 && prefabEditorMode_) {
                     calculatePrefabBounds();
                 } else if (sc == SDL_SCANCODE_F7 && prefabEditorMode_) {
@@ -2429,6 +2643,17 @@ void App::update(f32 dt) {
     const bool allowInput = (screen_ == AppScreen::Playing) && !mainMenuUi_.isOpen() && !chat_.isOpen() &&
                             !worldGenUi_.isOpen() && !craftUi_.isOpen() && !colonyUi_.isOpen() &&
                             !storageUi_.isOpen() && !buildWheelUi_.isOpen();
+
+    const f32 moveSpeed = std::hypot(ctrl.body.velocity.x, ctrl.body.velocity.z);
+    const f32 targetWalk = ctrl.body.onGround ? std::clamp(moveSpeed / 4.0f, 0.0f, 1.0f) : 0.0f;
+    const f32 blendStep = 1.0f - std::exp(-12.0f * dt);
+    ctrl.walkBlend += (targetWalk - ctrl.walkBlend) * blendStep;
+    ctrl.walkPhase = std::fmod(ctrl.walkPhase + dt * (3.0f + moveSpeed * 1.6f), 6.2831853f);
+    const bool acting = allowInput && mouseCaptured_ && leftMouseHeld_ && !buildMode_;
+    ctrl.actionBlend += ((acting ? 1.0f : 0.0f) - ctrl.actionBlend) * blendStep;
+    if (acting || ctrl.actionBlend > 0.01f) {
+        ctrl.actionPhase = std::fmod(ctrl.actionPhase + dt * 9.0f, 6.2831853f);
+    }
 
     if (ctrl.flyMode) {
         if (allowInput) {
@@ -2992,6 +3217,27 @@ void App::updateWindowTitle(
 }
 
 int App::run() {
+    if (config_.smokeTest) {
+        renderer_->renderAnimationEditor(animationEditor_, viewportWidth_, viewportHeight_, "");
+        skinEditor_.open(playerSkin_);
+        renderer_->renderSkinEditor(skinEditor_,viewportWidth_,viewportHeight_);
+        assetBrowser_.open(assetCatalog_);
+        renderer_->renderAssetBrowser(assetBrowser_,viewportWidth_,viewportHeight_);
+        AssetCatalog smokeCatalog;
+        ImportedModel sample;
+        sample.name="Smoke mesh";
+        sample.vertices={{{0,0,0},{0,0,1}},{{.5f,0,0},{0,0,1}},{{0,.5f,0},{0,0,1}}};
+        if (!smokeCatalog.add(std::move(sample))) return 1;
+        assetBrowser_.open(smokeCatalog);
+        renderer_->updateImportedAssets(smokeCatalog);
+        renderer_->renderAssetBrowser(assetBrowser_,viewportWidth_,viewportHeight_);
+        renderer_->updateImportedAssets(assetCatalog_);
+        static_cast<void>(assetBrowser_.requestExit());
+        if (glGetError() != GL_NO_ERROR) {
+            std::fprintf(stderr, "Animation editor smoke test failed: OpenGL error\n");
+            return 1;
+        }
+    }
     const u64 startTicksNs = SDL_GetTicksNS();
     u64 prevTicksNs = startTicksNs;
     f64 titleTimerSec = 0.0;
@@ -3042,6 +3288,31 @@ int App::run() {
                 titleTimerSec = 0.0;
                 fpsFrames = 0;
             }
+            continue;
+        }
+
+        if (screen_ == AppScreen::AnimationEditor) {
+            animationEditor_.tick(dt);
+            const std::optional<std::size_t> imported=animationFromBrowser_ &&
+                assetBrowser_.catalog().model(assetBrowser_.selected()) ?
+                std::optional<std::size_t>{assetBrowser_.selected()} : std::nullopt;
+            renderer_->renderAnimationEditor(animationEditor_, viewportWidth_, viewportHeight_, animationNumber_,imported);
+            SDL_GL_SwapWindow(window_.get());
+            continue;
+        }
+        if (screen_ == AppScreen::SkinEditor) {
+            if (skinEditor_.changed()) {
+                renderer_->updatePlayerSkin(skinEditor_.skin());
+                skinEditor_.clearChanged();
+            }
+            renderer_->renderSkinEditor(skinEditor_,viewportWidth_,viewportHeight_);
+            SDL_GL_SwapWindow(window_.get());
+            continue;
+        }
+        if (screen_ == AppScreen::AssetBrowser) {
+            assetBrowser_.tick(dt);
+            renderer_->renderAssetBrowser(assetBrowser_,viewportWidth_,viewportHeight_);
+            SDL_GL_SwapWindow(window_.get());
             continue;
         }
 

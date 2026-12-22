@@ -1,4 +1,7 @@
 #include "core/BuildWheelUi.hpp"
+#include "core/AnimationEditor.hpp"
+#include "core/SkinEditor.hpp"
+#include "core/AssetBrowser.hpp"
 #include "core/ChatSystem.hpp"
 #include "core/ColonyUi.hpp"
 #include "core/CraftUi.hpp"
@@ -8,6 +11,7 @@
 #include "core/WorldGenUi.hpp"
 #include "gfx/Frustum.hpp"
 #include "world/BuildSystem.hpp"
+#include "world/AnimationSystem.hpp"
 #include "world/ColonySystem.hpp"
 #include "world/DayNightCycle.hpp"
 #include "world/PrefabSystem.hpp"
@@ -35,6 +39,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <thread>
 
@@ -1898,10 +1903,188 @@ void testMainMenuUi() {
     menu.onMouseMove(layout.prefabButtonRect.x + 10.0f, layout.prefabButtonRect.y + 10.0f, 1280, 720);
     CHECK(menu.hoveredButton() == 1);
     menu.onMouseMove(layout.exitButtonRect.x + 10.0f, layout.exitButtonRect.y + 10.0f, 1280, 720);
-    CHECK(menu.hoveredButton() == 2);
+    CHECK(menu.hoveredButton() == 5);
+    CHECK(menu.onMouseDown(layout.assetButtonRect.x+10,layout.assetButtonRect.y+10,1280,720)==MainMenuAction::AssetBrowser);
+    CHECK(menu.onMouseDown(layout.animationButtonRect.x + 10, layout.animationButtonRect.y + 10, 1280, 720)
+          == MainMenuAction::AnimationEditor);
+    CHECK(menu.onMouseDown(layout.skinButtonRect.x+10,layout.skinButtonRect.y+10,1280,720)==MainMenuAction::SkinEditor);
     menu.setOpen(false);
     CHECK(!menu.isOpen());
     CHECK(menu.hoveredButton() == -1);
+}
+
+void testAssetBrowser() {
+    using namespace voxel;
+    AssetCatalog catalog;
+    CHECK(catalog.profileFor(ToolType::Axe)==AssetProfile::Axe);
+    CHECK(profileTarget(AssetProfile::None)==AnimationTarget::Count);
+    AssetBrowser browser;
+    browser.open(catalog);
+    const auto layout=assetBrowserLayout(1280,720);
+    const auto card=layout.card(2);
+    static_cast<void>(browser.click(card.x+5,card.y+5,1280,720));
+    CHECK(browser.selected()==2);
+    const auto view=layout.button(3);
+    static_cast<void>(browser.click(view.x+2,view.y+2,1280,720));
+    CHECK(browser.fps());
+    const auto profile=layout.button(8);
+    static_cast<void>(browser.click(profile.x+2,profile.y+2,1280,720));
+    CHECK(browser.catalog().binding(2).profile==AssetProfile::Chisel);
+    CHECK(!browser.requestExit());
+    CHECK(browser.requestExit());
+    const std::filesystem::path path="voxel_asset_test/assets.catalog";
+    CHECK(browser.catalog().save(path));
+    CHECK(catalog.load(path));
+    CHECK(catalog.profileFor(ToolType::Shovel)==AssetProfile::Chisel);
+    browser.saved(true);
+    CHECK(browser.requestExit());
+    {
+        std::ofstream bad(path,std::ios::trunc);
+        bad << "VOXEL_ASSETS 1 999 0";
+    }
+    CHECK(!catalog.load(path));
+    CHECK(catalog.profileFor(ToolType::Shovel)==AssetProfile::Chisel);
+    std::error_code ec;
+    std::filesystem::remove(path,ec);
+    std::filesystem::remove(path.parent_path(),ec);
+    AnimationEditor editor;
+    editor.openTarget("voxel_asset_test",AnimationTarget::Chisel);
+    CHECK(editor.target()==AnimationTarget::Chisel);
+}
+
+void testModelImport() {
+    using namespace voxel;
+    const std::filesystem::path dir="voxel_import_test";
+    std::error_code ec;
+    std::filesystem::create_directories(dir,ec);
+    const auto obj=dir/"sample.obj";
+    {
+        std::ofstream out(obj);
+        out << "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1\n";
+    }
+    auto model=importObj(obj);
+    CHECK(model.has_value());
+    if (model) {
+        CHECK(model->vertices.size()==6);
+        AssetCatalog catalog;
+        CHECK(catalog.add(std::move(*model)));
+        catalog.set(kAssetCount,{AssetType::Axe,AssetProfile::Pickaxe});
+        CHECK(catalog.toggleReplacement(kAssetCount));
+        ImportedModel extra=*catalog.model(kAssetCount);
+        extra.name="Second";
+        CHECK(catalog.add(std::move(extra)));
+        CHECK(catalog.replacement(ToolType::Axe)==kAssetCount);
+        CHECK(catalog.profileFor(ToolType::Axe)==AssetProfile::Pickaxe);
+        const auto file=dir/"assets.catalog";
+        CHECK(catalog.save(file));
+        AssetCatalog loaded;
+        CHECK(loaded.load(file));
+        CHECK(loaded.replacement(ToolType::Axe)==kAssetCount);
+        CHECK(loaded.model(kAssetCount) && loaded.model(kAssetCount)->vertices.size()==6);
+        AssetBrowser browser;
+        browser.open(loaded);
+        const auto next=assetBrowserLayout(1280,720).button(12);
+        static_cast<void>(browser.click(next.x+1,next.y+1,1280,720));
+        CHECK(browser.page()==1);
+        const auto prev=assetBrowserLayout(1280,720).button(11);
+        static_cast<void>(browser.click(prev.x+1,prev.y+1,1280,720));
+        const auto card=assetBrowserLayout(1280,720).card(5);
+        static_cast<void>(browser.click(card.x+1,card.y+1,1280,720));
+        CHECK(browser.usingInGame());
+        std::filesystem::remove(file,ec);
+    }
+    {
+        std::ofstream out(obj);
+        out << "v 0 0 0\nf 1 2 3\n";
+    }
+    CHECK(!importObj(obj));
+    std::filesystem::remove(obj,ec);
+    std::filesystem::remove(dir,ec);
+}
+
+void testPlayerSkin() {
+    using namespace voxel;
+    PlayerSkin skin;
+    constexpr SkinPixel red{240,20,10,255};
+    skin.paint(2,1,4,3,7,red);
+    CHECK(skin.composite(1,4,3,7)==red);
+    CHECK(skin.atlas().size()==static_cast<std::size_t>(kSkinWidth*kSkinHeight));
+    const std::filesystem::path path="voxel_skin_test/player.skin";
+    CHECK(skin.save(path));
+    PlayerSkin loaded;
+    CHECK(loaded.load(path));
+    CHECK(loaded.composite(1,4,3,7)==red);
+    loaded.paint(2,1,4,3,7,{});
+    CHECK(!(loaded.composite(1,4,3,7)==red));
+    SkinEditor editor;
+    editor.open(loaded);
+    editor.toggleView();
+    CHECK(editor.fps());
+    std::error_code ec;
+    std::filesystem::remove(path,ec);
+    std::filesystem::remove(path.parent_path(),ec);
+}
+
+void testAnimationClips() {
+    using namespace voxel;
+    auto clip = makeAnimationClip(AnimationTarget::PlayerWalk);
+    CHECK(clip.keys.size() >= 2);
+    clip.keys = {{0, std::vector<JointPose>(animationRig(AnimationTarget::PlayerWalk).size())},
+                 {24, std::vector<JointPose>(animationRig(AnimationTarget::PlayerWalk).size())}};
+    clip.keys.front().joints[1].translation.x = 0;
+    clip.keys.back().joints[1].translation.x = 2;
+    const auto mid = sampleAnimation(clip, 12, false);
+    CHECK(std::abs(mid[1].translation.x - 1) < 1e-4f);
+    const auto matrices = evaluateRig(AnimationTarget::PlayerWalk, mid);
+    CHECK(matrices.size() == animationRig(AnimationTarget::PlayerWalk).size());
+    CHECK(!playerDetails().empty());
+    for (const auto& detail : playerDetails()) CHECK(detail.node < matrices.size());
+    const auto arms = firstPersonArms(clip.keys.front().joints);
+    CHECK(arms.size() == matrices.size());
+    const auto grip = toolGrip(arms);
+    CHECK(std::isfinite(grip[3].x) && std::isfinite(grip[3].y) && std::isfinite(grip[3].z));
+    const std::filesystem::path path = "voxel_animation_test/walk.anim";
+    CHECK(saveAnimation(path, AnimationTarget::PlayerWalk, clip));
+    const auto loaded = loadAnimation(path, AnimationTarget::PlayerWalk);
+    CHECK(loaded.has_value());
+    CHECK(!loadAnimation(path, AnimationTarget::PlayerIdle).has_value());
+    if (loaded) CHECK(std::abs(sampleAnimation(*loaded, 12, false)[1].translation.x - 1) < 1e-4f);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(path.parent_path(), ec);
+}
+
+void testAnimationEditor() {
+    using namespace voxel;
+    AnimationEditor editor;
+    const std::filesystem::path dir="voxel_editor_test";
+    editor.open(dir);
+    editor.togglePerspective();
+    CHECK(editor.firstPerson());
+    CHECK(editor.jointCount() == 4);
+    editor.togglePerspective();
+    CHECK(!editor.firstPerson());
+    const auto layout=animationEditorLayout(1280,720);
+    const auto field=layout.field(0);
+    editor.pointerDown(field.x+5,field.y+5,1,1280,720);
+    CHECK(editor.editingNumber());
+    editor.acceptNumber("1.5");
+    CHECK(editor.dirty());
+    CHECK(std::abs(editor.pose()[static_cast<std::size_t>(editor.joint())].translation.x-1.5f)<1e-4f);
+    editor.save();
+    CHECK(!editor.dirty());
+    editor.addKey();
+    editor.deleteKey();
+    CHECK(!editor.requestExit());
+    editor.load();
+    editor.load();
+    CHECK(!editor.dirty());
+    editor.togglePlay();
+    editor.tick(.1f);
+    CHECK(editor.frame()>0);
+    std::error_code ec;
+    std::filesystem::remove(dir/"player_idle.anim",ec);
+    std::filesystem::remove(dir,ec);
 }
 
 void testPrefabCalCenterSaveLoad() {
@@ -2174,6 +2357,11 @@ int main() {
     testSplineRiverAndDynamicWater();
     testFortniteBuildSystem();
     testMainMenuUi();
+    testAnimationClips();
+    testAnimationEditor();
+    testPlayerSkin();
+    testAssetBrowser();
+    testModelImport();
     testPrefabCalCenterSaveLoad();
     testLoadingBarAndSuperflatTerrain();
     testDayNightStorageAndColonySystems();

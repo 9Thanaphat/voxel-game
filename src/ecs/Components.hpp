@@ -77,6 +77,11 @@ struct PlayerController {
     PlayerBody body{};
     PhysicsParams physics{};
     bool flyMode = false;
+    bool thirdPerson = false;
+    f32 walkPhase = 0.0f;
+    f32 walkBlend = 0.0f;
+    f32 actionPhase = 0.0f;
+    f32 actionBlend = 0.0f;
     f32 flySpeed = 24.0f;
     f32 flyFastMultiplier = 2.5f;
     f32 mouseSensitivity = 0.12f;

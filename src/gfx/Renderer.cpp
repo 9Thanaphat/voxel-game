@@ -324,6 +324,15 @@ struct EntityVertex {
     glm::vec3 normal;
 };
 
+[[nodiscard]] glm::mat4 playerDetailModel(const glm::mat4& joint, const RigDetail& detail) {
+    glm::mat4 m=glm::translate(joint,detail.offset);
+    m=glm::rotate(m,glm::radians(detail.rotation.z),glm::vec3{0,0,1});
+    m=glm::rotate(m,glm::radians(detail.rotation.y),glm::vec3{0,1,0});
+    m=glm::rotate(m,glm::radians(detail.rotation.x),glm::vec3{1,0,0});
+    m=glm::translate(m,glm::vec3{0,-detail.size.y*.5f,0});
+    return glm::scale(m,detail.size);
+}
+
 // Unit cube with feet centered at (0, 0, 0), spanning X,Z in [-0.5, 0.5] and Y in [0, 1] (CCW)
 constexpr std::array<EntityVertex, 36> kUnitCubeVerts = {{
     // +X
@@ -407,6 +416,71 @@ void appendEntityQuad(
     out.push_back(EntityVertex{c, n});
     out.push_back(EntityVertex{d, n});
     out.push_back(EntityVertex{a, n});
+}
+
+// Beveled, extruded convex profiles for the first-person tool models.
+void appendToolProfile(std::vector<EntityVertex>& out, std::vector<glm::vec2> points,
+    f32 thickness, f32 inset, f32 z = 0.0f) {
+    f32 area = 0.0f;
+    glm::vec2 center{0.0f};
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const auto a = points[i];
+        const auto b = points[(i + 1U) % points.size()];
+        area += a.x * b.y - b.x * a.y;
+        center += a;
+    }
+    center /= static_cast<f32>(points.size());
+    if (area < 0.0f) std::reverse(points.begin(), points.end());
+    const auto at = [](glm::vec2 p, f32 depth) { return glm::vec3{p.x, p.y, depth}; };
+    const f32 front = z + thickness * 0.5f, back = z - thickness * 0.5f;
+    const f32 bevel = thickness * 0.20f;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const std::size_t j = (i + 1U) % points.size();
+        const glm::vec2 a = points[i], b = points[j];
+        const glm::vec2 ai = center + (a - center) * inset, bi = center + (b - center) * inset;
+        appendEntityQuad(out, at(a, front - bevel), at(b, front - bevel), at(bi, front), at(ai, front));
+        appendEntityQuad(out, at(b, back + bevel), at(a, back + bevel), at(ai, back), at(bi, back));
+        appendEntityQuad(out, at(a, front - bevel), at(a, back + bevel), at(b, back + bevel), at(b, front - bevel));
+    }
+    for (std::size_t i = 1; i + 1U < points.size(); ++i) {
+        const auto inner = [&](std::size_t j) { return center + (points[j] - center) * inset; };
+        for (const std::size_t j : {std::size_t{0}, i, i + 1U}) out.push_back({at(inner(j), front), {0, 0, 1}});
+        for (const std::size_t j : {std::size_t{0}, i + 1U, i}) out.push_back({at(inner(j), back), {0, 0, -1}});
+    }
+}
+
+[[nodiscard]] std::array<std::vector<EntityVertex>, 5> makeToolModel(ToolType tool) {
+    std::array<std::vector<EntityVertex>, 5> parts;
+    const auto profile = [&](std::size_t material, std::initializer_list<glm::vec2> outline, f32 depth, f32 inset = 0.88f, f32 z = 0.0f) {
+        appendToolProfile(parts[material], std::vector<glm::vec2>(outline), depth, inset, z);
+    };
+    const f32 top = tool == ToolType::Chisel ? 0.43f : (tool == ToolType::Shovel ? 0.61f : 0.66f);
+    const f32 width = tool == ToolType::Chisel ? 0.055f : 0.035f;
+    profile(0, {{-width, 0}, {width * 1.15f, 0}, {width, top}, {-width * 0.8f, top}}, width * 1.8f);
+    profile(1, {{-width, 0.07f}, {width, 0.07f}, {width, 0.23f}, {-width, 0.23f}}, width * 1.9f);
+    for (const f32 y : {0.09f, 0.15f, 0.21f}) {
+        profile(4, {{-width, y}, {width, y}, {width, y + 0.012f}, {-width, y + 0.012f}}, width * 2.0f);
+    }
+    if (tool == ToolType::Axe) {
+        profile(2, {{-0.10f, 0.54f}, {0.08f, 0.51f}, {0.15f, 0.67f}, {-0.10f, 0.69f}}, 0.14f);
+        profile(2, {{0.02f, 0.52f}, {0.22f, 0.42f}, {0.29f, 0.57f}, {0.24f, 0.73f}, {0.07f, 0.68f}}, 0.10f);
+        profile(3, {{0.20f, 0.43f}, {0.26f, 0.46f}, {0.32f, 0.58f}, {0.27f, 0.73f}, {0.23f, 0.72f}}, 0.045f);
+    } else if (tool == ToolType::Pickaxe) {
+        profile(2, {{-0.12f, 0.55f}, {0.12f, 0.55f}, {0.10f, 0.70f}, {-0.10f, 0.70f}}, 0.14f);
+        for (const f32 s : {-1.0f, 1.0f}) {
+            profile(2, {{s * 0.06f, 0.56f}, {s * 0.25f, 0.52f}, {s * 0.30f, 0.61f}, {s * 0.07f, 0.69f}}, 0.105f);
+            profile(3, {{s * 0.23f, 0.53f}, {s * 0.34f, 0.43f}, {s * 0.30f, 0.62f}}, 0.07f);
+        }
+    } else if (tool == ToolType::Shovel) {
+        profile(2, {{-0.10f, 0.52f}, {0.10f, 0.52f}, {0.17f, 0.75f}, {0.10f, 0.84f}, {-0.10f, 0.84f}, {-0.17f, 0.75f}}, 0.06f);
+        profile(3, {{-0.10f, 0.80f}, {0.10f, 0.80f}, {0.07f, 0.88f}, {-0.07f, 0.88f}}, 0.035f);
+        profile(3, {{-0.025f, 0.53f}, {0.025f, 0.53f}, {0.018f, 0.77f}, {-0.018f, 0.77f}}, 0.018f, 0.88f, 0.034f);
+    } else {
+        profile(4, {{-0.064f, 0.37f}, {0.064f, 0.37f}, {0.064f, 0.44f}, {-0.064f, 0.44f}}, 0.115f);
+        profile(2, {{-0.037f, 0.42f}, {0.037f, 0.42f}, {0.042f, 0.65f}, {-0.042f, 0.65f}}, 0.055f);
+        profile(3, {{-0.042f, 0.62f}, {0.042f, 0.62f}, {0.06f, 0.71f}, {-0.06f, 0.71f}}, 0.026f);
+    }
+    return parts;
 }
 
 [[nodiscard]] std::vector<EntityVertex> buildBoxPieceVerts(
@@ -771,6 +845,13 @@ Renderer::Renderer(
     locEntityViewProj_ = glGetUniformLocation(entityProgram_.id(), "u_ViewProj");
     locEntityModel_ = glGetUniformLocation(entityProgram_.id(), "u_Model");
     locEntityColor_ = glGetUniformLocation(entityProgram_.id(), "u_Color");
+    locUsePlayerSkin_=glGetUniformLocation(entityProgram_.id(),"u_UsePlayerSkin");
+    locSkinNode_=glGetUniformLocation(entityProgram_.id(),"u_SkinNode");
+    glProgramUniform1i(entityProgram_.id(),glGetUniformLocation(entityProgram_.id(),"u_PlayerSkin"),3);
+    playerSkinTexture_=gl::createTexture(GL_TEXTURE_2D);
+    glTextureStorage2D(playerSkinTexture_.id(),1,GL_RGBA8,kSkinWidth,kSkinHeight);
+    glTextureParameteri(playerSkinTexture_.id(),GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTextureParameteri(playerSkinTexture_.id(),GL_TEXTURE_MAG_FILTER,GL_NEAREST);
     locEntityCameraPos_ = glGetUniformLocation(entityProgram_.id(), "u_CameraPos");
     locEntitySkyColor_ = glGetUniformLocation(entityProgram_.id(), "u_SkyColor");
     locEntitySunDir_ = glGetUniformLocation(entityProgram_.id(), "u_SunDir");
@@ -1111,6 +1192,14 @@ Renderer::Renderer(
 
     uploadEntityVertList(capsuleVao_, capsuleVbo_, capsuleVertCount_, buildCapsuleVerts(16, 6));
     uploadEntityCubeMesh(cubeVao_, cubeVbo_);
+    for (std::size_t tool = 0; tool < toolMeshes_.size(); ++tool) {
+        const auto parts = makeToolModel(static_cast<ToolType>(tool + 1U));
+        for (std::size_t material = 0; material < parts.size(); ++material) {
+            if (parts[material].empty()) continue;
+            auto& mesh = toolMeshes_[tool][material];
+            uploadEntityVertList(mesh.vao, mesh.vbo, mesh.vertexCount, parts[material]);
+        }
+    }
 
     // Build-piece unit meshes matching src/world/BuildSystem.cpp dimensions
     {
@@ -1369,7 +1458,12 @@ RenderStats Renderer::renderFrame(
     std::vector<OverheadLabel> overheadLabels;
 
     RenderStats stats{};
-    const auto& camTransform = registry.get<Transform>(cameraEntity);
+    Transform camTransform = registry.get<Transform>(cameraEntity);
+    const auto* playerController = registry.try_get<PlayerController>(cameraEntity);
+    if (playerController && playerController->thirdPerson && renderWorldScene) {
+        camTransform.position -= camTransform.forward() * 3.5f;
+        camTransform.position.y += 0.45f;
+    }
     const auto& camera = registry.get<Camera>(cameraEntity);
 
     if (renderWorldScene) {
@@ -1874,6 +1968,80 @@ RenderStats Renderer::renderFrame(
             stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
         }
 
+        if (playerController && playerController->thirdPerson) {
+            glUseProgram(entityProgram_.id());
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+            glProgramUniform3fv(entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+            glProgramUniform3fv(entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+            glProgramUniform3fv(entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+            glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+            glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+            glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+            glProgramUniform1i(entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+            glProgramUniform3f(entityProgram_.id(), locEntityBlockLight_, 0.0f, 0.0f, 0.0f);
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+            glBindVertexArray(cubeVao_.id());
+            const glm::vec3 forward = camTransform.forwardXZ();
+            glm::mat4 root = glm::translate(glm::mat4{1.0f}, playerController->body.position);
+            root = glm::rotate(root, std::atan2(forward.x, forward.z), glm::vec3{0, 1, 0});
+            const auto pose=playerAnimationPose(animations_, playerController->walkPhase, playerController->walkBlend,
+                playerController->actionPhase, playerController->actionBlend, static_cast<f32>(nowSec), camTransform.pitchDeg);
+            const auto rig=evaluateRig(AnimationTarget::PlayerIdle,pose);
+            const auto& nodes=animationRig(AnimationTarget::PlayerIdle);
+            for (std::size_t i=0;i<nodes.size();++i) {
+                if (nodes[i].boxSize.x <= 0) continue;
+                setSkinNode(static_cast<i32>(i));
+                const glm::mat4 model=glm::scale(glm::translate(root*rig[i],nodes[i].boxOffset),nodes[i].boxSize);
+                glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
+                glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(nodes[i].color));
+                glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
+            }
+            setSkinNode(-1);
+            for (const auto& detail : playerDetails()) {
+                const glm::mat4 model=playerDetailModel(root*rig[detail.node],detail);
+                glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
+                glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(detail.color));
+                glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
+            }
+            const ToolType held = toolForHotbarSlot(playerController->hotbarIndex);
+            if (held >= ToolType::Axe && held <= ToolType::Chisel) {
+                glm::mat4 grip = root * toolGrip(rig);
+                const auto profile = assetCatalog_ ? assetCatalog_->profileFor(held) :
+                    static_cast<AssetProfile>(static_cast<u8>(held));
+                const auto target = profileTarget(profile);
+                if (target != AnimationTarget::Count && animations_ && animations_->get(target)) {
+                    const auto& clip = *animations_->get(target);
+                    const f32 f = playerController->actionBlend > .01f ?
+                        playerController->actionPhase/6.2831853f*static_cast<f32>(clip.frames) : 0;
+                    grip *= evaluateRig(target,sampleAnimation(clip,f,true))[0];
+                }
+                if (const auto* mesh=importedTool(held)) {
+                    const glm::vec3 color{.55f,.58f,.62f};
+                    glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(grip));
+                    glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(color));
+                    glBindVertexArray(mesh->vao.id());
+                    glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(mesh->vertexCount));
+                    stats.trianglesDrawn+=mesh->vertexCount/3U;
+                } else {
+                constexpr std::array<glm::vec3,5> colors{{{.44f,.25f,.12f},{.20f,.12f,.07f},{.39f,.45f,.49f},{.69f,.75f,.78f},{.55f,.37f,.18f}}};
+                const auto& parts=toolMeshes_[static_cast<std::size_t>(held)-1U];
+                for (std::size_t i=0;i<parts.size();++i) {
+                    if (!parts[i].vertexCount) continue;
+                    glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(grip));
+                    glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(colors[i]));
+                    glBindVertexArray(parts[i].vao.id());
+                    glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(parts[i].vertexCount));
+                    stats.trianglesDrawn += parts[i].vertexCount/3U;
+                }
+                }
+                glBindVertexArray(cubeVao_.id());
+            }
+            boundEntityShader = true;
+        }
+
         // ---------------- Pass 1.54: Colony NPC Capsules + Storage Crates (Overworld only) ----------------
         if (colony != nullptr && colony->initialized() && (hotbarHud == nullptr || hotbarHud->isHeightmap)) {
             const auto colonistView = registry.view<const ColonistTag, const MobBody>();
@@ -2200,7 +2368,7 @@ RenderStats Renderer::renderFrame(
             glBindVertexArray(cubeVao_.id());
         }
 
-        // ---------------- Pass 1.59: natural stone-rimmed mountain spring heads ----------------
+        // ---------------- Pass 1.59: water spring markers ----------------
         const auto springTerrainView = registry.view<const TerrainChunkTag>();
         for (const auto [entity, tTag] : springTerrainView.each()) {
             if (tTag.springHeads.empty()) {
@@ -2231,37 +2399,17 @@ RenderStats Renderer::renderFrame(
                     boundEntityShader = true;
                 }
 
-                // 5 mossy stone boulders encircling the spring lip
-                constexpr i32 kRocks = 5;
-                constexpr f32 kTwoPi = 6.28318530717958647692f;
-                const glm::vec3 rockCol{0.38f, 0.42f, 0.46f};
+                const glm::vec3 springColor{0.12f, 0.60f, 0.82f};
                 const glm::vec3 zeroLight{0.0f};
                 glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
                 glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
-                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(rockCol));
-
-                for (i32 r = 0; r < kRocks; ++r) {
-                    const f32 ang = (kTwoPi * static_cast<f32>(r)) / static_cast<f32>(kRocks) + 0.3f;
-                    const f32 rad = 1.05f + ((r & 1) ? 0.16f : 0.0f);
-                    glm::mat4 m = glm::translate(
-                        glm::mat4{1.0f},
-                        spPos + glm::vec3{std::cos(ang) * rad, -0.25f, std::sin(ang) * rad});
-                    m = glm::rotate(m, ang * 1.7f, glm::vec3{0.0f, 1.0f, 0.0f});
-                    m = glm::scale(m, glm::vec3{0.58f, 0.46f + (r % 3) * 0.12f, 0.48f});
-                    glProgramUniformMatrix4fv(
-                        entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(m));
-                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
-                    stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
-                }
-
-                // Gentle pulsing cyan-white bubbly spring crest
-                const f32 pulse = 0.85f + 0.15f * std::sin(static_cast<f32>(nowSec) * 3.8f + spPos.x);
-                const glm::vec3 foamCol{0.62f, 0.94f, 0.98f};
-                glm::mat4 fm = glm::translate(glm::mat4{1.0f}, spPos + glm::vec3{0.0f, 0.04f, 0.0f});
-                fm = glm::scale(fm, glm::vec3{0.82f * pulse, 0.14f + 0.06f * pulse, 0.82f * pulse});
-                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(foamCol));
+                const glm::mat4 model = glm::scale(
+                    glm::translate(glm::mat4{1.0f}, spPos + glm::vec3{0.0f, 0.10f, 0.0f}),
+                    glm::vec3{0.8f});
+                glBindVertexArray(cubeVao_.id());
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(springColor));
                 glProgramUniformMatrix4fv(
-                    entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(fm));
+                    entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
                 glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
                 stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
             }
@@ -2438,6 +2586,78 @@ RenderStats Renderer::renderFrame(
             glEnable(GL_CULL_FACE);
             glDepthMask(GL_TRUE);
         }
+    }
+
+    if (renderWorldScene && playerController && !playerController->thirdPerson && !drawMap &&
+        !(mainMenuUi && mainMenuUi->isOpen()) && !(loadingOverlay && loadingOverlay->active)) {
+        const auto pose=playerAnimationPose(animations_,playerController->walkPhase,playerController->walkBlend,
+            playerController->actionPhase,playerController->actionBlend,static_cast<f32>(nowSec),camTransform.pitchDeg);
+        const auto arms=firstPersonArms(pose);
+        const auto& nodes=animationRig(AnimationTarget::PlayerIdle);
+        const glm::mat4 projection=camera.projectionMatrix(static_cast<f32>(safeWidth)/static_cast<f32>(safeHeight));
+        glUseProgram(entityProgram_.id());
+        glProgramUniformMatrix4fv(entityProgram_.id(),locEntityViewProj_,1,GL_FALSE,glm::value_ptr(projection));
+        glProgramUniform3f(entityProgram_.id(),locEntityCameraPos_,0,0,0);
+        glProgramUniform3fv(entityProgram_.id(),locEntitySkyColor_,1,glm::value_ptr(daylight.skyColor));
+        glProgramUniform3fv(entityProgram_.id(),locEntitySunDir_,1,glm::value_ptr(daylight.sunDir));
+        glProgramUniform1f(entityProgram_.id(),locEntitySunIntensity_,std::max(daylight.sunIntensity,.55f));
+        glProgramUniform1f(entityProgram_.id(),locEntityFogStart_,100);
+        glProgramUniform1f(entityProgram_.id(),locEntityFogEnd_,200);
+        glProgramUniform1i(entityProgram_.id(),locEntityShadowsEnabled_,0);
+        glProgramUniform3f(entityProgram_.id(),locEntityBlockLight_,0,0,0);
+        glProgramUniform1f(entityProgram_.id(),locEntitySkyLight_,1);
+        glDepthRange(0,.01);
+        glBindVertexArray(cubeVao_.id());
+        for (std::size_t i=5;i<=8;++i) {
+            setSkinNode(static_cast<i32>(i));
+            const glm::mat4 model=glm::scale(glm::translate(arms[i],nodes[i].boxOffset),nodes[i].boxSize);
+            glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
+            glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(nodes[i].color));
+            glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
+            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
+        }
+        setSkinNode(-1);
+        for (const auto& detail : playerDetails()) {
+            if (detail.node<5 || detail.node>8) continue;
+            const glm::mat4 model=playerDetailModel(arms[detail.node],detail);
+            glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
+            glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(detail.color));
+            glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
+            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
+        }
+        const ToolType tool=toolForHotbarSlot(playerController->hotbarIndex);
+        if (tool>=ToolType::Axe && tool<=ToolType::Chisel) {
+            const auto profile=assetCatalog_ ? assetCatalog_->profileFor(tool) :
+                static_cast<AssetProfile>(static_cast<u8>(tool));
+            const auto target=profileTarget(profile);
+            glm::mat4 grip=toolGrip(arms);
+            if (target != AnimationTarget::Count && animations_ && animations_->get(target)) {
+                const auto& clip=*animations_->get(target);
+                const f32 f=playerController->actionBlend>.01f ?
+                    playerController->actionPhase/6.2831853f*static_cast<f32>(clip.frames) : 0;
+                grip *= evaluateRig(target,sampleAnimation(clip,f,true))[0];
+            }
+            if (const auto* mesh=importedTool(tool)) {
+                const glm::vec3 color{.55f,.58f,.62f};
+                glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(grip));
+                glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(color));
+                glBindVertexArray(mesh->vao.id());
+                glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(mesh->vertexCount));
+                stats.trianglesDrawn+=mesh->vertexCount/3U;
+            } else {
+            constexpr std::array<glm::vec3,5> colors{{{.44f,.25f,.12f},{.20f,.12f,.07f},{.39f,.45f,.49f},{.69f,.75f,.78f},{.55f,.37f,.18f}}};
+            const auto& parts=toolMeshes_[static_cast<std::size_t>(tool)-1U];
+            for (std::size_t i=0;i<parts.size();++i) {
+                if (!parts[i].vertexCount) continue;
+                glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(grip));
+                glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(colors[i]));
+                glBindVertexArray(parts[i].vao.id());
+                glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(parts[i].vertexCount));
+                stats.trianglesDrawn += parts[i].vertexCount/3U;
+            }
+            }
+        }
+        glDepthRange(0,1);
     }
 
     // -------------------------------------------------------------------------
@@ -3424,7 +3644,10 @@ RenderStats Renderer::renderFrame(
 
         drawMenuBtn(layout.playButtonRect, "PLAY", mainMenuUi->hoveredButton() == 0);
         drawMenuBtn(layout.prefabButtonRect, "PREFAB", mainMenuUi->hoveredButton() == 1);
-        drawMenuBtn(layout.exitButtonRect, "EXIT", mainMenuUi->hoveredButton() == 2);
+        drawMenuBtn(layout.animationButtonRect, "ANIMATION", mainMenuUi->hoveredButton() == 2);
+        drawMenuBtn(layout.skinButtonRect, "SKIN EDITOR", mainMenuUi->hoveredButton() == 3);
+        drawMenuBtn(layout.assetButtonRect, "ASSET BROWSER", mainMenuUi->hoveredButton() == 4);
+        drawMenuBtn(layout.exitButtonRect, "EXIT", mainMenuUi->hoveredButton() == 5);
     }
 
     // 5B. World Loading Bar Overlay (centered monochrome card)
@@ -3539,6 +3762,427 @@ RenderStats Renderer::renderFrame(
     glEnable(GL_CULL_FACE);
     glBindVertexArray(0);
     return stats;
+}
+
+void Renderer::renderAnimationEditor(const AnimationEditor& editor, i32 width, i32 height, const std::string& number,
+    std::optional<std::size_t> imported) const {
+    constexpr glm::vec4 kUiBg{.02f,.02f,.03f,.78f}, kUiBorder{1,1,1,.24f};
+    constexpr glm::vec4 kUiBtn{.09f,.09f,.11f,.80f}, kUiBtnHover{.22f,.22f,.25f,.92f};
+    constexpr glm::vec4 kUiText{1,1,1,.96f};
+    const i32 w=std::max(width,1), h=std::max(height,1);
+    const auto l=animationEditorLayout(w,h);
+    glViewport(0,0,w,h);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glClearColor(.035f,.035f,.045f,1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    const i32 vx=static_cast<i32>(l.viewport.x), vy=h-static_cast<i32>(l.viewport.y+l.viewport.h);
+    const i32 vw=std::max(static_cast<i32>(l.viewport.w),1), vh=std::max(static_cast<i32>(l.viewport.h),1);
+    glEnable(GL_SCISSOR_TEST); glScissor(vx,vy,vw,vh);
+    glClearColor(.10f,.12f,.15f,1); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glViewport(vx,vy,vw,vh);
+    glEnable(GL_DEPTH_TEST); glEnable(GL_CULL_FACE);
+    const glm::mat4 vp=editor.viewProjection(w,h);
+    glUseProgram(entityProgram_.id());
+    glProgramUniformMatrix4fv(entityProgram_.id(),locEntityViewProj_,1,GL_FALSE,glm::value_ptr(vp));
+    const glm::vec3 eye=editor.eye(), sun{.55f,.8f,.35f}, sky{.65f,.77f,.9f};
+    glProgramUniform3fv(entityProgram_.id(),locEntityCameraPos_,1,glm::value_ptr(eye));
+    glProgramUniform3fv(entityProgram_.id(),locEntitySunDir_,1,glm::value_ptr(sun));
+    glProgramUniform3fv(entityProgram_.id(),locEntitySkyColor_,1,glm::value_ptr(sky));
+    glProgramUniform1f(entityProgram_.id(),locEntitySunIntensity_,1);
+    glProgramUniform1f(entityProgram_.id(),locEntityFogStart_,100);
+    glProgramUniform1f(entityProgram_.id(),locEntityFogEnd_,200);
+    glProgramUniform1i(entityProgram_.id(),locEntityShadowsEnabled_,0);
+    glProgramUniform3f(entityProgram_.id(),locEntityBlockLight_,0,0,0);
+    glProgramUniform1f(entityProgram_.id(),locEntitySkyLight_,1);
+    const auto draw=[&](const glm::mat4& model, glm::vec3 col, GLuint vao, u32 count) {
+        glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
+        glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(col));
+        glBindVertexArray(vao); glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(count));
+    };
+    const auto cube=[&](glm::vec3 p, glm::vec3 s, glm::vec3 col) {
+        draw(glm::scale(glm::translate(glm::mat4{1},p),s),col,cubeVao_.id(),static_cast<u32>(kUnitCubeVerts.size()));
+    };
+    if (!editor.firstPerson()) for (i32 i=-10; i<=10; ++i) {
+        const f32 f=static_cast<f32>(i)*.25f;
+        cube({f,-.025f,0},{.008f,.008f,5},{.20f,.23f,.27f});
+        cube({0,-.025f,f},{5,.008f,.008f},{.20f,.23f,.27f});
+    }
+    const auto rig=editor.previewPlayerRig();
+    const auto& nodes=animationRig(AnimationTarget::PlayerIdle);
+    {
+        const std::size_t start=editor.firstPerson() ? 5U : 0U;
+        const std::size_t end=editor.firstPerson() ? 9U : nodes.size();
+        for (std::size_t i=start; i<end; ++i) {
+            const auto& n=nodes[i];
+            if (n.boxSize.x<=0) continue;
+            const glm::mat4 m=glm::scale(glm::translate(rig[i],n.boxOffset),n.boxSize);
+            setSkinNode(static_cast<i32>(i));
+            draw(m,n.color,cubeVao_.id(),static_cast<u32>(kUnitCubeVerts.size()));
+        }
+        setSkinNode(-1);
+        for (const auto& detail : playerDetails()) {
+            if (editor.firstPerson() && (detail.node<5 || detail.node>8)) continue;
+            draw(playerDetailModel(rig[detail.node],detail),detail.color,cubeVao_.id(),static_cast<u32>(kUnitCubeVerts.size()));
+        }
+    }
+    if (!editor.isPlayer() && imported && *imported>=kAssetCount && *imported-kAssetCount<importedMeshes_.size()) {
+        const auto& mesh=importedMeshes_[*imported-kAssetCount];
+        draw(editor.previewTool(),{.55f,.58f,.62f},mesh.vao.id(),mesh.vertexCount);
+    } else if (!editor.isPlayer()) {
+        constexpr std::array<glm::vec3,5> colors{{{.44f,.25f,.12f},{.20f,.12f,.07f},{.39f,.45f,.49f},{.69f,.75f,.78f},{.55f,.37f,.18f}}};
+        const auto& parts=toolMeshes_[static_cast<std::size_t>(editor.target())-2U];
+        for (std::size_t i=0; i<parts.size(); ++i) if (parts[i].vertexCount)
+            draw(editor.previewTool(),colors[i],parts[i].vao.id(),parts[i].vertexCount);
+    }
+    const glm::vec3 origin=editor.jointOrigin();
+    const auto line=[&](glm::vec3 a, glm::vec3 b, glm::vec3 col, f32 thick) {
+        const glm::vec3 delta=b-a; const f32 len=glm::length(delta);
+        if (len<.0001f) return;
+        const glm::vec3 dir=delta/len, up{0,1,0};
+        glm::mat4 m=glm::translate(glm::mat4{1},a);
+        const f32 dot=std::clamp(glm::dot(up,dir),-1.0f,1.0f);
+        if (dot<-.999f) m=glm::rotate(m,glm::pi<f32>(),glm::vec3{1,0,0});
+        else if (dot<.999f) m=glm::rotate(m,std::acos(dot),glm::normalize(glm::cross(up,dir)));
+        m=glm::scale(m,glm::vec3{thick,len,thick});
+        draw(m,col,cubeVao_.id(),static_cast<u32>(kUnitCubeVerts.size()));
+    };
+    constexpr std::array<glm::vec3,3> axisColors{{{.95f,.22f,.20f},{.25f,.85f,.30f},{.25f,.48f,1.0f}}};
+    glDisable(GL_DEPTH_TEST);
+    for (i32 axis=0; axis<3; ++axis) {
+        glm::vec3 d{0}; d[axis]=.35f;
+        if (editor.moving()) line(origin,origin+d,axisColors[static_cast<std::size_t>(axis)],.012f);
+        else {
+            for (i32 j=0;j<32;++j) {
+                const auto point=[&](i32 k) {
+                    const f32 a=static_cast<f32>(k)*.19634954f;
+                    glm::vec3 p{0}; p[(axis+1)%3]=std::cos(a)*.35f; p[(axis+2)%3]=std::sin(a)*.35f;
+                    return origin+p;
+                };
+                line(point(j),point(j+1),axisColors[static_cast<std::size_t>(axis)],.009f);
+            }
+        }
+    }
+    glDisable(GL_SCISSOR_TEST); glViewport(0,0,w,h); glDisable(GL_CULL_FACE);
+    std::vector<TextVertex> verts;
+    const auto rect=[&](UiRect r, glm::vec4 col){ appendTextQuad(verts,r.x,r.y,r.w,r.h,kFontSolidGlyph,col); };
+    const auto label=[&](f32 x,f32 y,const std::string& s) {
+        appendTextString(uiFont_,verts,x,y,1.0f,s.c_str(),kUiText);
+    };
+    rect(l.hierarchy,kUiBg); rect(l.properties,kUiBg); rect(l.timeline,kUiBg);
+    for (i32 i=0;i<static_cast<i32>(kAnimationTargetCount);++i) {
+        auto r=l.target(i); rect(r,static_cast<i32>(editor.target())==i ? kUiBtnHover : kUiBtn);
+        label(r.x+5,r.y+8,animationName(static_cast<AnimationTarget>(i)));
+    }
+    rect(l.control(11),kUiBtn); label(l.control(11).x+12,16,"Menu");
+    rect(l.control(12),kUiBtnHover); label(l.control(12).x+8,16,editor.firstPerson() ? "FPS" : "TPS");
+    label(10,l.hierarchy.y+10,"HIERARCHY");
+    const auto& nodesForUi=animationRig(editor.target());
+    for (i32 row=0;row<editor.jointCount();++row) {
+        const auto i=static_cast<std::size_t>(editor.jointIndex(row));
+        auto r=l.joint(row);
+        if (static_cast<i32>(i)==editor.joint()) rect(r,kUiBtnHover);
+        label(r.x+6+static_cast<f32>(nodesForUi[i].parent>=0 ? 10 : 0),r.y+2,nodesForUi[i].name);
+    }
+    label(l.properties.x+12,l.properties.y+12,editor.moving() ? "MOVE / LOCAL OFFSET" : "ROTATE / DEGREES");
+    const auto pose=editor.pose();
+    if (!pose.empty()) for (i32 i=0;i<3;++i) {
+        auto r=l.field(i); rect(r,editor.activeField()==i ? kUiBtnHover : kUiBtn);
+        char buf[64]{};
+        const auto& v=editor.moving() ? pose[static_cast<std::size_t>(editor.joint())].translation : pose[static_cast<std::size_t>(editor.joint())].rotation;
+        std::snprintf(buf,sizeof(buf),"%c  %.3f",static_cast<int>('X'+i),static_cast<double>(v[i]));
+        label(r.x+8,r.y+5,editor.activeField()==i ? number : buf);
+    }
+    label(l.properties.x+12,l.properties.y+180,"F: FPS / TPS");
+    label(l.properties.x+12,l.properties.y+202,editor.firstPerson() ? "Camera locked to eyes" : "RMB: orbit");
+    label(l.properties.x+12,l.properties.y+224,editor.firstPerson() ? "Shared player rig" : "MMB: pan / wheel: zoom");
+    label(l.properties.x+12,l.properties.y+246,"Drag axis to edit");
+    label(l.properties.x+12,l.properties.y+278,editor.status());
+    constexpr std::array<const char*,11> labels{{"Play/Pause","Key","Delete","Move","Rotate","Save","Load","Speed","- Frame","+ Frame","Loop"}};
+    for (i32 i=0;i<11;++i) {
+        auto r=l.control(i);
+        const bool active=(i==0 && editor.playing()) || (i==3 && editor.moving()) ||
+            (i==4 && !editor.moving()) || (i==10 && editor.looping());
+        rect(r,active ? kUiBtnHover : kUiBtn); label(r.x+4,r.y+5,labels[static_cast<std::size_t>(i)]);
+    }
+    char info[100]{};
+    std::snprintf(info,sizeof(info),"Frame %.0f / %d   24 FPS   %.1fx",static_cast<double>(editor.frame()),editor.clip().frames,static_cast<double>(editor.speed()));
+    label(12,l.timeline.y+42,info);
+    const f32 y=l.timeline.y+94;
+    rect({18,y,l.timeline.w-36,2},kUiBorder);
+    for (const auto& key:editor.clip().keys) rect({l.frameX(static_cast<f32>(key.frame),editor.clip().frames)-4,y-5,8,12},kUiText);
+    rect({l.frameX(editor.frame(),editor.clip().frames)-1,y-16,2,36},glm::vec4{1,.72f,.22f,1});
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    if (!verts.empty()) {
+        glNamedBufferSubData(textVbo_.id(),0,static_cast<GLsizeiptr>(verts.size()*sizeof(TextVertex)),verts.data());
+        glUseProgram(textProgram_.id()); glProgramUniform2f(textProgram_.id(),locTextViewport_,static_cast<f32>(w),static_cast<f32>(h));
+        glBindTextureUnit(0,fontTexture_.id()); glBindVertexArray(textVao_.id());
+        glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(verts.size()));
+    }
+    glEnable(GL_DEPTH_TEST); glEnable(GL_CULL_FACE); glBindVertexArray(0);
+}
+
+void Renderer::renderSkinEditor(const SkinEditor& editor,i32 width,i32 height) const {
+    constexpr glm::vec4 bg{.02f,.02f,.03f,.78f}, btn{.09f,.09f,.11f,.80f}, active{.22f,.22f,.25f,.92f};
+    constexpr glm::vec4 white{1,1,1,.96f};
+    const i32 w=std::max(width,1), h=std::max(height,1);
+    const auto l=skinLayout(w,h);
+    glViewport(0,0,w,h); glPolygonMode(GL_FRONT_AND_BACK,GL_FILL);
+    glClearColor(.035f,.035f,.045f,1); glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    const i32 vx=static_cast<i32>(l.viewport.x), vy=h-static_cast<i32>(l.viewport.y+l.viewport.h);
+    const i32 vw=std::max(static_cast<i32>(l.viewport.w),1), vh=std::max(static_cast<i32>(l.viewport.h),1);
+    glEnable(GL_SCISSOR_TEST); glScissor(vx,vy,vw,vh);
+    glClearColor(.10f,.12f,.15f,1); glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    glViewport(vx,vy,vw,vh); glEnable(GL_DEPTH_TEST); glEnable(GL_CULL_FACE);
+    glUseProgram(entityProgram_.id());
+    const auto vp=editor.viewProjection(w,h);
+    const auto eye=editor.eye();
+    const glm::vec3 sun{.55f,.8f,.35f}, sky{.65f,.77f,.9f};
+    glProgramUniformMatrix4fv(entityProgram_.id(),locEntityViewProj_,1,GL_FALSE,glm::value_ptr(vp));
+    glProgramUniform3fv(entityProgram_.id(),locEntityCameraPos_,1,glm::value_ptr(eye));
+    glProgramUniform3fv(entityProgram_.id(),locEntitySunDir_,1,glm::value_ptr(sun));
+    glProgramUniform3fv(entityProgram_.id(),locEntitySkyColor_,1,glm::value_ptr(sky));
+    glProgramUniform1f(entityProgram_.id(),locEntitySunIntensity_,1);
+    glProgramUniform1f(entityProgram_.id(),locEntityFogStart_,100);
+    glProgramUniform1f(entityProgram_.id(),locEntityFogEnd_,200);
+    glProgramUniform1i(entityProgram_.id(),locEntityShadowsEnabled_,0);
+    glProgramUniform3f(entityProgram_.id(),locEntityBlockLight_,0,0,0);
+    glProgramUniform1f(entityProgram_.id(),locEntitySkyLight_,1);
+    glBindVertexArray(cubeVao_.id());
+    const auto cube=[&](const glm::mat4& model,glm::vec3 color) {
+        glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
+        glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(color));
+        glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
+    };
+    const auto rig=editor.rig();
+    const auto& nodes=animationRig(AnimationTarget::PlayerIdle);
+    for (std::size_t i=editor.fps() ? 5U : 0U;i<(editor.fps() ? 9U : nodes.size());++i) {
+        if (nodes[i].boxSize.x<=0) continue;
+        setSkinNode(static_cast<i32>(i));
+        cube(glm::scale(glm::translate(rig[i],nodes[i].boxOffset),nodes[i].boxSize),nodes[i].color);
+    }
+    setSkinNode(-1);
+    for (const auto& detail:playerDetails()) {
+        if (editor.fps() && (detail.node<5 || detail.node>8)) continue;
+        cube(playerDetailModel(rig[detail.node],detail),detail.color);
+    }
+    glDisable(GL_SCISSOR_TEST); glViewport(0,0,w,h); glDisable(GL_CULL_FACE); glDisable(GL_DEPTH_TEST);
+    std::vector<TextVertex> verts;
+    const auto rect=[&](UiRect r,glm::vec4 c){ appendTextQuad(verts,r.x,r.y,r.w,r.h,kFontSolidGlyph,c); };
+    const auto label=[&](f32 x,f32 y,const std::string& s) { appendTextString(uiFont_,verts,x,y,1.0f,s.c_str(),white); };
+    rect({0,48,170,l.viewport.h+4},bg);
+    rect({l.grid.x-12,48,static_cast<f32>(w)-l.grid.x+12,l.viewport.h+4},bg);
+    rect(l.timeline,bg);
+    constexpr std::array<const char*,5> buttons{{"Save","Load","Reset","FPS / TPS","Menu"}};
+    for (i32 i=0;i<5;++i) {
+        const auto r=l.button(i); rect(r,i==3 ? active : btn); label(r.x+8,r.y+6,buttons[static_cast<std::size_t>(i)]);
+    }
+    label(10,48,"BODY PART");
+    for (i32 i=1;i<kSkinNodes;++i) {
+        const auto r=l.node(i); rect(r,i==editor.node() ? active : btn);
+        label(r.x+5,r.y+2,nodes[static_cast<std::size_t>(i)].name);
+    }
+    constexpr std::array<const char*,6> faces{{"+X","-X","+Y","-Y","+Z","-Z"}};
+    for (i32 i=0;i<6;++i) {
+        const auto r=l.face(i); rect(r,editor.face()==i ? active : btn); label(r.x+3,r.y+5,faces[static_cast<std::size_t>(i)]);
+    }
+    const f32 cell=l.grid.w/static_cast<f32>(kSkinTile);
+    for (i32 y=0;y<kSkinTile;++y) for (i32 x=0;x<kSkinTile;++x) {
+        const auto p=editor.skin().composite(editor.node(),editor.face(),x,kSkinTile-1-y);
+        const f32 check=((x+y)&1) ? .23f : .16f;
+        const glm::vec4 col=p.a ? glm::vec4{static_cast<f32>(p.r)/255,static_cast<f32>(p.g)/255,static_cast<f32>(p.b)/255,1}
+                                : glm::vec4{check,check,check,1};
+        rect({l.grid.x+static_cast<f32>(x)*cell,l.grid.y+static_cast<f32>(y)*cell,cell+.1f,cell+.1f},col);
+    }
+    constexpr std::array<const char*,3> layers{{"Base","Clothing","Details"}};
+    for (i32 i=0;i<3;++i) {
+        const auto r=l.layer(i); rect(r,i==editor.layer() ? active : btn); label(r.x+6,r.y+3,layers[static_cast<std::size_t>(i)]);
+    }
+    label(12,l.timeline.y+8,"Palette   |   LMB paint   RMB erase");
+    for (i32 i=0;i<16;++i) {
+        auto r=l.swatch(i);
+        if (i==editor.color()) rect({r.x-2,r.y-2,r.w+4,r.h+4},white);
+        const auto p=skinPalette()[static_cast<std::size_t>(i)];
+        rect(r,{static_cast<f32>(p.r)/255,static_cast<f32>(p.g)/255,static_cast<f32>(p.b)/255,1});
+    }
+    label(12,l.timeline.y+86,"RMB in preview: orbit  |  Wheel: zoom  |  F: FPS/TPS  |  Ctrl+S: save");
+    label(450,16,editor.status());
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    if (!verts.empty()) {
+        glNamedBufferSubData(textVbo_.id(),0,static_cast<GLsizeiptr>(verts.size()*sizeof(TextVertex)),verts.data());
+        glUseProgram(textProgram_.id()); glProgramUniform2f(textProgram_.id(),locTextViewport_,static_cast<f32>(w),static_cast<f32>(h));
+        glBindTextureUnit(0,fontTexture_.id()); glBindVertexArray(textVao_.id());
+        glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(verts.size()));
+    }
+    glEnable(GL_DEPTH_TEST); glEnable(GL_CULL_FACE); glBindVertexArray(0);
+}
+
+void Renderer::updateImportedAssets(const AssetCatalog& catalog) {
+    std::vector<BuildUnitMesh> meshes;
+    meshes.reserve(catalog.size()-kAssetCount);
+    for (std::size_t i=kAssetCount;i<catalog.size();++i) {
+        const auto* model=catalog.model(i);
+        if (!model) continue;
+        std::vector<EntityVertex> vertices;
+        vertices.reserve(model->vertices.size());
+        for (const auto& v:model->vertices) vertices.push_back({v.position,v.normal});
+        BuildUnitMesh mesh;
+        uploadEntityVertList(mesh.vao,mesh.vbo,mesh.vertexCount,vertices);
+        meshes.push_back(std::move(mesh));
+    }
+    importedMeshes_=std::move(meshes);
+}
+const Renderer::BuildUnitMesh* Renderer::importedTool(ToolType tool) const noexcept {
+    if (!assetCatalog_) return nullptr;
+    const auto index=assetCatalog_->replacement(tool);
+    if (!index || *index<kAssetCount || *index-kAssetCount>=importedMeshes_.size()) return nullptr;
+    return &importedMeshes_[*index-kAssetCount];
+}
+void Renderer::renderAssetBrowser(const AssetBrowser& browser,i32 width,i32 height) const {
+    const i32 w=std::max(width,1), h=std::max(height,1);
+    const auto layout=assetBrowserLayout(w,h);
+    constexpr glm::vec4 bg{.02f,.02f,.03f,.78f}, button{.09f,.09f,.11f,.80f};
+    constexpr glm::vec4 active{.22f,.22f,.25f,.92f}, border{1,1,1,.24f}, white{1,1,1,.96f};
+    constexpr std::array<glm::vec3,5> colors{{{.44f,.25f,.12f},{.20f,.12f,.07f},{.39f,.45f,.49f},{.69f,.75f,.78f},{.55f,.37f,.18f}}};
+    glViewport(0,0,w,h); glPolygonMode(GL_FRONT_AND_BACK,GL_FILL);
+    glClearColor(.035f,.035f,.045f,1); glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST); glEnable(GL_DEPTH_TEST); glEnable(GL_CULL_FACE);
+    glUseProgram(entityProgram_.id());
+    const glm::vec3 sun{.55f,.8f,.35f}, sky{.65f,.77f,.9f};
+    glProgramUniform3fv(entityProgram_.id(),locEntitySunDir_,1,glm::value_ptr(sun));
+    glProgramUniform3fv(entityProgram_.id(),locEntitySkyColor_,1,glm::value_ptr(sky));
+    glProgramUniform1f(entityProgram_.id(),locEntitySunIntensity_,1);
+    glProgramUniform1f(entityProgram_.id(),locEntityFogStart_,100);
+    glProgramUniform1f(entityProgram_.id(),locEntityFogEnd_,200);
+    glProgramUniform1i(entityProgram_.id(),locEntityShadowsEnabled_,0);
+    glProgramUniform3f(entityProgram_.id(),locEntityBlockLight_,0,0,0);
+    glProgramUniform1f(entityProgram_.id(),locEntitySkyLight_,1);
+    const auto draw=[&](const glm::mat4& model,glm::vec3 color,GLuint vao,u32 count) {
+        glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
+        glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(color));
+        glBindVertexArray(vao); glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(count));
+    };
+    const auto cube=[&](const glm::mat4& m,glm::vec3 c) {
+        draw(m,c,cubeVao_.id(),static_cast<u32>(kUnitCubeVerts.size()));
+    };
+    const auto tool=[&](std::size_t index,const glm::mat4& m) {
+        const auto& parts=toolMeshes_[index];
+        for (std::size_t j=0;j<parts.size();++j) if (parts[j].vertexCount)
+            draw(m,colors[j],parts[j].vao.id(),parts[j].vertexCount);
+    };
+    const auto crate=[&](const glm::mat4& m) {
+        cube(glm::scale(m,{.92f,.92f,.92f}),{.58f,.40f,.22f});
+    };
+    const auto imported=[&](std::size_t index,const glm::mat4& m) {
+        if (index<kAssetCount || index-kAssetCount>=importedMeshes_.size()) return;
+        const auto& mesh=importedMeshes_[index-kAssetCount];
+        draw(m,{.55f,.58f,.62f},mesh.vao.id(),mesh.vertexCount);
+    };
+    const auto viewport=[&](UiRect r,glm::vec3 eye,const glm::mat4& view) {
+        const i32 x=std::clamp(static_cast<i32>(r.x),0,w-1);
+        const i32 y=std::clamp(h-static_cast<i32>(r.y+r.h),0,h-1);
+        const i32 rw=std::clamp(static_cast<i32>(r.w),1,w-x), rh=std::clamp(static_cast<i32>(r.h),1,h-y);
+        glScissor(x,y,rw,rh); glViewport(x,y,rw,rh);
+        glClearColor(.085f,.09f,.105f,1); glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        const auto proj=glm::perspective(glm::radians(55.0f),static_cast<f32>(rw)/static_cast<f32>(rh),.05f,100.0f);
+        const auto vp=proj*view;
+        glProgramUniformMatrix4fv(entityProgram_.id(),locEntityViewProj_,1,GL_FALSE,glm::value_ptr(vp));
+        glProgramUniform3fv(entityProgram_.id(),locEntityCameraPos_,1,glm::value_ptr(eye));
+        setSkinNode(-1);
+    };
+    for (std::size_t slot=0;slot<6 && browser.page()*6+slot<browser.catalog().size();++slot) {
+        const auto i=browser.page()*6+slot;
+        auto r=layout.card(static_cast<i32>(slot)); r.h=std::max(1.0f,r.h-24);
+        const glm::vec3 eye{1.1f,.6f,2.0f};
+        viewport(r,eye,glm::lookAt(eye,glm::vec3{0},glm::vec3{0,1,0}));
+        if (i<4) tool(i,glm::translate(glm::mat4{1},{-.06f,-.44f,0}));
+        else if (i==4) crate(glm::mat4{1});
+        else imported(i,glm::translate(glm::mat4{1},{0,-.35f,0}));
+    }
+    const auto selected=browser.selected();
+    if (browser.fps() && selected!=4) {
+        viewport(layout.preview,{0,0,0},glm::mat4{1});
+    } else {
+        const auto eye=browser.eye();
+        viewport(layout.preview,eye,glm::lookAt(eye,glm::vec3{0,.9f,0},glm::vec3{0,1,0}));
+    }
+    if (selected==4) {
+        crate(glm::translate(glm::mat4{1},{0,.9f,0}));
+    } else {
+        const f32 t=browser.time();
+        const f32 action=browser.catalog().binding(selected).profile==AssetProfile::None ? 0.0f : 1.0f;
+        const auto pose=playerAnimationPose(animations_,0,0,t*6.2831853f,action,t,0);
+        const auto rig=browser.fps() ? firstPersonArms(pose) : evaluateRig(AnimationTarget::PlayerIdle,pose);
+        const auto& nodes=animationRig(AnimationTarget::PlayerIdle);
+        for (std::size_t i=0;i<nodes.size();++i) {
+            if (nodes[i].boxSize.x<=0 || (browser.fps() && (i<5 || i>8))) continue;
+            setSkinNode(static_cast<i32>(i));
+            cube(glm::scale(glm::translate(rig[i],nodes[i].boxOffset),nodes[i].boxSize),nodes[i].color);
+        }
+        setSkinNode(-1);
+        for (const auto& d:playerDetails()) {
+            if (browser.fps() && (d.node<5 || d.node>8)) continue;
+            cube(playerDetailModel(rig[d.node],d),d.color);
+        }
+        auto grip=toolGrip(rig);
+        const auto target=profileTarget(browser.catalog().binding(selected).profile);
+        if (target!=AnimationTarget::Count && animations_ && animations_->get(target)) {
+            const auto& clip=*animations_->get(target);
+            grip*=evaluateRig(target,sampleAnimation(clip,t*24,true))[0];
+        }
+        if (selected<4) tool(selected,grip);
+        else imported(selected,grip);
+    }
+    glDisable(GL_SCISSOR_TEST); glViewport(0,0,w,h);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
+    std::vector<TextVertex> verts;
+    const auto rect=[&](UiRect r,glm::vec4 c){ appendTextQuad(verts,r.x,r.y,r.w,r.h,kFontSolidGlyph,c); };
+    const auto label=[&](f32 x,f32 y,const std::string& s) { appendTextString(uiFont_,verts,x,y,1.0f,s.c_str(),white); };
+    rect({0,0,static_cast<f32>(w),50},bg); rect(layout.settings,bg);
+    constexpr std::array<const char*,14> labels{{"Save","Load","Menu","FPS / TPS","Play / Pause","-","+","-","+","Edit animation","Import","<",">","Use in game"}};
+    for (i32 i=0;i<14;++i) {
+        const auto r=layout.button(i); rect(r,button);
+        label(r.x+5,r.y+std::max(2.0f,(r.h-18)*.5f),i==4 ? (browser.playing() ? "Pause" : "Play") : labels[static_cast<std::size_t>(i)]);
+    }
+    for (std::size_t slot=0;slot<6 && browser.page()*6+slot<browser.catalog().size();++slot) {
+        const auto i=browser.page()*6+slot;
+        const auto r=layout.card(static_cast<i32>(slot));
+        rect({r.x,r.y+r.h-24,r.w,24},i==selected ? active : bg);
+        if (i==selected) {
+            rect({r.x,r.y,r.w,2},border); rect({r.x,r.y,2,r.h},border);
+            rect({r.x+r.w-2,r.y,2,r.h},border);
+        }
+        label(r.x+5,r.y+r.h-21,browser.catalog().name(i));
+    }
+    const auto b=browser.catalog().binding(selected);
+    label(layout.settings.x+8,layout.settings.y+layout.settings.h*.12f,
+          std::string("Type: ")+assetTypeName(b.type));
+    label(layout.settings.x+8,layout.settings.y+layout.settings.h*.58f,
+          std::string("Profile: ")+assetProfileName(b.profile));
+    label(layout.settings.x+8,layout.settings.y+layout.settings.h-18,
+          std::string(browser.usingInGame() ? "Active game model" : "Asset settings")+
+          "  |  Page "+std::to_string(browser.page()+1)+" / "+std::to_string((browser.catalog().size()+5)/6));
+    label(12,static_cast<f32>(h)-30,"RMB drag: orbit   |   Wheel: zoom   |   F: view   |   Ctrl+S: save");
+    label(std::max(12.0f,static_cast<f32>(w)*.68f),static_cast<f32>(h)-30,browser.status());
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    if (!verts.empty()) {
+        glNamedBufferSubData(textVbo_.id(),0,static_cast<GLsizeiptr>(verts.size()*sizeof(TextVertex)),verts.data());
+        glUseProgram(textProgram_.id()); glProgramUniform2f(textProgram_.id(),locTextViewport_,static_cast<f32>(w),static_cast<f32>(h));
+        glBindTextureUnit(0,fontTexture_.id()); glBindVertexArray(textVao_.id());
+        glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(verts.size()));
+    }
+    glEnable(GL_DEPTH_TEST); glEnable(GL_CULL_FACE); glBindVertexArray(0);
+}
+
+void Renderer::updatePlayerSkin(const PlayerSkin& skin) {
+    const auto pixels=skin.atlas();
+    glTextureSubImage2D(playerSkinTexture_.id(),0,0,0,kSkinWidth,kSkinHeight,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+}
+void Renderer::setSkinNode(i32 node) const {
+    glProgramUniform1i(entityProgram_.id(),locUsePlayerSkin_,node>=0 ? 1 : 0);
+    if (node>=0) {
+        glBindTextureUnit(3,playerSkinTexture_.id());
+        glProgramUniform1i(entityProgram_.id(),locSkinNode_,node);
+    }
 }
 
 } // namespace voxel
