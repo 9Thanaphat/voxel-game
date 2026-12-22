@@ -42,20 +42,26 @@ f32 interpolateTerrainCellHeight(
     return h00 + (h10 - h00) * fx + (h11 - h10) * fz;
 }
 
-f32 HeightmapChunk::sampleLocalTriangleHeight(f32 fx, f32 fz) const noexcept {
+f32 HeightmapChunk::sampleLocalTriangleHeight(f32 fx, f32 fz, i32 cellSize) const noexcept {
     const f32 cx = std::clamp(fx, 0.0f, static_cast<f32>(kChunkSize));
     const f32 cz = std::clamp(fz, 0.0f, static_cast<f32>(kChunkSize));
+    const i32 spacing = std::clamp(cellSize, 1, kChunkSize);
+    const i32 cellsPerAxis = (kChunkSize + spacing - 1) / spacing;
+    const i32 cellX = std::min(static_cast<i32>(std::floor(cx / static_cast<f32>(spacing))),
+                               cellsPerAxis - 1);
+    const i32 cellZ = std::min(static_cast<i32>(std::floor(cz / static_cast<f32>(spacing))),
+                               cellsPerAxis - 1);
+    const i32 x0 = cellX * spacing;
+    const i32 z0 = cellZ * spacing;
+    const i32 x1 = std::min(x0 + spacing, kChunkSize);
+    const i32 z1 = std::min(z0 + spacing, kChunkSize);
+    const f32 tx = (cx - static_cast<f32>(x0)) / static_cast<f32>(std::max(x1 - x0, 1));
+    const f32 tz = (cz - static_cast<f32>(z0)) / static_cast<f32>(std::max(z1 - z0, 1));
 
-    const i32 ix = std::min(static_cast<i32>(std::floor(cx)), kChunkSize - 1);
-    const i32 iz = std::min(static_cast<i32>(std::floor(cz)), kChunkSize - 1);
-
-    const f32 tx = cx - static_cast<f32>(ix);
-    const f32 tz = cz - static_cast<f32>(iz);
-
-    const f32 h00 = at(ix,     iz    ).height;
-    const f32 h01 = at(ix,     iz + 1).height;
-    const f32 h11 = at(ix + 1, iz + 1).height;
-    const f32 h10 = at(ix + 1, iz    ).height;
+    const f32 h00 = at(x0, z0).height;
+    const f32 h01 = at(x0, z1).height;
+    const f32 h11 = at(x1, z1).height;
+    const f32 h10 = at(x1, z0).height;
 
     return interpolateTerrainCellHeight(h00, h01, h11, h10, tx, tz);
 }

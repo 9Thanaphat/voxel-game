@@ -7,6 +7,7 @@
 #include "core/MainMenuUi.hpp"
 #include "core/SdlContext.hpp"
 #include "core/StorageUi.hpp"
+#include "core/SpringSettingsUi.hpp"
 #include "core/Types.hpp"
 #include "core/WorldGenUi.hpp"
 #include "gfx/Renderer.hpp"
@@ -100,6 +101,7 @@ private:
     void suspendColonistEntities();
     void updateColony(f32 dt);
     void tryPlaceStorageCrate();
+    [[nodiscard]] bool tryOpenWaterSpringSettings();
     void enterPrefabEditor();
     void exitPrefabEditorToMenu();
     void calculatePrefabBounds();
@@ -141,6 +143,7 @@ private:
     CraftUi craftUi_;
     ColonyUi colonyUi_;
     StorageUi storageUi_;
+    SpringSettingsUi springSettingsUi_;
     BuildWheelUi buildWheelUi_;
     MainMenuUi mainMenuUi_;
     DayNightState dayNight_;

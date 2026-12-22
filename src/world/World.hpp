@@ -4,6 +4,7 @@
 #include "gfx/Renderer.hpp"
 #include "world/Chunk.hpp"
 #include "world/ChunkWorkerPool.hpp"
+#include "world/BuildSystem.hpp"
 #include "world/HeightmapChunk.hpp"
 #include "world/RiverSystem.hpp"
 #include "world/TerrainGenerator.hpp"
@@ -12,6 +13,7 @@
 #include <glm/vec3.hpp>
 
 #include <memory>
+#include <deque>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -124,6 +126,10 @@ public:
 
     /// Exact triangle height on loaded Overworld heightmap (nullopt if unloaded or in Mine).
     [[nodiscard]] std::optional<f32> sampleHeightmapY(f32 wx, f32 wz) const noexcept;
+    void setTerrainMeshCellSize(i32 meters) noexcept;
+    [[nodiscard]] i32 terrainMeshCellSize() const noexcept {
+        return config_.terrain.meshCellSize;
+    }
 
     /// Applies a smooth Valheim-style circular terraform brush on Overworld heightmap.
     /// Returns true if any vertex height or dirt weight changed.
@@ -135,15 +141,33 @@ public:
         f32 strength,
         f32 targetY,
         entt::registry& registry,
-        const Renderer& renderer);
+        const Renderer& renderer,
+        f32 maxDigDepth = kMaxDigDepth);
+
+    /// Gradually moves loose soil down steep slopes near recent excavations.
+    void stepSoilSlump(f32 dt, entt::registry& registry, const Renderer& renderer);
 
     /// True if world (wx, wz) lies inside a deterministic spline river channel.
     [[nodiscard]] bool isInRiverChannel(f32 wx, f32 wz) const noexcept;
 
     /// Steps the active-chunk 2D shallow-water trench-flow simulation (~12 Hz).
-    void stepDynamicWater(f32 dt, entt::registry& registry, const Renderer& renderer);
+    void stepDynamicWater(
+        f32 dt,
+        entt::registry& registry,
+        const Renderer& renderer,
+        const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& buildPieces);
+    void notifyWaterBarrierChanged() noexcept;
+    [[nodiscard]] bool spawnWaterSpring(f32 wx, f32 wz, std::optional<f32> sourceY = std::nullopt) noexcept;
+    [[nodiscard]] std::optional<glm::ivec2> findWaterSpringNear(f32 wx, f32 wz, f32 radius) const noexcept;
+    [[nodiscard]] bool setWaterSpringSettings(i32 wx, i32 wz, const WaterSpringSettings& settings) noexcept;
+    [[nodiscard]] std::optional<WaterSpringSettings> waterSpringSettings(i32 wx, i32 wz) const noexcept;
 
 private:
+    void queueSoilSlump(i32 x, i32 z);
+    void writeTerrainVertex(i32 x, i32 z, f32 delta, f32 dirt,
+        std::unordered_set<ColumnCoord, ColumnCoordHash>& dirty);
+    void refreshEditedTerrain(const std::unordered_set<ColumnCoord, ColumnCoordHash>& dirty,
+        entt::registry& registry, const Renderer& renderer);
     struct ChunkSlot {
         std::shared_ptr<const Chunk> data;
         entt::entity entity{entt::null};
@@ -160,7 +184,6 @@ private:
         std::shared_ptr<HeightmapChunk> data;
         entt::entity entity{entt::null};
         bool meshDirty = false;
-        i32 lodSubDiv = 8; // Adaptive horizontal micro-voxel LOD: 8 (0.125m), 4 (0.25m), 2 (0.50m)
     };
 
     struct RegionCoordHash {
@@ -224,6 +247,9 @@ private:
     f32 waterSimAccum_ = 0.0f;
     std::unordered_map<u64, f32> heightDeltas_;
     std::unordered_map<u64, f32> dirtWeights_;
+    std::deque<ColumnCoord> slumpQueue_;
+    std::unordered_set<ColumnCoord, ColumnCoordHash> slumpQueued_;
+    f32 slumpAccum_ = 0.0f;
     std::unordered_map<ChunkCoord, ChunkSlot, ChunkCoordHash> slots_;
     std::vector<ColumnCoord> columnOffsets_;
     std::vector<std::pair<i64, ChunkCoord>> urgentScratch_;

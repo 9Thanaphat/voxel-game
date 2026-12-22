@@ -709,6 +709,33 @@ void App::tryPlaceStorageCrate() {
     chat_.addMessage(buf, glm::vec3{0.82f, 0.92f, 0.62f}, elapsedSec_);
 }
 
+bool App::tryOpenWaterSpringSettings() {
+    if (!world_ || !world_->isHeightmapMode()) return false;
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    std::optional<glm::vec2> target;
+    if (const auto buildHit = raycastBuildPiecesHit(
+            transform.position, transform.forward(), std::max(ctrl.reachDistance, 14.0f), buildPieces_);
+        buildHit.has_value()) {
+        target = glm::vec2{buildHit->hitPos.x, buildHit->hitPos.z};
+    } else if (const auto terrainHit = raycastHeightmap(
+                   transform.position,
+                   transform.forward(),
+                   std::max(ctrl.reachDistance, 14.0f),
+                   [this](f32 wx, f32 wz) noexcept { return world_->sampleHeightmapY(wx, wz); });
+               terrainHit.has_value()) {
+        target = glm::vec2{terrainHit->point.x, terrainHit->point.z};
+    }
+    if (!target.has_value()) return false;
+    const auto spring = world_->findWaterSpringNear(target->x, target->y, 1.5f);
+    if (!spring.has_value()) return false;
+    const auto settings = world_->waterSpringSettings(spring->x, spring->y);
+    if (!settings.has_value()) return false;
+    springSettingsUi_.open(spring->x, spring->y, *settings);
+    setMouseCaptured(false);
+    return true;
+}
+
 void App::updateColony(f32 dt) {
     if (!colony_.initialized() || !world_) {
         return;
@@ -1449,6 +1476,7 @@ void App::tryPlaceBuildPiece() {
     registry_.emplace<BuildPieceEntity>(e, BuildPieceEntity{piece, std::move(gpuMesh)});
     buildPieces_.emplace(piece.key, std::move(piece));
     buildPieceEntities_.emplace(buildPreview_->piece.key, e);
+    world_->notifyWaterBarrierChanged();
     static_cast<void>(materials_.consume(matRes, cost));
     placeCooldown_ = 0.20f;
 }
@@ -1554,6 +1582,7 @@ void App::tryDemolishBuildPiece(bool carveOnly) {
         buildPieceEntities_.erase(eIt);
     }
     buildPieces_.erase(it);
+    world_->notifyWaterBarrierChanged();
 
     // Fortnite-style structural collapse BFS: any pieces no longer connected to terrain fall & refund their own material!
     const std::vector<BuildCellKey> unsupported = findUnsupportedPieces(
@@ -1833,6 +1862,26 @@ CommandCallbacks App::makeCommandCallbacks() {
         }
     };
     cb.growTrees = [this](f32 amount) { growTreesBy(amount); };
+    cb.spawnSpring = [this]() {
+        if (!world_ || !world_->isHeightmapMode()) return false;
+        const auto& transform = registry_.get<Transform>(playerEntity_);
+        const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+        if (const auto buildHit = raycastBuildPiecesHit(
+                transform.position, transform.forward(), std::max(ctrl.reachDistance, 14.0f), buildPieces_);
+            buildHit.has_value()) {
+            return world_->spawnWaterSpring(
+                buildHit->hitPos.x, buildHit->hitPos.z, buildHit->hitPos.y);
+        }
+        const auto hit = raycastHeightmap(
+            transform.position,
+            transform.forward(),
+            std::max(ctrl.reachDistance, 14.0f),
+            [this](f32 wx, f32 wz) noexcept { return world_->sampleHeightmapY(wx, wz); });
+        if (hit.has_value()) {
+            return world_->spawnWaterSpring(hit->point.x, hit->point.z);
+        }
+        return world_->spawnWaterSpring(ctrl.body.position.x, ctrl.body.position.z);
+    };
     cb.reloadTextures = [this]() { reloadFoliageTextures(); };
     return cb;
 }
@@ -1965,6 +2014,8 @@ void App::processEvents() {
                             event.button.x, event.button.y, viewportWidth_, viewportHeight_);
                         if (action == WorldGenUiAction::Regenerate) {
                             regenerateWorld(worldGenUi_.draft());
+                        } else if (action == WorldGenUiAction::TerrainMeshChanged) {
+                            world_->setTerrainMeshCellSize(worldGenUi_.draft().meshCellSize);
                         } else if (action == WorldGenUiAction::Close) {
                             toggleWorldGenUi();
                         }
@@ -2039,11 +2090,29 @@ void App::processEvents() {
                     }
                     break;
                 }
+                if (springSettingsUi_.isOpen()) {
+                    if (event.button.button == SDL_BUTTON_LEFT) {
+                        const SpringSettingsAction action = springSettingsUi_.onMouseDown(
+                            event.button.x, event.button.y, viewportWidth_, viewportHeight_);
+                        if (action == SpringSettingsAction::Close) {
+                            springSettingsUi_.close();
+                            setMouseCaptured(true);
+                        } else if (action == SpringSettingsAction::Changed) {
+                            static_cast<void>(world_->setWaterSpringSettings(
+                                springSettingsUi_.worldX(), springSettingsUi_.worldZ(),
+                                springSettingsUi_.settings()));
+                        }
+                    }
+                    break;
+                }
                 if (!mouseCaptured_) {
                     if (event.button.button == SDL_BUTTON_LEFT) {
                         setMouseCaptured(true);
                     }
                 } else {
+                    if (event.button.button == SDL_BUTTON_RIGHT && tryOpenWaterSpringSettings()) {
+                        break;
+                    }
                     const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
                     const ToolType activeTool = toolForHotbarSlot(ctrl.hotbarIndex);
                     if (world_->isHeightmapMode() && buildMode_) {
@@ -2082,12 +2151,17 @@ void App::processEvents() {
             case SDL_EVENT_MOUSE_BUTTON_UP:
                 if (event.button.button == SDL_BUTTON_LEFT) {
                     leftMouseHeld_ = false;
-                    if (worldGenUi_.isOpen() &&
-                        worldGenUi_.onMouseUp() == WorldGenUiAction::Regenerate) {
-                        regenerateWorld(worldGenUi_.draft());
+                    if (worldGenUi_.isOpen()) {
+                        const WorldGenUiAction action = worldGenUi_.onMouseUp();
+                        if (action == WorldGenUiAction::Regenerate) {
+                            regenerateWorld(worldGenUi_.draft());
+                        } else if (action == WorldGenUiAction::TerrainMeshChanged) {
+                            world_->setTerrainMeshCellSize(worldGenUi_.draft().meshCellSize);
+                        }
                     }
                 } else if (event.button.button == SDL_BUTTON_RIGHT) {
                     rightMouseHeld_ = false;
+                    springSettingsUi_.onMouseUp();
                 }
                 break;
 
@@ -2130,6 +2204,14 @@ void App::processEvents() {
                 } else if (worldGenUi_.isOpen()) {
                     worldGenUi_.onMouseMove(
                         event.motion.x, event.motion.y, viewportWidth_, viewportHeight_);
+                } else if (springSettingsUi_.isOpen()) {
+                    const SpringSettingsAction action = springSettingsUi_.onMouseMove(
+                        event.motion.x, event.motion.y, viewportWidth_, viewportHeight_);
+                    if (action == SpringSettingsAction::Changed) {
+                        static_cast<void>(world_->setWaterSpringSettings(
+                            springSettingsUi_.worldX(), springSettingsUi_.worldZ(),
+                            springSettingsUi_.settings()));
+                    }
                 } else if (craftUi_.isOpen()) {
                     craftUi_.onResourcesMouseMove(
                         event.motion.x, event.motion.y, viewportWidth_, viewportHeight_);
@@ -2201,6 +2283,13 @@ void App::processEvents() {
                         chat_.historyPrev();
                     } else if (sc == SDL_SCANCODE_DOWN) {
                         chat_.historyNext();
+                    }
+                    break;
+                }
+                if (springSettingsUi_.isOpen()) {
+                    if (sc == SDL_SCANCODE_ESCAPE) {
+                        springSettingsUi_.close();
+                        setMouseCaptured(true);
                     }
                     break;
                 }
@@ -2786,7 +2875,8 @@ void App::handleBlockEditing(f32 dt) {
                                 strength,
                                 ctrl.body.position.y,
                                 registry_,
-                                *renderer_)) {
+                                *renderer_,
+                                activeTool == ToolType::Shovel ? kSoilDigDepth : kMaxDigDepth)) {
                             mapDirty_ = true;
                             breakCooldown_ = 0.06f;
                             if (mode == TerraformMode::Lower) {
@@ -3010,7 +3100,8 @@ int App::run() {
         const glm::vec3 camPos = camTransform.position;
         const glm::vec3 camFwd = camTransform.forward();
         [[maybe_unused]] const WorldStats worldStats = world_->update(camPos, registry_, *renderer_, camFwd);
-        world_->stepDynamicWater(dt, registry_, *renderer_);
+        world_->stepSoilSlump(dt, registry_, *renderer_);
+        world_->stepDynamicWater(dt, registry_, *renderer_, buildPieces_);
 
         if (mapOpen_ || (config_.smokeTest && smokeRenderedFrames == 5)) {
             mapRefreshTimer_ -= dt;
@@ -3032,7 +3123,8 @@ int App::run() {
 
         const bool anyUiOpen = mainMenuUi_.isOpen() || mapOpen_ || chat_.isOpen() ||
                                worldGenUi_.isOpen() || craftUi_.isOpen() ||
-                               colonyUi_.isOpen() || storageUi_.isOpen() || buildWheelUi_.isOpen();
+                               colonyUi_.isOpen() || storageUi_.isOpen() || buildWheelUi_.isOpen() ||
+                               springSettingsUi_.isOpen();
 
         std::optional<glm::ivec3> selectedBlock;
         if (targetedHit_.has_value() && !anyUiOpen) {
@@ -3045,10 +3137,12 @@ int App::run() {
         daylight.skyColor = dayNight_.skyColor();
         daylight.sunDir = dayNight_.sunDirection();
         daylight.sunIntensity = dayNight_.sunIntensity();
+        daylight.night = dayNight_.isNight();
         daylight.waterLevel = world_->waterLevelY();
         daylight.snowLevel = static_cast<f32>(world_->snowLevel());
         const f32 nearEdge = static_cast<f32>(world_->config().horizontalRadius * kChunkSize);
         if (activeLayer_.type == WorldLayerType::Mine) {
+            daylight.showSky = false;
             daylight.skyColor = glm::vec3{0.02f, 0.02f, 0.03f};
             daylight.sunIntensity = 0.04f;
             daylight.fogStart = nearEdge * 0.25f;
@@ -3129,7 +3223,8 @@ int App::run() {
             &storageUi_,
             targetedCrate_.has_value() ? std::optional<u32>(targetedCrate_->crateId) : std::nullopt,
             clockBuf,
-            &buildWheelUi_);
+            &buildWheelUi_,
+            &springSettingsUi_);
         SDL_GL_SwapWindow(window_.get());
 
         ++fpsFrames;

@@ -7,6 +7,7 @@
 #include <glm/vec3.hpp>
 
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -15,12 +16,37 @@
 
 namespace voxel {
 
+struct WaterSpringSettings {
+    bool enabled = true;
+    bool stopWhenFull = false;
+    f32 flowRate = 0.45f;
+};
+
 /// Each heightmap chunk covers kChunkSize x kChunkSize (16x16) cells of 1.0m each,
 /// storing (kChunkSize + 1)^2 = 17x17 corner vertices so adjacent chunks share
 /// bit-identical boundary heights and normals with zero seams.
 constexpr i32 kTerrainSamplesPerSide = kChunkSize + 1;
 constexpr i32 kTerrainSampleCount = kTerrainSamplesPerSide * kTerrainSamplesPerSide;
-constexpr f32 kMaxTerraformDelta = 8.0f;
+constexpr f32 kMaxDigDepth = 8.0f;
+constexpr f32 kMaxRaiseHeight = 8.0f;
+constexpr f32 kSoilDigDepth = 4.0f;
+
+/// Limits edits relative to the original terrain, including flatten operations.
+[[nodiscard]] constexpr f32 clampTerraformDelta(f32 delta) noexcept {
+    return std::clamp(delta, -kMaxDigDepth, kMaxRaiseHeight);
+}
+
+/// A shallow tool cannot excavate rock or move an already deeper surface upward.
+[[nodiscard]] constexpr f32 limitExcavation(f32 proposed, f32 current, f32 maxDepth) noexcept {
+    return std::max(proposed, std::min(current, -maxDepth));
+}
+
+/// Soil moves only where excavation increased the slope beyond its stable angle.
+[[nodiscard]] constexpr f32 soilTransferAmount(f32 srcHeight, f32 srcBase, f32 dstHeight, f32 dstBase) noexcept {
+    const f32 stableSlope = std::max(1.5f, srcBase - dstBase + 0.35f);
+    return std::max(0.0f, std::min({0.10f, (srcHeight - dstHeight - stableSlope) * 0.5f,
+        kSoilDigDepth + srcHeight - srcBase, kMaxRaiseHeight - (dstHeight - dstBase)}));
+}
 
 enum class TerraformMode : u8 {
     Raise = 0,
@@ -42,6 +68,11 @@ struct TerrainVertexSample {
     glm::vec2 flowVel{0.0f}; // Physical horizontal velocity for shader ripples/waterfalls
     f32 springTargetY = -1e9f; // Cities: Skylines style water emitter target surface Y (> -1e8 = active)
     bool isSpring = false;   // Convenience mirror of springTargetY > -1e8f
+    bool springEnabled = true;
+    bool springStopWhenFull = false;
+    bool springStopped = false;
+    f32 springFlowRate = 0.45f;
+    bool isOceanSource = false; // True only for columns that were naturally below sea level
     BiomeId biome = BiomeId::Plains;
 };
 
@@ -90,7 +121,7 @@ public:
 
     /// Interpolates exact triangle height matching HeightmapMesher's diagonal split.
     /// `fx, fz` are in [0..kChunkSize].
-    [[nodiscard]] f32 sampleLocalTriangleHeight(f32 fx, f32 fz) const noexcept;
+    [[nodiscard]] f32 sampleLocalTriangleHeight(f32 fx, f32 fz, i32 cellSize = 1) const noexcept;
 
     /// Smooth surface normal computed via central differences on local coordinates.
     [[nodiscard]] glm::vec3 sampleLocalNormal(f32 fx, f32 fz) const noexcept;

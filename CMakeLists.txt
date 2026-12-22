@@ -61,7 +61,21 @@ FetchContent_Declare(
     GIT_SHALLOW    TRUE
 )
 
-FetchContent_MakeAvailable(SDL3 EnTT glm FastNoiseLite)
+# OpenType shaping for Thai combining marks in the UI.
+set(HB_BUILD_SUBSET OFF CACHE BOOL "" FORCE)
+set(HB_BUILD_UTILS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    harfbuzz
+    GIT_REPOSITORY https://github.com/harfbuzz/harfbuzz.git
+    GIT_TAG        10.4.0
+    GIT_SHALLOW    TRUE
+)
+
+FetchContent_MakeAvailable(SDL3 EnTT glm FastNoiseLite harfbuzz)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # HarfBuzz uses variable-length table views that Clang's bounds warning cannot model.
+    target_compile_options(harfbuzz PRIVATE -Wno-array-bounds)
+endif()
 
 add_library(FastNoiseLite INTERFACE)
 add_library(FastNoiseLite::FastNoiseLite ALIAS FastNoiseLite)
@@ -112,6 +126,7 @@ add_library(voxel_world STATIC
     src/core/CraftUi.cpp
     src/core/MainMenuUi.cpp
     src/core/StorageUi.cpp
+    src/core/SpringSettingsUi.cpp
     src/core/WorldGenUi.cpp
     src/world/Chunk.cpp
     src/world/ChunkMesher.cpp
@@ -157,6 +172,7 @@ add_executable(voxel_game
     src/gfx/Shader.cpp
     src/gfx/Renderer.cpp
     src/gfx/TextureLoader.cpp
+    src/gfx/UiFont.cpp
     src/world/World.cpp
 )
 
@@ -165,7 +181,9 @@ target_link_libraries(voxel_game PRIVATE
     SDL3::SDL3-static
     glad
     EnTT::EnTT
+    harfbuzz
 )
+target_include_directories(voxel_game SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external/stb)
 
 target_compile_definitions(voxel_game PRIVATE
     VOXEL_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"

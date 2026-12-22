@@ -11,7 +11,7 @@ namespace {
 
 constexpr f32 kSkinEps = 1e-4f;
 constexpr f32 kMaxSubStepDist = 0.18f;
-constexpr f32 kAutoStepHeight = 0.55f;
+constexpr f32 kSupportSearchHeight = 0.55f;
 constexpr f32 kMaxWalkSlopeRisePerUnit = 1.72f;
 constexpr f32 kMaxWalkSlopeDropPerUnit = 1.95f;
 constexpr f32 kMaxShoulderSlopeAllowance = 0.66f;
@@ -118,44 +118,6 @@ constexpr f32 kMaxShoulderSlopeAllowance = 0.66f;
     return true;
 }
 
-/// Finds the highest crisp (!isSmoothTerrain) auto-steppable block top overlapping the footprint.
-[[nodiscard]] std::optional<f32> findCrispAutoStepTop(
-    f32 posX,
-    f32 posY,
-    f32 posZ,
-    const PlayerBody& body,
-    const WorldBlockQuery& queryBlock) {
-    const i32 minX = static_cast<i32>(std::floor(posX - body.halfWidth + kSkinEps));
-    const i32 maxX = static_cast<i32>(std::floor(posX + body.halfWidth - kSkinEps));
-    const i32 minY = static_cast<i32>(std::floor(posY + kSkinEps));
-    const i32 maxY = static_cast<i32>(std::floor(posY + kAutoStepHeight + kSkinEps));
-    const i32 minZ = static_cast<i32>(std::floor(posZ - body.halfWidth + kSkinEps));
-    const i32 maxZ = static_cast<i32>(std::floor(posZ + body.halfWidth - kSkinEps));
-
-    f32 bestTop = posY;
-    bool found = false;
-    for (i32 by = minY; by <= maxY; ++by) {
-        for (i32 bz = minZ; bz <= maxZ; ++bz) {
-            for (i32 bx = minX; bx <= maxX; ++bx) {
-                const BlockId id = queryBlock(bx, by, bz);
-                if (!isCollidable(id) || isSmoothTerrain(id)) {
-                    continue;
-                }
-                const f32 topY = static_cast<f32>(by) + blockTopHeight(id);
-                const f32 rise = topY - posY;
-                if (rise > kSkinEps && rise <= kAutoStepHeight) {
-                    bestTop = std::max(bestTop, topY);
-                    found = true;
-                }
-            }
-        }
-    }
-    if (!found) {
-        return std::nullopt;
-    }
-    return bestTop;
-}
-
 /// Highest crisp block support directly beneath the footprint at or near `posY`.
 [[nodiscard]] f32 findCrispSupportUnderFootprint(
     f32 posX,
@@ -179,7 +141,7 @@ constexpr f32 kMaxShoulderSlopeAllowance = 0.66f;
                     continue;
                 }
                 const f32 topY = static_cast<f32>(by) + blockTopHeight(id);
-                if (topY <= posY + kAutoStepHeight) {
+                if (topY <= posY + kSupportSearchHeight) {
                     best = std::max(best, topY);
                 }
             }
@@ -268,18 +230,6 @@ void moveHorizontalAxis(
                 grounded = false;
             }
             return true;
-        }
-
-        // 4. Crisp architectural slab auto-step (25%, 50%, 75%)
-        if (grounded) {
-            const auto crispStep =
-                findCrispAutoStepTop(cand.x, body.position.y, cand.z, body, queryBlock);
-            if (crispStep.has_value() &&
-                (!smoothOpt.has_value() || *crispStep >= *smoothOpt - kSkinEps) &&
-                isBodyClearAt(cand.x, *crispStep, cand.z, body, queryBlock)) {
-                body.position = glm::vec3{cand.x, *crispStep, cand.z};
-                return true;
-            }
         }
 
         return false;

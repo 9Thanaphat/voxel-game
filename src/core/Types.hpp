@@ -50,9 +50,7 @@ enum class BlockId : u8 {
 
 /// BlockId (u8) bit layout:
 ///   bits 0..4 (0x1F) : Base block ID [0..31]
-///   bits 5..6 (0x60) : 2-bit height step:
-///                      - Crisp building slabs (bit 7 == 0): 0 = 100%, 1 = 25%, 2 = 50%, 3 = 75%
-///                      - Smooth natural terrain (bit 7 == 1): 0 = 25%, 1 = 50%, 2 = 75%, 3 = 100%
+///   bits 5..6 (0x60) : Smooth natural terrain top-height step [0..3]
 ///   bit  7    (0x80) : Smooth natural terrain flag (corners connect continuously across slopes)
 constexpr u8 kHeightShift = 5U;
 constexpr u8 kBaseBlockMask = 0x1FU;
@@ -74,23 +72,6 @@ static_assert(
     return static_cast<u8>((static_cast<u8>(id) >> kHeightShift) & 3U);
 }
 
-[[nodiscard]] constexpr bool isSlab(BlockId id) noexcept {
-    return !isSmoothTerrain(id) && blockHeightStep(id) != 0U;
-}
-
-[[nodiscard]] constexpr BlockId withHeightStep(BlockId id, u8 step) noexcept {
-    const BlockId base = baseBlock(id);
-    if (base == BlockId::Air || base == BlockId::Water) {
-        return base;
-    }
-    return static_cast<BlockId>(
-        static_cast<u8>(base) | static_cast<u8>((step & 3U) << kHeightShift));
-}
-
-[[nodiscard]] constexpr BlockId toSlabVariant(BlockId id) noexcept {
-    return withHeightStep(id, 2U); // 50% crisp half slab
-}
-
 [[nodiscard]] constexpr BlockId makeSmoothTerrain(BlockId id, u8 subStep0to3) noexcept {
     const BlockId base = baseBlock(id);
     if (base == BlockId::Air || base == BlockId::Water || base == BlockId::Bedrock) {
@@ -105,16 +86,6 @@ static_assert(
 [[nodiscard]] constexpr f32 blockTopHeight(BlockId id) noexcept {
     if (isSmoothTerrain(id)) {
         return 0.25f * static_cast<f32>(blockHeightStep(id) + 1U);
-    }
-    const u8 step = blockHeightStep(id);
-    if (step == 1U) {
-        return 0.25f;
-    }
-    if (step == 2U) {
-        return 0.50f;
-    }
-    if (step == 3U) {
-        return 0.75f;
     }
     if (baseBlock(id) == BlockId::Water) {
         return kWaterSurfaceHeight;
@@ -200,7 +171,7 @@ struct LightChannels {
 /// How much light is absorbed when passing through this block (15 = fully opaque).
 [[nodiscard]] constexpr u8 lightOpacity(BlockId id) noexcept {
     const BlockId base = baseBlock(id);
-    if (base == BlockId::Air || isSlab(id)) {
+    if (base == BlockId::Air) {
         return 1;
     }
     if (base == BlockId::Water) {
@@ -213,17 +184,17 @@ struct LightChannels {
     return baseBlock(id) != BlockId::Air;
 }
 
-/// True if the block covers its full 1x1 bottom footprint (solid cubes, slabs, smooth terrain).
+/// True if the block covers its full 1x1 bottom footprint (solid cubes or smooth terrain).
 [[nodiscard]] constexpr bool coversBottomFace(BlockId id) noexcept {
     const BlockId base = baseBlock(id);
     return base != BlockId::Air && base != BlockId::Water;
 }
 
 /// Full crisp opaque cubes hide all adjacent faces behind them.
-/// Water, crisp partial slabs, and sloped smooth terrain blocks use custom face-culling rules.
+/// Water and sloped smooth terrain blocks use custom face-culling rules.
 [[nodiscard]] constexpr bool isOpaque(BlockId id) noexcept {
     const BlockId base = baseBlock(id);
-    return base != BlockId::Air && base != BlockId::Water && !isSlab(id) && !isSmoothTerrain(id);
+    return base != BlockId::Air && base != BlockId::Water && !isSmoothTerrain(id);
 }
 
 [[nodiscard]] constexpr bool isCollidable(BlockId id) noexcept {

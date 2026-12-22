@@ -19,6 +19,7 @@ uniform int u_IsWaterPass;
 uniform mat4 u_LightSpace;
 uniform sampler2DShadow u_ShadowMap;
 uniform int u_ShadowsEnabled;
+uniform float u_LowPolyAmount;
 
 out vec4 o_FragColor;
 
@@ -164,6 +165,9 @@ void main() {
         lit = mix(lit, vec3(0.90, 0.97, 0.99) * max(0.38, u_SunIntensity), whiteWater * 0.82);
         alpha = clamp(mix(0.48, 0.88, depthNorm) + whiteWater * 0.34, 0.42, 0.95);
     } else {
+        vec3 flatNormal = normalize(cross(dFdx(v_WorldPos), dFdy(v_WorldPos)));
+        if (dot(flatNormal, n) < 0.0) flatNormal = -flatNormal;
+        n = normalize(mix(n, flatNormal, clamp(u_LowPolyAmount, 0.0, 1.0)));
         // 0.125m (1/8) Stepped Micro-Voxel Terrain Material (Teardown / Cube World aesthetic)
         vec3 voxPos = floor(v_WorldPos * 8.0 + 0.0005) * 0.125;
         vec3 subUv  = fract(v_WorldPos * 8.0);
@@ -226,6 +230,8 @@ void main() {
 
         // Subtle macro sunlight breakup across vast hills
         baseColor *= mix(0.93, 1.07, detailMacro);
+        // Grass blades use a negative water depth marker in the opaque terrain mesh.
+        if (v_WaterDepth < 0.0) baseColor = grassCol * vec3(0.82, 1.02, 0.74);
 
         float ndl = max(dot(n, sunDir), 0.0);
         float shadow = (ndl > 0.0) ? computeShadow(v_WorldPos, n, sunDir) : 0.0;

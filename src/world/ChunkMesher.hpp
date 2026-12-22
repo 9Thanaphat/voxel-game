@@ -18,7 +18,7 @@ namespace voxel {
 ///     bits 15..17 : face normal index [0..5]
 ///     bits 18..19 : vertex AO level [0..3]
 ///     bits 20..27 : block ID [0..255]
-///     bits 28..31 : flags (bit 28 = lowered liquid surface, Y - 0.2)
+///     bits 28..31 : flags (1 = lowered liquid surface, 5 = smooth terrain offset)
 ///   data1:
 ///     bits  0..15 : LightSample (4-bit R, 4-bit G, 4-bit B, 4-bit Sky)
 ///     bits 16..31 : Signed 16-bit fixed-point Y offset in units of 1/256 block (when flags == 5)
@@ -30,9 +30,6 @@ struct PackedVoxelVertex {
 static_assert(sizeof(PackedVoxelVertex) == 8, "PackedVoxelVertex must remain 8 bytes");
 
 constexpr u32 kVertexFlagLoweredLiquid = 1U;
-constexpr u32 kVertexFlagHalfHeight = 2U;    // 50% (y - 0.50)
-constexpr u32 kVertexFlagQuarterHeight = 3U; // 25% (y - 0.75)
-constexpr u32 kVertexFlagThreeQuarter = 4U;  // 75% (y - 0.25)
 constexpr u32 kVertexFlagSmoothOffset = 5U;  // signed 16-bit fixed-point offset in data1 bits 16..31
 
 [[nodiscard]] constexpr PackedVoxelVertex packVoxelVertex(

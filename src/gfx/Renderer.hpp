@@ -6,10 +6,12 @@
 #include "core/CraftUi.hpp"
 #include "core/MainMenuUi.hpp"
 #include "core/StorageUi.hpp"
+#include "core/SpringSettingsUi.hpp"
 #include "core/WorldGenUi.hpp"
 #include "ecs/Components.hpp"
 #include "gfx/GlHandle.hpp"
 #include "gfx/TextureLoader.hpp"
+#include "gfx/UiFont.hpp"
 #include "world/ChunkMesher.hpp"
 #include "world/ColonySystem.hpp"
 #include "world/HeightmapMesher.hpp"
@@ -40,6 +42,8 @@ struct DaylightState {
     f32 fogEnd = 510.0f;
     f32 waterLevel = 9.0f;
     f32 snowLevel = 106.0f;
+    bool night = false;
+    bool showSky = true;
 };
 
 struct BrushRingOverlay {
@@ -124,7 +128,8 @@ public:
         const StorageUi* storageUi = nullptr,
         std::optional<u32> targetedCrateId = std::nullopt,
         const char* clockText = nullptr,
-        const BuildWheelUi* buildWheelUi = nullptr) const;
+        const BuildWheelUi* buildWheelUi = nullptr,
+        const SpringSettingsUi* springSettingsUi = nullptr) const;
 
 private:
     struct WaterDraw {
@@ -203,6 +208,7 @@ private:
 
     gl::Program textProgram_;
     GLint locTextViewport_ = -1;
+    UiFontAtlas uiFont_;
     gl::Texture fontTexture_;
     gl::VertexArray textVao_;
     gl::Buffer textVbo_;
@@ -232,6 +238,8 @@ private:
     mutable std::vector<WaterDraw> waterDraws_;
     mutable std::vector<WaterDraw> terrainWaterDraws_;
 
+    gl::Program skyProgram_;
+    gl::VertexArray skyVao_;
     gl::Program terrainProgram_;
     GLint locTerrainViewProj_ = -1;
     GLint locTerrainChunkOrigin_ = -1;
@@ -247,6 +255,7 @@ private:
     GLint locTerrainIsWaterPass_ = -1;
     GLint locTerrainLightSpace_ = -1;
     GLint locTerrainShadowsEnabled_ = -1;
+    GLint locTerrainLowPolyAmount_ = -1;
 
     gl::Program shadowTerrainProgram_;
     GLint locShadowTerrainLightSpace_ = -1;

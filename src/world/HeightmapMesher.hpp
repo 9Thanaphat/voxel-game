@@ -35,13 +35,13 @@ struct TerrainMeshData {
 /// Local vertex coordinates may be -1 or kTerrainSamplesPerSide (17).
 using TerrainSampleGetter = std::function<std::optional<f32>(i32 lx, i32 lz)>;
 
-/// Builds micro-voxel stepped terrain mesh + smooth water surface for a 17x17 HeightmapChunk.
-/// `subDiv` controls horizontal subdivision per 1m cell (8 = 0.125m, 4 = 0.25m, 2 = 0.50m).
+/// Builds continuous triangle mesh + flat water plane for a 17x17 HeightmapChunk.
 /// Pure CPU (zero OpenGL/SDL headers).
 [[nodiscard]] TerrainMeshData buildHeightmapMesh(
     const HeightmapChunk& chunk,
     f32 waterLevelY,
     const TerrainSampleGetter& sampleNeighborHeight = nullptr,
-    i32 subDiv = 8);
+    i32 meshCellSize = 1,
+    bool growGrass = false);
 
 } // namespace voxel

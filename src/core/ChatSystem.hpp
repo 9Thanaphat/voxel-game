@@ -28,6 +28,7 @@ struct CommandCallbacks {
     std::function<void(i32)> spawnMobs;                       // /spawn [count]
     std::function<void(f32)> growTrees;                       // /grow [amount]
     std::function<void()> reloadTextures;                     // /reload_textures
+    std::function<bool()> spawnSpring;                         // /spring at aimed terrain
 };
 
 /// Pure CPU chat feed, text input buffer, command history, and slash-command dispatcher.

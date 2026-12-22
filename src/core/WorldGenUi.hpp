@@ -28,7 +28,7 @@ struct SliderVisualInfo {
 };
 
 struct WorldGenPanelLayout {
-    static constexpr std::size_t kSliderCount = 8;
+    static constexpr std::size_t kSliderCount = 9;
 
     UiRect panelRect{};
     UiRect seedButtonRect{};
@@ -42,6 +42,8 @@ enum class WorldGenUiAction : u8 {
     None = 0,
     Regenerate = 1,
     Close = 2,
+    TerrainMeshChanged = 3,
+    TerrainAppearanceChanged = 4,
 };
 
 /// Pure CPU interactive sliders & buttons state for live World Gen tuning.

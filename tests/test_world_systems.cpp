@@ -98,6 +98,20 @@ void testWorldCoordFloorDiv() {
     CHECK(worldToChunkCoord(-16.0f, -16.1f, -32.0f) == (ChunkCoord{-1, -2, -2}));
 }
 
+void testTerraformDepthLimits() {
+    using namespace voxel;
+    CHECK(clampTerraformDelta(-6.0f) == -6.0f);
+    CHECK(clampTerraformDelta(-100.0f) == -kMaxDigDepth);
+    CHECK(clampTerraformDelta(20.0f) == kMaxRaiseHeight);
+    CHECK(clampTerraformDelta(0.0f) == 0.0f);
+    CHECK(limitExcavation(-5.0f, -3.9f, kSoilDigDepth) == -kSoilDigDepth);
+    CHECK(limitExcavation(-9.0f, -8.0f, kSoilDigDepth) == -8.0f);
+    CHECK(limitExcavation(-9.0f, -8.0f, kMaxDigDepth) == -8.0f);
+    CHECK(soilTransferAmount(10.0f, 10.0f, 7.0f, 7.0f) == 0.0f);
+    CHECK(soilTransferAmount(10.0f, 10.0f, 6.0f, 10.0f) > 0.0f);
+    CHECK(soilTransferAmount(6.0f, 10.0f, 0.0f, 10.0f) == 0.0f);
+}
+
 void testSurfaceOnlyOverworldAndMineLayer() {
     using namespace voxel;
 
@@ -135,6 +149,28 @@ void testSurfaceOnlyOverworldAndMineLayer() {
     const auto deepChunk = genA.generateChunk(ChunkCoord{0, metaA->shellMinChunkY - 1, 0}, *metaA);
     CHECK(deepChunk->isUniform() && deepChunk->uniformBlock() == BlockId::Bedrock);
     CHECK(!isBreakable(BlockId::Bedrock));
+
+    // Even a chunk under the configured sea height does not bake arbitrary
+    // Water blocks into generated air; the visible ocean belongs to the surface mesh.
+    TerrainConfig lowSeaCfg = cfg;
+    lowSeaCfg.preset = TerrainPreset::Superflat;
+    lowSeaCfg.flatHeight = 4.0f;
+    lowSeaCfg.waterLevel = 8;
+    lowSeaCfg.overhangScale = 0.0f;
+    lowSeaCfg.riverCount = 0;
+    TerrainGenerator lowSeaGen(lowSeaCfg);
+    const auto lowSeaColumn = lowSeaGen.generateColumn(ColumnCoord{0, 0});
+    const auto lowSeaChunk = lowSeaGen.generateChunk(ChunkCoord{0, 0, 0}, *lowSeaColumn);
+    bool generatedVoxelWater = false;
+    for (i32 y = 0; y < kChunkSize; ++y) {
+        for (i32 z = 0; z < kChunkSize; ++z) {
+            for (i32 x = 0; x < kChunkSize; ++x) {
+                generatedVoxelWater = generatedVoxelWater ||
+                    lowSeaChunk->get(x, y, z) == BlockId::Water;
+            }
+        }
+    }
+    CHECK(!generatedVoxelWater);
 
     // 2. Mine Layer: infinite horizontal width, Bedrock ceiling/floor, central MineShaft + lanterns,
     //    3D caverns, Copper/Iron ores, and strictly SkyLight == 0
@@ -322,28 +358,18 @@ void testDynamicTreeGrowthAndBranching() {
     }
 }
 
-void testUniversalSlabsAndAutoStep() {
+void testNoPartialBlockSlabs() {
     using namespace voxel;
 
-    // 1. Every non-Air/non-Water block supports 25%, 50%, 75%, and 100% height steps
+    // Every regular block is full-height; water keeps its existing surface height.
     for (u8 raw = 1; raw <= 20; ++raw) {
         const auto id = static_cast<BlockId>(raw);
-        if (id == BlockId::Water) {
-            continue;
-        }
-        const BlockId q25 = withHeightStep(id, 1U);
-        const BlockId q50 = toSlabVariant(id);
-        const BlockId q75 = withHeightStep(id, 3U);
-        CHECK(isSlab(q25) && isSlab(q50) && isSlab(q75));
-        CHECK(baseBlock(q25) == id && baseBlock(q50) == id && baseBlock(q75) == id);
-        CHECK(std::abs(blockTopHeight(q25) - 0.25f) < 1e-5f);
-        CHECK(std::abs(blockTopHeight(q50) - 0.50f) < 1e-5f);
-        CHECK(std::abs(blockTopHeight(q75) - 0.75f) < 1e-5f);
-        CHECK(!isOpaque(q25) && !isOpaque(q50) && !isOpaque(q75));
+        const f32 topHeight = (id == BlockId::Water) ? kWaterSurfaceHeight : 1.0f;
+        CHECK(std::abs(blockTopHeight(id) - topHeight) < 1e-5f);
     }
-    CHECK(isLightEmitter(toSlabVariant(BlockId::LampWarm)));
+    CHECK(isLightEmitter(BlockId::LampWarm));
 
-    // 2. Walking horizontally onto a half-slab auto-steps smoothly without jumping
+    // A full block stays a full-height collision and cannot be auto-stepped.
     PlayerBody body{};
     body.position = glm::vec3{0.5f, 1.0f, 0.5f};
     body.onGround = true;
@@ -353,7 +379,7 @@ void testUniversalSlabsAndAutoStep() {
             return BlockId::Stone;
         }
         if (y == 1 && x >= 1) {
-            return toSlabVariant(BlockId::Grass);
+            return BlockId::Grass;
         }
         return BlockId::Air;
     };
@@ -363,8 +389,8 @@ void testUniversalSlabsAndAutoStep() {
     for (int i = 0; i < 20; ++i) {
         stepPlayerPhysics(body, walkRight, 0.05f, worldQuery, PhysicsParams{});
     }
-    CHECK(body.position.x > 1.2f);
-    CHECK(std::abs(body.position.y - 1.5f) < 0.05f);
+    CHECK(body.position.x < 1.0f);
+    CHECK(std::abs(body.position.y - 1.0f) < 0.05f);
 }
 
 void testRpgRegionMeta() {
@@ -982,6 +1008,7 @@ void testChatAndSlashCommands() {
     i32 growCalls = 0;
     f32 lastGrowAmount = 0.0f;
     i32 reloadCalls = 0;
+    i32 springCalls = 0;
 
     CommandCallbacks cb{};
     cb.setTimePreset = [&](i32 p) { timePreset = p; };
@@ -996,6 +1023,7 @@ void testChatAndSlashCommands() {
         lastGrowAmount = amount;
     };
     cb.reloadTextures = [&]() { ++reloadCalls; };
+    cb.spawnSpring = [&]() { ++springCalls; return true; };
 
     // Normal chat message
     chat.open("");
@@ -1052,6 +1080,10 @@ void testChatAndSlashCommands() {
     CHECK(growCalls == 2); // out-of-range amount rejected
     chat.executeLine("/reload_textures", 6.6, cb);
     CHECK(reloadCalls == 1);
+    chat.executeLine("/spring", 6.7, cb);
+    CHECK(springCalls == 1);
+    chat.executeLine("/spring extra", 6.8, cb);
+    CHECK(springCalls == 1);
 
     // /help adds multiple lines; /clear empties chat
     const std::size_t beforeHelp = chat.messages().size();
@@ -1190,6 +1222,15 @@ void testWorldGenUiSlidersAndActions() {
     ui.onMouseMove(s0.trackRect.x + s0.trackRect.w, s0MidY, 1280, 720);
     CHECK(std::abs(ui.draft().mountainScale - 2.20f) < 1e-3f);
     CHECK(ui.onMouseUp() == WorldGenUiAction::Regenerate);
+
+    // 2b. Low-poly shading is a live debug control and does not regenerate terrain.
+    const SliderVisualInfo& terrainMesh = layout.sliders[8];
+    const f32 terrainMeshY = terrainMesh.trackRect.y + terrainMesh.trackRect.h * 0.5f;
+    CHECK(terrainMesh.label == std::string("Low Poly Shading"));
+    CHECK(ui.onMouseDown(terrainMesh.trackRect.x + terrainMesh.trackRect.w, terrainMeshY, 1280, 720)
+          == WorldGenUiAction::TerrainAppearanceChanged);
+    CHECK(std::abs(ui.draft().lowPolyAmount - 1.0f) < 1e-4f);
+    CHECK(ui.onMouseUp() == WorldGenUiAction::TerrainAppearanceChanged);
     CHECK(ui.activeSlider() == -1);
 
     // 2. Dragging Slider 4 ("Water Level") to left edge snaps integer min (-16)
@@ -1351,19 +1392,39 @@ void testValheimHeightmapSystem() {
         CHECK(std::abs(left->at(kChunkSize, lz).height - right->at(0, lz).height) < 1e-5f);
     }
 
-    // 2. Greedy 0.125m x 0.125m x 0.125m (1/8) micro-voxel mesher emits merged top quads + skirt faces,
-    //    with every vertex coordinate snapped strictly to 0.125m multiples and axis-aligned normals.
+    // 2. The original smooth terrain renderer uses one continuous 17x17 surface
+    //    and triangle normals instead of voxel steps and vertical cliff skirts.
     const TerrainMeshData mesh = buildHeightmapMesh(*left, static_cast<f32>(cfg.waterLevel) + 0.8f);
-    CHECK(mesh.vertices.size() >= 4U);
-    CHECK(mesh.indices.size() >= 6U);
-    CHECK(mesh.indices.size() % 6U == 0U);
-    for (const TerrainVertex& v : mesh.vertices) {
-        CHECK(std::abs(v.position.x * 8.0f - std::round(v.position.x * 8.0f)) < 1e-4f);
-        CHECK(std::abs(v.position.y * 8.0f - std::round(v.position.y * 8.0f)) < 1e-4f);
-        CHECK(std::abs(v.position.z * 8.0f - std::round(v.position.z * 8.0f)) < 1e-4f);
-        const f32 manhattan = std::abs(v.normal.x) + std::abs(v.normal.y) + std::abs(v.normal.z);
-        CHECK(std::abs(manhattan - 1.0f) < 1e-3f);
+    CHECK(mesh.vertices.size() == static_cast<std::size_t>(kTerrainSampleCount));
+    CHECK(mesh.indices.size() == static_cast<std::size_t>(kChunkSize * kChunkSize * 6));
+    const TerrainMeshData coarseMesh = buildHeightmapMesh(
+        *left, static_cast<f32>(cfg.waterLevel) + 0.8f, {}, 4);
+    CHECK(coarseMesh.vertices.size() == 25U);
+    CHECK(coarseMesh.indices.size() == 96U);
+    HeightmapChunk meadow(ColumnCoord{0, 0});
+    for (i32 z = 0; z <= kChunkSize; ++z) {
+        for (i32 x = 0; x <= kChunkSize; ++x) {
+            auto& v = meadow.at(x, z);
+            v.height = 20.0f;
+            v.biome = BiomeId::Plains;
+        }
     }
+    const auto grass = buildHeightmapMesh(meadow, 8.0f, {}, 1, true);
+    const auto grassAgain = buildHeightmapMesh(meadow, 8.0f, {}, 1, true);
+    CHECK(grass.vertices.size() > static_cast<std::size_t>(kTerrainSampleCount));
+    CHECK(grass.vertices.size() == grassAgain.vertices.size());
+    for (const TerrainVertex& v : coarseMesh.vertices) {
+        CHECK(std::abs(v.position.y - left->sampleLocalTriangleHeight(v.position.x, v.position.z, 4)) < 1e-4f);
+    }
+    bool foundSlopedNormal = false;
+    for (const TerrainVertex& v : mesh.vertices) {
+        CHECK(std::abs(v.position.x - std::round(v.position.x)) < 1e-4f);
+        CHECK(std::abs(v.position.z - std::round(v.position.z)) < 1e-4f);
+        CHECK(std::abs(v.position.y - left->sampleLocalTriangleHeight(v.position.x, v.position.z)) < 1e-4f);
+        CHECK(std::abs(glm::length(v.normal) - 1.0f) < 1e-3f);
+        foundSlopedNormal = foundSlopedNormal || std::abs(v.normal.x) > 1e-3f || std::abs(v.normal.z) > 1e-3f;
+    }
+    CHECK(foundSlopedNormal);
 
     // 3. Soft brush falloff is 1.0 at center, smooth in middle, 0.0 outside radius
     CHECK(std::abs(softBrushFalloff(0.0f, 3.0f) - 1.0f) < 1e-5f);
@@ -1478,6 +1539,66 @@ void testSplineRiverAndDynamicWater() {
     CHECK(maxDepth <= initialMass);
     CHECK(grid[static_cast<std::size_t>(8 + 8 * kW)].waterDepth > 0.02f);
 
+    // Built wall crests block low water and permit overtopping once the upstream
+    // surface rises above the wall top.
+    {
+        constexpr i32 bw = 4;
+        constexpr i32 bh = 2;
+        PipeBarrierGrid wall{};
+        wall.xEdges.assign(static_cast<std::size_t>((bw - 1) * bh),
+            -std::numeric_limits<f32>::infinity());
+        wall.zEdges.assign(static_cast<std::size_t>(bw * (bh - 1)),
+            -std::numeric_limits<f32>::infinity());
+        for (i32 z = 0; z < bh; ++z) {
+            wall.xEdges[static_cast<std::size_t>(1 + z * (bw - 1))] = 1.0f;
+        }
+        std::vector<TerrainVertexSample> damGrid(static_cast<std::size_t>(bw * bh));
+        damGrid[0].waterDepth = 0.5f;
+        for (int step = 0; step < 40; ++step) {
+            (void)stepPipeWaterGrid(damGrid, bw, bh, 0.05f, 0.0f, {}, &wall);
+        }
+        CHECK(damGrid[static_cast<std::size_t>(2)].waterDepth < 1e-4f);
+
+        damGrid.assign(static_cast<std::size_t>(bw * bh), TerrainVertexSample{});
+        damGrid[0].waterDepth = 4.0f;
+        for (int step = 0; step < 80; ++step) {
+            (void)stepPipeWaterGrid(damGrid, bw, bh, 0.05f, 0.0f, {}, &wall);
+        }
+        CHECK(damGrid[static_cast<std::size_t>(2)].waterDepth > 0.02f);
+    }
+
+    // Sea level alone is not a water source. A genuine ocean source replenishes
+    // its connected low area, while an isolated low trench remains dry.
+    {
+        constexpr i32 kWaterW = 5;
+        constexpr i32 kWaterH = 3;
+        std::vector<TerrainVertexSample> sourceGrid(
+            static_cast<std::size_t>(kWaterW * kWaterH));
+        for (i32 z = 0; z < kWaterH; ++z) {
+            for (i32 x = 0; x < kWaterW; ++x) {
+                TerrainVertexSample& sample = sourceGrid[
+                    static_cast<std::size_t>(x + z * kWaterW)];
+                sample.height = (x == 2) ? 12.0f : 4.0f;
+                sample.baseHeight = (x == 2) ? 12.0f : 14.0f;
+            }
+        }
+        sourceGrid[static_cast<std::size_t>(0 + 1 * kWaterW)].isOceanSource = true;
+        for (int step = 0; step < 80; ++step) {
+            static_cast<void>(stepPipeWaterGrid(sourceGrid, kWaterW, kWaterH, 0.05f, 8.8f));
+        }
+        CHECK(sourceGrid[static_cast<std::size_t>(1 + 1 * kWaterW)].waterDepth > 0.02f);
+        CHECK(sourceGrid[static_cast<std::size_t>(3 + 1 * kWaterW)].waterDepth < 1e-4f);
+
+        TerrainVertexSample dryCut{};
+        dryCut.height = 4.0f;
+        dryCut.baseHeight = 14.0f;
+        std::vector<TerrainVertexSample> isolatedCut(4, dryCut);
+        (void)stepPipeWaterGrid(isolatedCut, 2, 2, 0.05f, 8.8f);
+        for (const TerrainVertexSample& sample : isolatedCut) {
+            CHECK(sample.waterDepth == 0.0f);
+        }
+    }
+
     // 4. Spring Hysteresis: must NOT refill on tiny drop (< 0.08m), MUST refill on larger drop (> 0.08m)
     {
         std::vector<TerrainVertexSample> sGrid(9);
@@ -1496,6 +1617,26 @@ void testSplineRiverAndDynamicWater() {
         const bool movedBig = stepPipeWaterGrid(sGrid, 3, 3, 0.05f, 0.0f);
         CHECK(movedBig);
         CHECK(sGrid[4].waterDepth > 0.40f);
+
+        TerrainVertexSample stopped{};
+        stopped.height = 0.0f;
+        stopped.isSpring = true;
+        stopped.springEnabled = true;
+        stopped.springStopWhenFull = true;
+        stopped.springTargetY = 1.0f;
+        stopped.waterDepth = 1.0f;
+        std::vector<TerrainVertexSample> stoppedGrid(4, stopped);
+        for (auto& sample : stoppedGrid) sample.isSpring = false;
+        stoppedGrid[0] = stopped;
+        (void)stepPipeWaterGrid(stoppedGrid, 2, 2, 0.05f, 0.0f);
+        CHECK(stoppedGrid[0].springStopped);
+
+        std::vector<TerrainVertexSample> disabledGrid(4);
+        disabledGrid[0].isSpring = true;
+        disabledGrid[0].springEnabled = false;
+        disabledGrid[0].springTargetY = 1.0f;
+        (void)stepPipeWaterGrid(disabledGrid, 2, 2, 0.05f, 0.0f);
+        CHECK(disabledGrid[0].waterDepth == 0.0f);
     }
 }
 
@@ -2008,10 +2149,11 @@ void testBuildWheelAndToolMaterials() {
 int main() {
     testChunkUniformAndCompaction();
     testWorldCoordFloorDiv();
+    testTerraformDepthLimits();
     testSurfaceOnlyOverworldAndMineLayer();
     testTreePlacementAndRaycast();
     testDynamicTreeGrowthAndBranching();
-    testUniversalSlabsAndAutoStep();
+    testNoPartialBlockSlabs();
     testRpgRegionMeta();
     testNeighborhoodMesherAndFastPaths();
     testFrustumCulling();

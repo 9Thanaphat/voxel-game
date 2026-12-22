@@ -82,12 +82,6 @@ void main() {
     vec3 localPos = vec3(float(lx), float(ly), float(lz));
     if (flags == 1u) {
         localPos.y -= 0.20;
-    } else if (flags == 2u) {
-        localPos.y -= 0.50;
-    } else if (flags == 3u) {
-        localPos.y -= 0.75;
-    } else if (flags == 4u) {
-        localPos.y -= 0.25;
     } else if (flags == 5u) {
         int rawFixed = int(d1) >> 16;
         localPos.y += float(rawFixed) / 256.0;

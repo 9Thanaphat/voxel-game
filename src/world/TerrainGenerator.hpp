@@ -85,6 +85,8 @@ struct TerrainConfig {
     i32 maxChunkY = 14;
     i32 waterLevel = 8;
     i32 snowLevel = 105;
+    i32 meshCellSize = 1; // Runtime/debug surface mesh spacing in meters; does not affect generation.
+    f32 lowPolyAmount = 0.0f; // Blend smooth normals toward per-triangle flat shading [0..1].
     f32 flatHeight = 15.0f;
     f32 continentFreq = 0.0014f; // Wider continents & RimWorld colony basins
     f32 ridgeFreq = 0.0042f;

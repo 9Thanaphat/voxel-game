@@ -90,17 +90,26 @@ void ChatSystem::close() noexcept {
 }
 
 void ChatSystem::appendText(std::string_view utf8Text) {
-    for (const char ch : utf8Text) {
-        const auto uch = static_cast<unsigned char>(ch);
-        if (uch >= 32U && uch <= 126U && input_.size() < kMaxInputLen) {
-            input_.push_back(ch);
+    for (std::size_t i = 0; i < utf8Text.size();) {
+        const auto lead = static_cast<unsigned char>(utf8Text[i]);
+        const std::size_t length = lead < 0x80U ? 1U :
+            (lead >= 0xC2U && lead <= 0xDFU ? 2U :
+             (lead >= 0xE0U && lead <= 0xEFU ? 3U : (lead >= 0xF0U && lead <= 0xF4U ? 4U : 0U)));
+        if (length == 0U || i + length > utf8Text.size()) { ++i; continue; }
+        bool valid = lead >= 32U && lead != 127U;
+        for (std::size_t j = 1; j < length; ++j) {
+            valid = valid && (static_cast<unsigned char>(utf8Text[i + j]) & 0xC0U) == 0x80U;
         }
+        if (valid && input_.size() + length <= kMaxInputLen) input_.append(utf8Text.substr(i, length));
+        i += length;
     }
 }
 
 void ChatSystem::backspace() {
     if (!input_.empty()) {
-        input_.pop_back();
+        std::size_t start = input_.size() - 1U;
+        while (start > 0U && (static_cast<unsigned char>(input_[start]) & 0xC0U) == 0x80U) --start;
+        input_.erase(start);
     }
 }
 
@@ -176,6 +185,7 @@ void ChatSystem::executeLine(
         addMessage("/tp <x> <y> <z>         - Teleport player", kColorInfo, nowSec);
         addMessage("/spawn [count]          - Spawn wandering cubes", kColorInfo, nowSec);
         addMessage("/grow [amount]          - Accelerate tree growth (0.05..1)", kColorInfo, nowSec);
+        addMessage("/spring                - Spawn a water spring at aimed terrain", kColorInfo, nowSec);
         addMessage("/reload_textures        - Hot-reload foliage PNGs (or press F5)", kColorInfo, nowSec);
         addMessage("/clear                  - Clear chat log", kColorInfo, nowSec);
         return;
@@ -316,6 +326,19 @@ void ChatSystem::executeLine(
         }
         addMessage(
             "Accelerated forest growth by " + std::to_string(amount), kColorSuccess, nowSec);
+        return;
+    }
+
+    if (cmd == "spring") {
+        if (tokens.size() != 1U) {
+            addMessage("Usage: /spring", kColorError, nowSec);
+            return;
+        }
+        if (!callbacks.spawnSpring || !callbacks.spawnSpring()) {
+            addMessage("Cannot spawn spring here. Aim at loaded Overworld terrain.", kColorError, nowSec);
+            return;
+        }
+        addMessage("Water spring spawned", kColorSuccess, nowSec);
         return;
     }
 

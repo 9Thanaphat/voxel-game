@@ -1,5 +1,4 @@
 #include "gfx/Renderer.hpp"
-#include "gfx/BitmapFont.hpp"
 #include "gfx/Frustum.hpp"
 #include "gfx/Shader.hpp"
 
@@ -239,12 +238,13 @@ void appendTextQuad(
         return;
     }
 
-    const i32 gx = glyph % kFontAtlasCols;
-    const i32 gy = glyph / kFontAtlasCols;
-    const f32 u0 = static_cast<f32>(gx * kFontGlyphSize) / static_cast<f32>(kFontAtlasWidth);
-    const f32 v0 = static_cast<f32>(gy * kFontGlyphSize) / static_cast<f32>(kFontAtlasHeight);
-    const f32 u1 = static_cast<f32>((gx + 1) * kFontGlyphSize) / static_cast<f32>(kFontAtlasWidth);
-    const f32 v1 = static_cast<f32>((gy + 1) * kFontGlyphSize) / static_cast<f32>(kFontAtlasHeight);
+    (void)glyph; // UI rectangles sample the solid cell in the font atlas.
+    const i32 gx = (kUiFontSolidCell % kUiFontAtlasColumns) * kUiFontCellWidth;
+    const i32 gy = (kUiFontSolidCell / kUiFontAtlasColumns) * kUiFontCellHeight;
+    const f32 u0 = static_cast<f32>(gx + 2) / static_cast<f32>(kUiFontAtlasWidth);
+    const f32 v0 = static_cast<f32>(gy + 2) / static_cast<f32>(kUiFontAtlasHeight);
+    const f32 u1 = static_cast<f32>(gx + kUiFontCellWidth - 2) / static_cast<f32>(kUiFontAtlasWidth);
+    const f32 v1 = static_cast<f32>(gy + kUiFontCellHeight - 2) / static_cast<f32>(kUiFontAtlasHeight);
 
     verts.push_back(TextVertex{{x, y}, {u0, v0}, color});
     verts.push_back(TextVertex{{x + w, y}, {u1, v0}, color});
@@ -255,25 +255,40 @@ void appendTextQuad(
 }
 
 void appendTextString(
+    const UiFontAtlas& font,
     std::vector<TextVertex>& verts,
     f32 x,
     f32 y,
     f32 scale,
     std::string_view text,
     const glm::vec4& color) {
-    const f32 glyphPx = static_cast<f32>(kFontGlyphSize) * scale;
+    const f32 unit = scale * (static_cast<f32>(kFontGlyphSize) / static_cast<f32>(kUiFontRasterHeight));
     const glm::vec4 shadowColor{0.0f, 0.0f, 0.0f, color.a * 0.75f};
-
-    f32 cursorX = x;
-    for (const char ch : text) {
-        const auto uch = static_cast<unsigned char>(ch);
-        if (uch >= 32U && uch <= 126U) {
-            if (uch != 32U) {
-                appendTextQuad(verts, cursorX + scale, y + scale, glyphPx, glyphPx, uch, shadowColor);
-                appendTextQuad(verts, cursorX, y, glyphPx, glyphPx, uch, color);
-            }
-            cursorX += glyphPx;
-        }
+    auto appendGlyph = [&](const UiGlyph& glyph, f32 left, f32 top, const glm::vec4& tint) {
+        if (glyph.width <= 0 || glyph.height <= 0 || verts.size() + 6 > kMaxTextVerts) return;
+        const f32 x0 = left + glyph.xOffset * unit;
+        const f32 y0 = top + glyph.yOffset * unit;
+        const f32 x1 = x0 + static_cast<f32>(glyph.width) * unit;
+        const f32 y1 = y0 + static_cast<f32>(glyph.height) * unit;
+        const f32 u0 = static_cast<f32>(glyph.x) / static_cast<f32>(kUiFontAtlasWidth);
+        const f32 v0 = static_cast<f32>(glyph.y) / static_cast<f32>(kUiFontAtlasHeight);
+        const f32 u1 = static_cast<f32>(glyph.x + glyph.width) / static_cast<f32>(kUiFontAtlasWidth);
+        const f32 v1 = static_cast<f32>(glyph.y + glyph.height) / static_cast<f32>(kUiFontAtlasHeight);
+        verts.push_back(TextVertex{{x0, y0}, {u0, v0}, tint});
+        verts.push_back(TextVertex{{x1, y0}, {u1, v0}, tint});
+        verts.push_back(TextVertex{{x1, y1}, {u1, v1}, tint});
+        verts.push_back(TextVertex{{x1, y1}, {u1, v1}, tint});
+        verts.push_back(TextVertex{{x0, y1}, {u0, v1}, tint});
+        verts.push_back(TextVertex{{x0, y0}, {u0, v0}, tint});
+    };
+    const f32 baseline = y + font.ascent * unit;
+    for (const UiGlyphPlacement& placement : font.shape(text).glyphs) {
+        if (placement.index >= font.glyphs.size()) continue;
+        const UiGlyph& glyph = font.glyphs[placement.index];
+        const f32 gx = x + placement.x * unit;
+        const f32 gy = baseline + placement.y * unit;
+        appendGlyph(glyph, gx + scale * 0.45f, gy + scale * 0.45f, shadowColor);
+        appendGlyph(glyph, gx, gy, color);
     }
 }
 
@@ -693,6 +708,8 @@ Renderer::Renderer(
       entityProgram_(gl::loadShaderProgram(
           shaderDir / "entity.vert",
           shaderDir / "entity.frag")),
+      skyProgram_(gl::loadShaderProgram(shaderDir / "sky.vert", shaderDir / "sky.frag")),
+      skyVao_(gl::createVertexArray()),
       terrainProgram_(gl::loadShaderProgram(
           shaderDir / "terrain.vert",
           shaderDir / "terrain.frag")),
@@ -835,6 +852,7 @@ Renderer::Renderer(
     locTerrainIsWaterPass_ = glGetUniformLocation(terrainProgram_.id(), "u_IsWaterPass");
     locTerrainLightSpace_ = glGetUniformLocation(terrainProgram_.id(), "u_LightSpace");
     locTerrainShadowsEnabled_ = glGetUniformLocation(terrainProgram_.id(), "u_ShadowsEnabled");
+    locTerrainLowPolyAmount_ = glGetUniformLocation(terrainProgram_.id(), "u_LowPolyAmount");
     const GLint locTerrainShadowMap = glGetUniformLocation(terrainProgram_.id(), "u_ShadowMap");
     if (locTerrainShadowMap >= 0) {
         glProgramUniform1i(terrainProgram_.id(), locTerrainShadowMap, 1);
@@ -1152,18 +1170,18 @@ Renderer::Renderer(
     glVertexArrayAttribFormat(pathVao_.id(), 0, 3, GL_FLOAT, GL_FALSE, 0);
     glVertexArrayAttribBinding(pathVao_.id(), 0, 0);
 
-    // Embedded 8x8 bitmap font atlas (GL_R8, crisp GL_NEAREST)
-    const std::vector<u8> fontPixels = buildFontAtlasR8();
+    // IBM Plex Sans Thai, rasterized once into a shared UI atlas.
+    uiFont_ = loadUiFont(textureDir.parent_path() / "fonts" / "IBMPlexSansThai-Regular.ttf");
     fontTexture_ = gl::createTexture(GL_TEXTURE_2D);
-    glTextureStorage2D(fontTexture_.id(), 1, GL_R8, kFontAtlasWidth, kFontAtlasHeight);
-    glTextureParameteri(fontTexture_.id(), GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTextureParameteri(fontTexture_.id(), GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTextureStorage2D(fontTexture_.id(), 1, GL_R8, kUiFontAtlasWidth, kUiFontAtlasHeight);
+    glTextureParameteri(fontTexture_.id(), GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTextureParameteri(fontTexture_.id(), GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTextureParameteri(fontTexture_.id(), GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTextureParameteri(fontTexture_.id(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTextureSubImage2D(
-        fontTexture_.id(), 0, 0, 0, kFontAtlasWidth, kFontAtlasHeight,
-        GL_RED, GL_UNSIGNED_BYTE, fontPixels.data());
+        fontTexture_.id(), 0, 0, 0, kUiFontAtlasWidth, kUiFontAtlasHeight,
+        GL_RED, GL_UNSIGNED_BYTE, uiFont_.pixels.data());
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
     // Dynamic batched text/panel VBO
@@ -1336,7 +1354,8 @@ RenderStats Renderer::renderFrame(
     const StorageUi* storageUi,
     std::optional<u32> targetedCrateId,
     const char* clockText,
-    const BuildWheelUi* buildWheelUi) const {
+    const BuildWheelUi* buildWheelUi,
+    const SpringSettingsUi* springSettingsUi) const {
     const i32 safeWidth = std::max(viewportWidth, 1);
     const i32 safeHeight = std::max(viewportHeight, 1);
 
@@ -1639,6 +1658,26 @@ RenderStats Renderer::renderFrame(
     glClearColor(daylight.skyColor.r, daylight.skyColor.g, daylight.skyColor.b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
+    if (daylight.showSky) {
+        const glm::mat4 inverseViewProj = glm::inverse(viewProj);
+        glProgramUniformMatrix4fv(skyProgram_.id(), glGetUniformLocation(skyProgram_.id(), "u_InverseViewProj"),
+            1, GL_FALSE, glm::value_ptr(inverseViewProj));
+        glProgramUniform3fv(skyProgram_.id(), glGetUniformLocation(skyProgram_.id(), "u_CameraPos"),
+            1, glm::value_ptr(camTransform.position));
+        glProgramUniform3fv(skyProgram_.id(), glGetUniformLocation(skyProgram_.id(), "u_SunDir"),
+            1, glm::value_ptr(daylight.sunDir));
+        glProgramUniform3fv(skyProgram_.id(), glGetUniformLocation(skyProgram_.id(), "u_SkyColor"),
+            1, glm::value_ptr(daylight.skyColor));
+        glProgramUniform1i(skyProgram_.id(), glGetUniformLocation(skyProgram_.id(), "u_Night"), daylight.night ? 1 : 0);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        glUseProgram(skyProgram_.id());
+        glBindVertexArray(skyVao_.id());
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glEnable(GL_CULL_FACE);
+    }
+
     glEnable(GL_DEPTH_TEST);
     glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
     glBindTextureUnit(1, shadowDepthTex_.id());
@@ -1680,6 +1719,8 @@ RenderStats Renderer::renderFrame(
         glProgramUniform1f(terrainProgram_.id(), locTerrainSnowLevel_, daylight.snowLevel);
         glProgramUniform1f(terrainProgram_.id(), locTerrainTimeSec_, static_cast<f32>(nowSec));
         glProgramUniform1i(terrainProgram_.id(), locTerrainIsWaterPass_, 0);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainLowPolyAmount_,
+            worldGenUi != nullptr ? worldGenUi->draft().lowPolyAmount : 0.0f);
         glProgramUniformMatrix4fv(
             terrainProgram_.id(), locTerrainLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
         glProgramUniform1i(terrainProgram_.id(), locTerrainShadowsEnabled_, shadowsEnabled ? 1 : 0);
@@ -2333,6 +2374,7 @@ RenderStats Renderer::renderFrame(
         glProgramUniform1f(terrainProgram_.id(), locTerrainSnowLevel_, daylight.snowLevel);
         glProgramUniform1f(terrainProgram_.id(), locTerrainTimeSec_, static_cast<f32>(nowSec));
         glProgramUniform1i(terrainProgram_.id(), locTerrainIsWaterPass_, 1);
+        glProgramUniform1f(terrainProgram_.id(), locTerrainLowPolyAmount_, 0.0f);
         glProgramUniformMatrix4fv(
             terrainProgram_.id(), locTerrainLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
         glProgramUniform1i(terrainProgram_.id(), locTerrainShadowsEnabled_, shadowsEnabled ? 1 : 0);
@@ -2686,17 +2728,17 @@ RenderStats Renderer::renderFrame(
                     appendTextQuad(
                         uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
                         kFontSolidGlyph, badgeCol);
-                    appendTextString(
+                    appendTextString(uiFont_,
                         uiVerts, sx + 10.0f, sy + 17.0f, 1.0f,
                         toolShortName(tool), glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
                     if (tool == ToolType::Chisel) {
                         char szBuf[8]{};
                         std::snprintf(szBuf, sizeof(szBuf), "%dx", hotbarHud->chiselSizeIndex + 1);
-                        appendTextString(
+                        appendTextString(uiFont_,
                             uiVerts, sx + kSlotSize - 19.0f, sy + kSlotSize - 11.0f, 1.0f,
                             szBuf, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
                     } else if (tool == ToolType::Shovel) {
-                        appendTextString(
+                        appendTextString(uiFont_,
                             uiVerts, sx + kSlotSize - 24.0f, sy + kSlotSize - 11.0f, 0.95f,
                             hotbarHud->shovelFlattenMode ? "FLT" : "DIG",
                             glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
@@ -2736,7 +2778,7 @@ RenderStats Renderer::renderFrame(
                 // Key label ("1".."9", "0") at top-left of slot
                 const char keyChar = (i < 9U) ? static_cast<char>('1' + i) : '0';
                 const std::string_view keyLabel(&keyChar, 1);
-                appendTextString(
+                appendTextString(uiFont_,
                     uiVerts,
                     sx + 3.0f,
                     sy + 3.0f,
@@ -2756,7 +2798,7 @@ RenderStats Renderer::renderFrame(
                     hotbarHud->materials.get(ResourceId::Wood),
                     hotbarHud->materials.get(ResourceId::Stone),
                     hotbarHud->materials.get(ResourceId::Dirt));
-                appendTextString(
+                appendTextString(uiFont_,
                     uiVerts, barX, barY - 34.0f, 1.25f, badge,
                     glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
 
@@ -2769,7 +2811,7 @@ RenderStats Renderer::renderFrame(
                         buildPieceName(hotbarHud->buildType, hotbarHud->buildMaterial),
                         buildPieceWoodCost(hotbarHud->buildType),
                         hotbarHud->materials.get(res));
-                    appendTextString(
+                    appendTextString(uiFont_,
                         uiVerts, barX, barY - 18.0f, 1.25f,
                         hint, glm::vec4{1.0f, 0.96f, 0.72f, 0.96f});
                 } else {
@@ -2795,16 +2837,15 @@ RenderStats Renderer::renderFrame(
                     } else {
                         std::snprintf(hint, sizeof(hint), "Hold [B] for Build Wheel");
                     }
-                    appendTextString(
+                    appendTextString(uiFont_,
                         uiVerts, barX, barY - 18.0f, 1.25f,
                         hint, glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
                 }
             } else if (ctrl->selectedBlock() != BlockId::Air) {
                 const std::string_view label = blockName(ctrl->selectedBlock());
                 constexpr f32 kLabelScale = 1.5f;
-                const f32 labelW = static_cast<f32>(label.size()) *
-                                   static_cast<f32>(kFontGlyphSize) * kLabelScale;
-                appendTextString(
+                const f32 labelW = uiFont_.textWidth(label, kLabelScale);
+                appendTextString(uiFont_,
                     uiVerts,
                     std::floor((vw - labelW) * 0.5f),
                     barY - 18.0f,
@@ -2828,8 +2869,8 @@ RenderStats Renderer::renderFrame(
         constexpr f32 kScale1 = 1.25f;
         constexpr f32 kScale2 = 1.05f;
         for (const OverheadLabel& lbl : overheadLabels) {
-            const f32 w1 = static_cast<f32>(lbl.line1.size()) * static_cast<f32>(kFontGlyphSize) * kScale1;
-            const f32 w2 = static_cast<f32>(lbl.line2.size()) * static_cast<f32>(kFontGlyphSize) * kScale2;
+            const f32 w1 = uiFont_.textWidth(lbl.line1, kScale1);
+            const f32 w2 = uiFont_.textWidth(lbl.line2, kScale2);
             const f32 boxW = std::max(w1, w2) + 12.0f;
             const f32 boxH = lbl.line2.empty() ? 18.0f : 31.0f;
             const f32 bx = std::floor(lbl.screenX - boxW * 0.5f);
@@ -2837,10 +2878,10 @@ RenderStats Renderer::renderFrame(
             appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f,
                            kFontSolidGlyph, lbl.highlighted ? glm::vec4{1.0f, 1.0f, 1.0f, 0.55f} : kUiBorder);
             appendTextQuad(uiVerts, bx, by, boxW, boxH, kFontSolidGlyph, kUiBg);
-            appendTextString(uiVerts, std::floor(lbl.screenX - w1 * 0.5f), by + 4.0f,
+            appendTextString(uiFont_, uiVerts, std::floor(lbl.screenX - w1 * 0.5f), by + 4.0f,
                              kScale1, lbl.line1, kUiText);
             if (!lbl.line2.empty()) {
-                appendTextString(uiVerts, std::floor(lbl.screenX - w2 * 0.5f), by + 17.0f,
+                appendTextString(uiFont_, uiVerts, std::floor(lbl.screenX - w2 * 0.5f), by + 17.0f,
                                  kScale2, lbl.line2, kUiTextDim);
             }
         }
@@ -2849,14 +2890,14 @@ RenderStats Renderer::renderFrame(
     // 1C. Top-right Day/Night clock badge during gameplay
     if (renderWorldScene && clockText != nullptr && !drawMap && !menuOpen && !loadingOpen) {
         constexpr f32 kClkScale = 1.35f;
-        const f32 textW = static_cast<f32>(std::strlen(clockText)) * static_cast<f32>(kFontGlyphSize) * kClkScale;
+        const f32 textW = uiFont_.textWidth(clockText, kClkScale);
         const f32 boxW = textW + 20.0f;
         const f32 boxH = 26.0f;
         const f32 bx = vw - boxW - 14.0f;
         const f32 by = 14.0f;
         appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f, kFontSolidGlyph, kUiBorder);
         appendTextQuad(uiVerts, bx, by, boxW, boxH, kFontSolidGlyph, kUiBg);
-        appendTextString(uiVerts, bx + 10.0f, by + 7.0f, kClkScale, clockText, kUiText);
+        appendTextString(uiFont_, uiVerts, bx + 10.0f, by + 7.0f, kClkScale, clockText, kUiText);
     }
 
     // 2. Chat & Command Console Overlay (bottom-left, above hotbar clearance)
@@ -2915,7 +2956,7 @@ RenderStats Renderer::renderFrame(
                 for (std::size_t i = 0; i < visible.size(); ++i) {
                     const auto& vl = visible[visible.size() - 1 - i];
                     const f32 lineY = histTop + 6.0f + static_cast<f32>(i) * kLineHeight;
-                    appendTextString(
+                    appendTextString(uiFont_,
                         uiVerts,
                         kMarginX + 8.0f,
                         lineY,
@@ -2940,7 +2981,7 @@ RenderStats Renderer::renderFrame(
                 if (blinkOn) {
                     prompt.push_back('_');
                 }
-                appendTextString(
+                appendTextString(uiFont_,
                     uiVerts,
                     kMarginX + 8.0f,
                     inputY + 6.0f,
@@ -2963,7 +3004,7 @@ RenderStats Renderer::renderFrame(
             uiVerts, pr.x, pr.y, pr.w, pr.h,
             kFontSolidGlyph, kUiBg);
 
-        appendTextString(
+        appendTextString(uiFont_,
             uiVerts, pr.x + 14.0f, pr.y + 16.0f, 1.75f,
             "WORLD GEN [G]", kUiText);
 
@@ -2973,13 +3014,13 @@ RenderStats Renderer::renderFrame(
             layout.closeButtonRect.x, layout.closeButtonRect.y,
             layout.closeButtonRect.w, layout.closeButtonRect.h,
             kFontSolidGlyph, hoverClose ? kUiBtnHover : kUiBtn);
-        appendTextString(
+        appendTextString(uiFont_,
             uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f,
             "X", kUiText);
 
         char seedBuf[40]{};
         std::snprintf(seedBuf, sizeof(seedBuf), "Seed: %d", worldGenUi->draft().seed);
-        appendTextString(
+        appendTextString(uiFont_,
             uiVerts, pr.x + 14.0f, layout.seedButtonRect.y + 5.0f, 1.5f,
             seedBuf, kUiText);
 
@@ -2989,7 +3030,7 @@ RenderStats Renderer::renderFrame(
             layout.seedButtonRect.x, layout.seedButtonRect.y,
             layout.seedButtonRect.w, layout.seedButtonRect.h,
             kFontSolidGlyph, hoverSeed ? kUiBtnHover : kUiBtn);
-        appendTextString(
+        appendTextString(uiFont_,
             uiVerts, layout.seedButtonRect.x + 12.0f, layout.seedButtonRect.y + 6.0f, 1.5f,
             "New Seed", kUiText);
 
@@ -2997,13 +3038,12 @@ RenderStats Renderer::renderFrame(
             const SliderVisualInfo& s = layout.sliders[i];
             const bool active = (worldGenUi->activeSlider() == static_cast<int>(i));
 
-            appendTextString(
+            appendTextString(uiFont_,
                 uiVerts, s.trackRect.x, s.trackRect.y - 16.0f, 1.5f,
                 s.label, kUiTextDim);
 
-            const f32 valW = static_cast<f32>(s.valueText.size()) *
-                             static_cast<f32>(kFontGlyphSize) * 1.5f;
-            appendTextString(
+            const f32 valW = uiFont_.textWidth(s.valueText, 1.5f);
+            appendTextString(uiFont_,
                 uiVerts, s.trackRect.x + s.trackRect.w - valW, s.trackRect.y - 16.0f, 1.5f,
                 s.valueText, kUiText);
 
@@ -3038,7 +3078,7 @@ RenderStats Renderer::renderFrame(
             layout.applyButtonRect.x, layout.applyButtonRect.y,
             layout.applyButtonRect.w, layout.applyButtonRect.h,
             kFontSolidGlyph, hoverApply ? kUiBtnHover : kUiBtn);
-        appendTextString(
+        appendTextString(uiFont_,
             uiVerts, layout.applyButtonRect.x + 28.0f, layout.applyButtonRect.y + 8.0f, 1.5f,
             "Apply & Regen", kUiText);
 
@@ -3048,9 +3088,51 @@ RenderStats Renderer::renderFrame(
             layout.resetButtonRect.x, layout.resetButtonRect.y,
             layout.resetButtonRect.w, layout.resetButtonRect.h,
             kFontSolidGlyph, hoverReset ? kUiBtnHover : kUiBtn);
-        appendTextString(
+        appendTextString(uiFont_,
             uiVerts, layout.resetButtonRect.x + 36.0f, layout.resetButtonRect.y + 8.0f, 1.5f,
             "Reset", kUiText);
+    }
+
+    if (renderWorldScene && springSettingsUi != nullptr && springSettingsUi->isOpen() && !menuOpen && !loadingOpen) {
+        const SpringSettingsLayout layout = springSettingsUi->computeLayout(safeWidth, safeHeight);
+        appendTextQuad(uiVerts, layout.panel.x - 1.0f, layout.panel.y - 1.0f,
+            layout.panel.w + 2.0f, layout.panel.h + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, layout.panel.x, layout.panel.y, layout.panel.w, layout.panel.h,
+            kFontSolidGlyph, kUiBg);
+        char title[64]{};
+        std::snprintf(title, sizeof(title), "SPRING  %d, %d", springSettingsUi->worldX(), springSettingsUi->worldZ());
+        appendTextString(uiFont_, uiVerts, layout.panel.x + 14.0f, layout.panel.y + 13.0f, 1.35f,
+            title, kUiText);
+        appendTextQuad(uiVerts, layout.panel.x + 12.0f, layout.panel.y + 34.0f,
+            layout.panel.w - 24.0f, 1.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, layout.close.x, layout.close.y, layout.close.w, layout.close.h,
+            kFontSolidGlyph, kUiBtn);
+        appendTextString(uiFont_, uiVerts, layout.close.x + 7.0f, layout.close.y + 5.0f, 1.25f, "X", kUiText);
+
+        const WaterSpringSettings& settings = springSettingsUi->settings();
+        appendTextString(uiFont_, uiVerts, layout.enabled.x + 4.0f, layout.enabled.y + 7.0f, 1.25f,
+            "SOURCE", kUiTextDim);
+        appendTextString(uiFont_, uiVerts, layout.enabled.x + layout.enabled.w - 54.0f, layout.enabled.y + 7.0f, 1.25f,
+            settings.enabled ? "ON" : "OFF", kUiText);
+        appendTextString(uiFont_, uiVerts, layout.stopWhenFull.x + 4.0f, layout.stopWhenFull.y + 7.0f, 1.25f,
+            "STOP WHEN FULL", kUiTextDim);
+        appendTextString(uiFont_, uiVerts, layout.stopWhenFull.x + layout.stopWhenFull.w - 54.0f,
+            layout.stopWhenFull.y + 7.0f, 1.25f, settings.stopWhenFull ? "ON" : "OFF", kUiText);
+        appendTextQuad(uiVerts, layout.panel.x + 12.0f, layout.panel.y + 108.0f,
+            layout.panel.w - 24.0f, 1.0f, kFontSolidGlyph, kUiBorder);
+
+        char flowBuf[48]{};
+        std::snprintf(flowBuf, sizeof(flowBuf), "Flow rate: %.2fx", static_cast<f64>(settings.flowRate));
+        appendTextString(uiFont_, uiVerts, layout.flowTrack.x, layout.flowTrack.y - 20.0f, 1.15f, flowBuf, kUiTextDim);
+        appendTextQuad(uiVerts, layout.flowTrack.x, layout.flowTrack.y, layout.flowTrack.w,
+            layout.flowTrack.h, kFontSolidGlyph, glm::vec4{0.12f, 0.12f, 0.14f, 0.90f});
+        const f32 fill = layout.flowTrack.w * std::clamp(settings.flowRate / 2.0f, 0.0f, 1.0f);
+        appendTextQuad(uiVerts, layout.flowTrack.x, layout.flowTrack.y, fill, layout.flowTrack.h,
+            kFontSolidGlyph, kUiText);
+        const f32 knobX = layout.flowTrack.x + fill - 3.0f;
+        appendTextQuad(uiVerts, std::clamp(knobX, layout.flowTrack.x - 1.0f,
+            layout.flowTrack.x + layout.flowTrack.w - 5.0f), layout.flowTrack.y - 3.0f,
+            6.0f, 14.0f, kFontSolidGlyph, kUiText);
     }
 
     // 4. Player Materials Bag Panel (repurposed from CraftUi, toggled via [C])
@@ -3063,11 +3145,11 @@ RenderStats Renderer::renderFrame(
 
         appendTextQuad(uiVerts, px - 1.0f, py - 1.0f, kPanelW + 2.0f, kPanelH + 2.0f, kFontSolidGlyph, kUiBorder);
         appendTextQuad(uiVerts, px, py, kPanelW, kPanelH, kFontSolidGlyph, kUiBg);
-        appendTextString(uiVerts, px + 16.0f, py + 15.0f, 1.75f, "RESOURCES [C]", kUiText);
+        appendTextString(uiFont_, uiVerts, px + 16.0f, py + 15.0f, 1.75f, "RESOURCES [C]", kUiText);
 
         appendTextQuad(uiVerts, closeRect.x, closeRect.y, closeRect.w, closeRect.h,
                        kFontSolidGlyph, craftUi->hoveredClose() ? kUiBtnHover : kUiBtn);
-        appendTextString(uiVerts, closeRect.x + 7.0f, closeRect.y + 5.0f, 1.5f, "X", kUiText);
+        appendTextString(uiFont_, uiVerts, closeRect.x + 7.0f, closeRect.y + 5.0f, 1.5f, "X", kUiText);
 
         constexpr std::array<ResourceId, 6> kList = {{
             ResourceId::Wood,
@@ -3083,7 +3165,7 @@ RenderStats Renderer::renderFrame(
             char rBuf[64]{};
             std::snprintf(rBuf, sizeof(rBuf), "%-14s  x%d",
                           resourceName(kList[i]), hotbarHud->materials.get(kList[i]));
-            appendTextString(uiVerts, px + 26.0f, ry + 8.0f, 1.35f, rBuf, kUiText);
+            appendTextString(uiFont_, uiVerts, px + 26.0f, ry + 8.0f, 1.35f, rBuf, kUiText);
         }
     }
 
@@ -3095,8 +3177,8 @@ RenderStats Renderer::renderFrame(
         appendTextQuad(uiVerts, br.x, br.y, br.w, br.h, kFontSolidGlyph, kUiBg);
 
         const char* title = "BUILD WHEEL  (Release [B] to Equip)";
-        const f32 tw = static_cast<f32>(std::strlen(title)) * static_cast<f32>(kFontGlyphSize) * 1.25f;
-        appendTextString(uiVerts, std::floor(wl.centerX - tw * 0.5f), br.y + 12.0f, 1.25f, title, kUiText);
+        const f32 tw = uiFont_.textWidth(title, 1.25f);
+        appendTextString(uiFont_, uiVerts, std::floor(wl.centerX - tw * 0.5f), br.y + 12.0f, 1.25f, title, kUiText);
 
         // Center hub displaying selected piece & cost
         const BuildPieceType selType = buildWheelUi->selectedType();
@@ -3106,12 +3188,12 @@ RenderStats Renderer::renderFrame(
         const i32 cost = buildPieceWoodCost(selType);
         appendTextQuad(uiVerts, wl.centerX - 66.0f, wl.centerY - 26.0f, 132.0f, 52.0f, kFontSolidGlyph, kUiBtn);
         const char* centerLbl = buildPieceName(selType, selMat);
-        const f32 clw = static_cast<f32>(std::strlen(centerLbl)) * static_cast<f32>(kFontGlyphSize) * 1.15f;
-        appendTextString(uiVerts, std::floor(wl.centerX - clw * 0.5f), wl.centerY - 12.0f, 1.15f, centerLbl, kUiText);
+        const f32 clw = uiFont_.textWidth(centerLbl, 1.15f);
+        appendTextString(uiFont_, uiVerts, std::floor(wl.centerX - clw * 0.5f), wl.centerY - 12.0f, 1.15f, centerLbl, kUiText);
         char costBuf[32]{};
         std::snprintf(costBuf, sizeof(costBuf), "Cost %d / %d", cost, have);
-        const f32 cbw = static_cast<f32>(std::strlen(costBuf)) * static_cast<f32>(kFontGlyphSize) * 1.0f;
-        appendTextString(uiVerts, std::floor(wl.centerX - cbw * 0.5f), wl.centerY + 8.0f, 1.0f,
+        const f32 cbw = uiFont_.textWidth(costBuf, 1.0f);
+        appendTextString(uiFont_, uiVerts, std::floor(wl.centerX - cbw * 0.5f), wl.centerY + 8.0f, 1.0f,
                          costBuf, (have >= cost) ? kUiTextDim : glm::vec4{1.0f, 0.55f, 0.45f, 0.95f});
 
         constexpr std::array<const char*, 4> kPieceLabels = {{"FLOOR", "WALL", "RAMP", "ROOF"}};
@@ -3122,8 +3204,8 @@ RenderStats Renderer::renderFrame(
                            kFontSolidGlyph, active ? glm::vec4{1.0f, 1.0f, 1.0f, 0.72f} : kUiBorder);
             appendTextQuad(uiVerts, r.x, r.y, r.w, r.h,
                            kFontSolidGlyph, active ? kUiBtnHover : kUiBtn);
-            const f32 lw = static_cast<f32>(std::strlen(kPieceLabels[i])) * static_cast<f32>(kFontGlyphSize) * 1.5f;
-            appendTextString(uiVerts, std::floor(r.x + (r.w - lw) * 0.5f), r.y + 15.0f, 1.5f, kPieceLabels[i], kUiText);
+            const f32 lw = uiFont_.textWidth(kPieceLabels[i], 1.5f);
+            appendTextString(uiFont_, uiVerts, std::floor(r.x + (r.w - lw) * 0.5f), r.y + 15.0f, 1.5f, kPieceLabels[i], kUiText);
         }
 
         constexpr std::array<BuildMaterial, 3> kMats = {{BuildMaterial::Wood, BuildMaterial::Stone, BuildMaterial::Dirt}};
@@ -3137,8 +3219,8 @@ RenderStats Renderer::renderFrame(
                            kFontSolidGlyph, active ? kUiBtnHover : kUiBtn);
             char mBuf[32]{};
             std::snprintf(mBuf, sizeof(mBuf), "%s:%d", buildMaterialName(kMats[i]), cnt);
-            const f32 mw = static_cast<f32>(std::strlen(mBuf)) * static_cast<f32>(kFontGlyphSize) * 1.15f;
-            appendTextString(uiVerts, std::floor(r.x + (r.w - mw) * 0.5f), r.y + 12.0f, 1.15f,
+            const f32 mw = uiFont_.textWidth(mBuf, 1.15f);
+            appendTextString(uiFont_, uiVerts, std::floor(r.x + (r.w - mw) * 0.5f), r.y + 12.0f, 1.15f,
                              mBuf, (cnt > 0 || active) ? kUiText : kUiTextDim);
         }
     }
@@ -3152,7 +3234,7 @@ RenderStats Renderer::renderFrame(
         appendTextQuad(uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f, kFontSolidGlyph, kUiBorder);
         appendTextQuad(uiVerts, pr.x, pr.y, pr.w, pr.h, kFontSolidGlyph, kUiBg);
 
-        appendTextString(uiVerts, pr.x + 16.0f, pr.y + 14.0f, 1.8f, colony->villageName(), kUiText);
+        appendTextString(uiFont_, uiVerts, pr.x + 16.0f, pr.y + 14.0f, 1.8f, colony->villageName(), kUiText);
         char summaryBuf[128]{};
         std::snprintf(
             summaryBuf, sizeof(summaryBuf),
@@ -3161,12 +3243,12 @@ RenderStats Renderer::renderFrame(
             npcs.size(),
             colony->activeTaskCount(),
             clockText ? clockText : "");
-        appendTextString(uiVerts, pr.x + 16.0f, pr.y + 44.0f, 1.25f, summaryBuf, kUiTextDim);
+        appendTextString(uiFont_, uiVerts, pr.x + 16.0f, pr.y + 44.0f, 1.25f, summaryBuf, kUiTextDim);
 
         appendTextQuad(uiVerts, layout.closeButtonRect.x, layout.closeButtonRect.y,
                        layout.closeButtonRect.w, layout.closeButtonRect.h,
                        kFontSolidGlyph, (colonyUi->hoveredButton() == 0) ? kUiBtnHover : kUiBtn);
-        appendTextString(uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f, "X", kUiText);
+        appendTextString(uiFont_, uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f, "X", kUiText);
 
         for (std::size_t i = 0; i < npcs.size(); ++i) {
             const NpcRecord& npc = npcs[i];
@@ -3180,14 +3262,14 @@ RenderStats Renderer::renderFrame(
 
             const glm::vec3 rc = npcRoleColor(npc.role);
             appendTextQuad(uiVerts, rr.x + 8.0f, rr.y + 12.0f, 10.0f, 24.0f, kFontSolidGlyph, glm::vec4{rc, 1.0f});
-            appendTextString(uiVerts, rr.x + 26.0f, rr.y + 9.0f, 1.4f, npc.name + " [" + npcRoleName(npc.role) + "]", kUiText);
-            appendTextString(uiVerts, rr.x + 26.0f, rr.y + 28.0f, 1.1f, npc.statusText, kUiTextDim);
+            appendTextString(uiFont_, uiVerts, rr.x + 26.0f, rr.y + 9.0f, 1.4f, npc.name + " [" + npcRoleName(npc.role) + "]", kUiText);
+            appendTextString(uiFont_, uiVerts, rr.x + 26.0f, rr.y + 28.0f, 1.1f, npc.statusText, kUiTextDim);
         }
 
         if (const NpcRecord* sel = colony->findNpc(colonyUi->selectedNpcId())) {
             const f32 rx = pr.x + 284.0f;
             const f32 ry = pr.y + 84.0f;
-            appendTextString(uiVerts, rx, ry, 1.6f, sel->name + " - " + npcRoleName(sel->role), kUiText);
+            appendTextString(uiFont_, uiVerts, rx, ry, 1.6f, sel->name + " - " + npcRoleName(sel->role), kUiText);
 
             char stat1[96]{}, stat2[96]{}, stat3[96]{};
             std::snprintf(stat1, sizeof(stat1), "HP: %d/%d   Stamina: %.0f/%.0f",
@@ -3199,11 +3281,11 @@ RenderStats Renderer::renderFrame(
             std::snprintf(stat3, sizeof(stat3), "Skills  Wood:%u  Mine:%u  Farm:%u  Build:%u",
                           sel->stats.woodcuttingSkill, sel->stats.miningSkill,
                           sel->stats.farmingSkill, sel->stats.buildingSkill);
-            appendTextString(uiVerts, rx, ry + 30.0f, 1.2f, stat1, kUiTextDim);
-            appendTextString(uiVerts, rx, ry + 50.0f, 1.2f, stat2, kUiTextDim);
-            appendTextString(uiVerts, rx, ry + 70.0f, 1.2f, stat3, kUiTextDim);
+            appendTextString(uiFont_, uiVerts, rx, ry + 30.0f, 1.2f, stat1, kUiTextDim);
+            appendTextString(uiFont_, uiVerts, rx, ry + 50.0f, 1.2f, stat2, kUiTextDim);
+            appendTextString(uiFont_, uiVerts, rx, ry + 70.0f, 1.2f, stat3, kUiTextDim);
 
-            appendTextString(uiVerts, rx, ry + 102.0f, 1.3f, "Personal Inventory (6 Slots):", kUiText);
+            appendTextString(uiFont_, uiVerts, rx, ry + 102.0f, 1.3f, "Personal Inventory (6 Slots):", kUiText);
             for (std::size_t s = 0; s < NpcInventory::kMaxSlots; ++s) {
                 const ItemSlot& slot = sel->inventory.slots[s];
                 const f32 sx = rx + static_cast<f32>(s % 3U) * 124.0f;
@@ -3216,23 +3298,23 @@ RenderStats Renderer::renderFrame(
                 } else {
                     std::snprintf(slBuf, sizeof(slBuf), "%s x%d", resourceName(slot.item), slot.count);
                 }
-                appendTextString(uiVerts, sx + 6.0f, sy + 8.0f, 1.1f, slBuf, slot.empty() ? kUiTextDim : kUiText);
+                appendTextString(uiFont_, uiVerts, sx + 6.0f, sy + 8.0f, 1.1f, slBuf, slot.empty() ? kUiTextDim : kUiText);
             }
 
             const char* prefLabel = sel->preferHomeStorage ? "Deposit: Home Crate" : "Deposit: Stockpile";
-            appendTextString(uiVerts, rx, ry + 206.0f, 1.2f,
+            appendTextString(uiFont_, uiVerts, rx, ry + 206.0f, 1.2f,
                              std::string("State: ") + npcAiStateName(sel->state) + " | " + prefLabel, kUiTextDim);
 
             appendTextQuad(uiVerts, layout.cycleRoleRect.x, layout.cycleRoleRect.y,
                            layout.cycleRoleRect.w, layout.cycleRoleRect.h,
                            kFontSolidGlyph, (colonyUi->hoveredButton() == 1) ? kUiBtnHover : kUiBtn);
-            appendTextString(uiVerts, layout.cycleRoleRect.x + 18.0f, layout.cycleRoleRect.y + 9.0f,
+            appendTextString(uiFont_, uiVerts, layout.cycleRoleRect.x + 18.0f, layout.cycleRoleRect.y + 9.0f,
                              1.3f, "Cycle Role", kUiText);
 
             appendTextQuad(uiVerts, layout.toggleDepositRect.x, layout.toggleDepositRect.y,
                            layout.toggleDepositRect.w, layout.toggleDepositRect.h,
                            kFontSolidGlyph, (colonyUi->hoveredButton() == 2) ? kUiBtnHover : kUiBtn);
-            appendTextString(uiVerts, layout.toggleDepositRect.x + 12.0f, layout.toggleDepositRect.y + 9.0f,
+            appendTextString(uiFont_, uiVerts, layout.toggleDepositRect.x + 12.0f, layout.toggleDepositRect.y + 9.0f,
                              1.25f, "Toggle Home/Stock", kUiText);
         }
     }
@@ -3245,12 +3327,12 @@ RenderStats Renderer::renderFrame(
 
             appendTextQuad(uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f, kFontSolidGlyph, kUiBorder);
             appendTextQuad(uiVerts, pr.x, pr.y, pr.w, pr.h, kFontSolidGlyph, kUiBg);
-            appendTextString(uiVerts, pr.x + 18.0f, pr.y + 18.0f, 1.45f, crate->label, kUiText);
+            appendTextString(uiFont_, uiVerts, pr.x + 18.0f, pr.y + 18.0f, 1.45f, crate->label, kUiText);
 
             appendTextQuad(uiVerts, layout.closeButtonRect.x, layout.closeButtonRect.y,
                            layout.closeButtonRect.w, layout.closeButtonRect.h,
                            kFontSolidGlyph, storageUi->hoveredClose() ? kUiBtnHover : kUiBtn);
-            appendTextString(uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f, "X", kUiText);
+            appendTextString(uiFont_, uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.5f, "X", kUiText);
 
             for (std::size_t i = 0; i < StorageCrate::kSlotCount; ++i) {
                 const UiRect& sr = layout.slotRects[i];
@@ -3259,16 +3341,16 @@ RenderStats Renderer::renderFrame(
                 appendTextQuad(uiVerts, sr.x - 1.0f, sr.y - 1.0f, sr.w + 2.0f, sr.h + 2.0f, kFontSolidGlyph, kUiBorder);
                 appendTextQuad(uiVerts, sr.x, sr.y, sr.w, sr.h, kFontSolidGlyph, hovered ? kUiBtnHover : kUiBtn);
                 if (!slot.empty()) {
-                    appendTextString(uiVerts, sr.x + 8.0f, sr.y + 18.0f, 1.2f, resourceName(slot.item), kUiText);
+                    appendTextString(uiFont_, uiVerts, sr.x + 8.0f, sr.y + 18.0f, 1.2f, resourceName(slot.item), kUiText);
                     char cntBuf[24]{};
                     std::snprintf(cntBuf, sizeof(cntBuf), "x%d", slot.count);
-                    appendTextString(uiVerts, sr.x + 8.0f, sr.y + 40.0f, 1.25f, cntBuf, kUiTextDim);
+                    appendTextString(uiFont_, uiVerts, sr.x + 8.0f, sr.y + 40.0f, 1.25f, cntBuf, kUiTextDim);
                 } else {
-                    appendTextString(uiVerts, sr.x + 14.0f, sr.y + 28.0f, 1.0f, "Empty", kUiTextDim);
+                    appendTextString(uiFont_, uiVerts, sr.x + 14.0f, sr.y + 28.0f, 1.0f, "Empty", kUiTextDim);
                 }
             }
 
-            appendTextString(uiVerts, pr.x + 18.0f, layout.depositResourceRects[0].y - 16.0f,
+            appendTextString(uiFont_, uiVerts, pr.x + 18.0f, layout.depositResourceRects[0].y - 16.0f,
                              1.0f, "Deposit from Bag:", kUiTextDim);
 
             constexpr std::array<const char*, StoragePanelLayout::kDepositResourceCount> kShortResNames = {{
@@ -3283,13 +3365,13 @@ RenderStats Renderer::renderFrame(
                                kFontSolidGlyph, kUiBorder);
                 appendTextQuad(uiVerts, dr.x, dr.y, dr.w, dr.h,
                                kFontSolidGlyph, hov ? kUiBtnHover : kUiBtn);
-                const f32 nw = static_cast<f32>(std::strlen(kShortResNames[i])) * static_cast<f32>(kFontGlyphSize);
-                appendTextString(uiVerts, std::floor(dr.x + (dr.w - nw) * 0.5f), dr.y + 4.0f,
+                const f32 nw = uiFont_.textWidth(kShortResNames[i], 1.0f);
+                appendTextString(uiFont_, uiVerts, std::floor(dr.x + (dr.w - nw) * 0.5f), dr.y + 4.0f,
                                  1.0f, kShortResNames[i], (have > 0) ? kUiText : kUiTextDim);
                 char cntBuf[16]{};
                 std::snprintf(cntBuf, sizeof(cntBuf), "+%d", have);
-                const f32 cw = static_cast<f32>(std::strlen(cntBuf)) * static_cast<f32>(kFontGlyphSize);
-                appendTextString(uiVerts, std::floor(dr.x + (dr.w - cw) * 0.5f), dr.y + 15.0f,
+                const f32 cw = uiFont_.textWidth(cntBuf, 1.0f);
+                appendTextString(uiFont_, uiVerts, std::floor(dr.x + (dr.w - cw) * 0.5f), dr.y + 15.0f,
                                  1.0f, cntBuf, (have > 0) ? kUiText : kUiTextDim);
             }
 
@@ -3300,8 +3382,8 @@ RenderStats Renderer::renderFrame(
                            layout.depositAllRect.w, layout.depositAllRect.h,
                            kFontSolidGlyph, storageUi->hoveredDepositAll() ? kUiBtnHover : kUiBtn);
             constexpr const char* kDepAll = "Deposit All Materials";
-            const f32 daw = static_cast<f32>(std::strlen(kDepAll)) * static_cast<f32>(kFontGlyphSize) * 1.15f;
-            appendTextString(uiVerts, std::floor(layout.depositAllRect.x + (layout.depositAllRect.w - daw) * 0.5f),
+            const f32 daw = uiFont_.textWidth(kDepAll, 1.15f);
+            appendTextString(uiFont_, uiVerts, std::floor(layout.depositAllRect.x + (layout.depositAllRect.w - daw) * 0.5f),
                              layout.depositAllRect.y + 9.0f, 1.15f, kDepAll, kUiText);
         }
     }
@@ -3320,15 +3402,15 @@ RenderStats Renderer::renderFrame(
 
         constexpr const char* kTitle = "VOXEL GAME";
         constexpr f32 kTitleScale = 3.0f;
-        const f32 titleW = static_cast<f32>(std::strlen(kTitle)) * static_cast<f32>(kFontGlyphSize) * kTitleScale;
-        appendTextString(
+        const f32 titleW = uiFont_.textWidth(kTitle, kTitleScale);
+        appendTextString(uiFont_,
             uiVerts, std::floor(pr.x + (pr.w - titleW) * 0.5f), pr.y + 28.0f,
             kTitleScale, kTitle, kUiText);
 
         constexpr const char* kSub = "Explore  |  Build  |  Survive";
         constexpr f32 kSubScale = 1.25f;
-        const f32 subW = static_cast<f32>(std::strlen(kSub)) * static_cast<f32>(kFontGlyphSize) * kSubScale;
-        appendTextString(
+        const f32 subW = uiFont_.textWidth(kSub, kSubScale);
+        appendTextString(uiFont_,
             uiVerts, std::floor(pr.x + (pr.w - subW) * 0.5f), pr.y + 64.0f,
             kSubScale, kSub, kUiTextDim);
 
@@ -3336,8 +3418,8 @@ RenderStats Renderer::renderFrame(
         auto drawMenuBtn = [&](const UiRect& r, const char* lbl, bool hovered) {
             appendTextQuad(uiVerts, r.x - 1.0f, r.y - 1.0f, r.w + 2.0f, r.h + 2.0f, kFontSolidGlyph, kUiBorder);
             appendTextQuad(uiVerts, r.x, r.y, r.w, r.h, kFontSolidGlyph, hovered ? kUiBtnHover : kUiBtn);
-            const f32 lw = static_cast<f32>(std::strlen(lbl)) * static_cast<f32>(kFontGlyphSize) * kBtnScale;
-            appendTextString(uiVerts, std::floor(r.x + (r.w - lw) * 0.5f), r.y + 14.0f, kBtnScale, lbl, kUiText);
+            const f32 lw = uiFont_.textWidth(lbl, kBtnScale);
+            appendTextString(uiFont_, uiVerts, std::floor(r.x + (r.w - lw) * 0.5f), r.y + 14.0f, kBtnScale, lbl, kUiText);
         };
 
         drawMenuBtn(layout.playButtonRect, "PLAY", mainMenuUi->hoveredButton() == 0);
@@ -3363,8 +3445,8 @@ RenderStats Renderer::renderFrame(
         const char* title = loadingOverlay->title ? loadingOverlay->title : "LOADING WORLD";
         constexpr f32 kTitleScale = 2.0f;
         const f32 titleW =
-            static_cast<f32>(std::strlen(title)) * static_cast<f32>(kFontGlyphSize) * kTitleScale;
-        appendTextString(
+            uiFont_.textWidth(title, kTitleScale);
+        appendTextString(uiFont_,
             uiVerts, std::floor(pr.x + (pr.w - titleW) * 0.5f), pr.y + 24.0f,
             kTitleScale, title, kUiText);
 
@@ -3373,8 +3455,8 @@ RenderStats Renderer::renderFrame(
             : "Generating surrounding terrain...";
         constexpr f32 kSubScale = 1.25f;
         const f32 subW =
-            static_cast<f32>(std::strlen(sub)) * static_cast<f32>(kFontGlyphSize) * kSubScale;
-        appendTextString(
+            uiFont_.textWidth(sub, kSubScale);
+        appendTextString(uiFont_,
             uiVerts, std::floor(pr.x + (pr.w - subW) * 0.5f), pr.y + 52.0f,
             kSubScale, sub, kUiTextDim);
 
@@ -3407,8 +3489,8 @@ RenderStats Renderer::renderFrame(
         }
         constexpr f32 kPctScale = 1.35f;
         const f32 pctW =
-            static_cast<f32>(std::strlen(pctBuf)) * static_cast<f32>(kFontGlyphSize) * kPctScale;
-        appendTextString(
+            uiFont_.textWidth(pctBuf, kPctScale);
+        appendTextString(uiFont_,
             uiVerts, std::floor(pr.x + (pr.w - pctW) * 0.5f), tr.y + tr.h + 14.0f,
             kPctScale, pctBuf, kUiTextDim);
     }
@@ -3417,7 +3499,7 @@ RenderStats Renderer::renderFrame(
     if (renderWorldScene && prefabEditorMode && !menuOpen && !loadingOpen) {
         constexpr const char* kBar = "PREFAB EDITOR  |  [F6] CAL & Center  |  [F7] SAVE  |  [F8] Menu";
         constexpr f32 kScale = 1.45f;
-        const f32 textW = static_cast<f32>(std::strlen(kBar)) * static_cast<f32>(kFontGlyphSize) * kScale;
+        const f32 textW = uiFont_.textWidth(kBar, kScale);
         const f32 boxW = textW + 28.0f;
         const f32 boxH = 30.0f;
         const f32 bx = std::floor((vw - boxW) * 0.5f);
@@ -3428,7 +3510,7 @@ RenderStats Renderer::renderFrame(
         appendTextQuad(
             uiVerts, bx, by, boxW, boxH,
             kFontSolidGlyph, kUiBg);
-        appendTextString(
+        appendTextString(uiFont_,
             uiVerts, bx + 14.0f, by + 9.0f, kScale, kBar, kUiText);
     }
 

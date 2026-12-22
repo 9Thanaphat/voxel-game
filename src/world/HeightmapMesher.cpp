@@ -10,35 +10,18 @@
 
 namespace voxel {
 
-namespace {
-
-constexpr f32 kVoxelStepY = 0.125f;
-constexpr f32 kInvVoxelStepY = 1.0f / kVoxelStepY;
-
-[[nodiscard]] f32 snapVoxelHeight(f32 h) noexcept {
-    return std::round(h * kInvVoxelStepY) * kVoxelStepY;
-}
-
-[[nodiscard]] u8 dirtBucketOf(f32 d) noexcept {
-    // 16 discrete buckets so greedy merging stays accurate without breaking dirt gradients
-    const f32 c = std::clamp(d, 0.0f, 1.0f);
-    return static_cast<u8>(std::round(c * 15.0f));
-}
-
-} // namespace
-
 TerrainMeshData buildHeightmapMesh(
     const HeightmapChunk& chunk,
     f32 waterLevelY,
     const TerrainSampleGetter& sampleNeighborHeight,
-    i32 subDiv) {
-    const i32 kSubDiv = std::clamp(subDiv, 1, 8);
-    const i32 kSubGrid = kChunkSize * kSubDiv;
-    const f32 kCellSize = 1.0f / static_cast<f32>(kSubDiv);
-
+    i32 meshCellSize,
+    bool growGrass) {
+    const i32 spacing = std::clamp(meshCellSize, 1, kChunkSize);
+    const i32 cellsPerAxis = (kChunkSize + spacing - 1) / spacing;
+    const i32 gridSide = cellsPerAxis + 1;
     TerrainMeshData mesh;
-    mesh.vertices.reserve(static_cast<std::size_t>(kChunkSize * kChunkSize * 12));
-    mesh.indices.reserve(static_cast<std::size_t>(kChunkSize * kChunkSize * 18));
+    mesh.vertices.reserve(static_cast<std::size_t>(gridSide * gridSide));
+    mesh.indices.reserve(static_cast<std::size_t>(cellsPerAxis * cellsPerAxis * 6));
 
     auto heightAt = [&chunk, &sampleNeighborHeight](i32 lx, i32 lz) -> f32 {
         if (lx >= 0 && lx < kTerrainSamplesPerSide &&
@@ -55,257 +38,76 @@ TerrainMeshData buildHeightmapMesh(
         return chunk.at(cx, cz).height;
     };
 
-    // Continuous bilinear sampler over [-1..17] using integer vertices so shared
-    // chunk borders evaluate identically from both neighboring chunks (watertight!).
-    auto sampleSubHeight = [&heightAt, kCellSize](i32 sx, i32 sz) -> f32 {
-        const f32 wx = (static_cast<f32>(sx) + 0.5f) * kCellSize;
-        const f32 wz = (static_cast<f32>(sz) + 0.5f) * kCellSize;
-        const i32 ix = static_cast<i32>(std::floor(wx));
-        const i32 iz = static_cast<i32>(std::floor(wz));
-        const f32 fx = wx - static_cast<f32>(ix);
-        const f32 fz = wz - static_cast<f32>(iz);
-
-        const f32 h00 = heightAt(ix,     iz    );
-        const f32 h10 = heightAt(ix + 1, iz    );
-        const f32 h01 = heightAt(ix,     iz + 1);
-        const f32 h11 = heightAt(ix + 1, iz + 1);
-
-        const f32 hx0 = h00 + (h10 - h00) * fx;
-        const f32 hx1 = h01 + (h11 - h01) * fx;
-        return snapVoxelHeight(hx0 + (hx1 - hx0) * fz);
+    auto gridCoord = [spacing](i32 index) noexcept {
+        return std::min(index * spacing, kChunkSize);
+    };
+    auto vertexIndex = [gridSide](i32 x, i32 z) noexcept {
+        return static_cast<u32>(x + z * gridSide);
     };
 
-    auto sampleSubDirt = [&chunk, kCellSize](i32 sx, i32 sz) -> f32 {
-        const f32 wx = std::clamp((static_cast<f32>(sx) + 0.5f) * kCellSize, 0.0f, static_cast<f32>(kChunkSize));
-        const f32 wz = std::clamp((static_cast<f32>(sz) + 0.5f) * kCellSize, 0.0f, static_cast<f32>(kChunkSize));
-        const i32 ix = std::clamp(static_cast<i32>(std::floor(wx)), 0, kChunkSize - 1);
-        const i32 iz = std::clamp(static_cast<i32>(std::floor(wz)), 0, kChunkSize - 1);
-        const f32 fx = wx - static_cast<f32>(ix);
-        const f32 fz = wz - static_cast<f32>(iz);
+    // Smooth heightmap mesh sampled at a configurable spacing (1..16m).
+    for (i32 gz = 0; gz < gridSide; ++gz) {
+        for (i32 gx = 0; gx < gridSide; ++gx) {
+            const i32 lx = gridCoord(gx);
+            const i32 lz = gridCoord(gz);
+            const TerrainVertexSample& s = chunk.at(lx, lz);
+            const f32 hL = heightAt(lx - 1, lz);
+            const f32 hR = heightAt(lx + 1, lz);
+            const f32 hD = heightAt(lx, lz - 1);
+            const f32 hU = heightAt(lx, lz + 1);
+            const glm::vec3 normal = glm::normalize(glm::vec3{
+                -(hR - hL) * 0.5f,
+                1.0f,
+                -(hU - hD) * 0.5f,
+            });
 
-        const f32 d00 = chunk.at(ix,     iz    ).paintDirt;
-        const f32 d10 = chunk.at(ix + 1, iz    ).paintDirt;
-        const f32 d01 = chunk.at(ix,     iz + 1).paintDirt;
-        const f32 d11 = chunk.at(ix + 1, iz + 1).paintDirt;
-
-        const f32 dx0 = d00 + (d10 - d00) * fx;
-        const f32 dx1 = d01 + (d11 - d01) * fx;
-        return dx0 + (dx1 - dx0) * fz;
-    };
-
-    auto appendTerrainQuad = [&](const glm::vec3& p0,
-                                 const glm::vec3& p1,
-                                 const glm::vec3& p2,
-                                 const glm::vec3& p3,
-                                 const glm::vec3& normal,
-                                 f32 paintDirt,
-                                 f32 topY) {
-        const u32 base = static_cast<u32>(mesh.vertices.size());
-        const glm::vec2 topInfo{topY, 0.0f}; // flowVel.x carries column topY for strata shading
-        mesh.vertices.push_back(TerrainVertex{p0, normal, paintDirt, std::max(0.0f, waterLevelY - p0.y), topInfo});
-        mesh.vertices.push_back(TerrainVertex{p1, normal, paintDirt, std::max(0.0f, waterLevelY - p1.y), topInfo});
-        mesh.vertices.push_back(TerrainVertex{p2, normal, paintDirt, std::max(0.0f, waterLevelY - p2.y), topInfo});
-        mesh.vertices.push_back(TerrainVertex{p3, normal, paintDirt, std::max(0.0f, waterLevelY - p3.y), topInfo});
-        mesh.indices.push_back(base + 0U);
-        mesh.indices.push_back(base + 1U);
-        mesh.indices.push_back(base + 2U);
-        mesh.indices.push_back(base + 0U);
-        mesh.indices.push_back(base + 2U);
-        mesh.indices.push_back(base + 3U);
-    };
-
-    // Precompute padded (subGrid+2)^2 micro-voxel heights + interior subGrid^2 dirt buckets
-    const i32 kPad = kSubGrid + 2;
-    std::vector<f32> subH(static_cast<std::size_t>(kPad * kPad), 0.0f);
-    std::vector<u8> subDirt(static_cast<std::size_t>(kSubGrid * kSubGrid), 0U);
-    std::vector<bool> topVisited(static_cast<std::size_t>(kSubGrid * kSubGrid), false);
-
-    auto hIdx = [kPad](i32 sx, i32 sz) noexcept -> std::size_t {
-        return static_cast<std::size_t>((sx + 1) + (sz + 1) * kPad);
-    };
-    auto dIdx = [kSubGrid](i32 sx, i32 sz) noexcept -> std::size_t {
-        return static_cast<std::size_t>(sx + sz * kSubGrid);
-    };
-
-    for (i32 sz = -1; sz <= kSubGrid; ++sz) {
-        for (i32 sx = -1; sx <= kSubGrid; ++sx) {
-            subH[hIdx(sx, sz)] = sampleSubHeight(sx, sz);
-        }
-    }
-    for (i32 sz = 0; sz < kSubGrid; ++sz) {
-        for (i32 sx = 0; sx < kSubGrid; ++sx) {
-            subDirt[dIdx(sx, sz)] = dirtBucketOf(sampleSubDirt(sx, sz));
+            mesh.vertices.push_back(TerrainVertex{
+                glm::vec3{static_cast<f32>(lx), s.height, static_cast<f32>(lz)},
+                normal,
+                s.paintDirt,
+                std::max(0.0f, waterLevelY - s.height),
+                glm::vec2{0.0f},
+            });
         }
     }
 
-    // 1. Greedy-merged 0.25m top faces (+Y) — looks 100% micro-voxel, huge perf win on flat ground!
+    // 2. Triangles matching HeightmapChunk::sampleLocalTriangleHeight (CCW upward winding)
     bool hasWater = false;
-    for (i32 sz = 0; sz < kSubGrid; ++sz) {
-        for (i32 sx = 0; sx < kSubGrid; ++sx) {
-            const std::size_t ti = dIdx(sx, sz);
-            if (topVisited[ti]) {
-                continue;
-            }
-            const f32 h = subH[hIdx(sx, sz)];
-            const u8 db = subDirt[ti];
-            if (h < waterLevelY) {
+    for (i32 gz = 0; gz < cellsPerAxis; ++gz) {
+        for (i32 gx = 0; gx < cellsPerAxis; ++gx) {
+            const u32 i00 = vertexIndex(gx, gz);
+            const u32 i01 = vertexIndex(gx, gz + 1);
+            const u32 i11 = vertexIndex(gx + 1, gz + 1);
+            const u32 i10 = vertexIndex(gx + 1, gz);
+
+            const f32 h00 = mesh.vertices[i00].position.y;
+            const f32 h01 = mesh.vertices[i01].position.y;
+            const f32 h11 = mesh.vertices[i11].position.y;
+            const f32 h10 = mesh.vertices[i10].position.y;
+
+            if (std::min({h00, h01, h11, h10}) < waterLevelY) {
                 hasWater = true;
             }
 
-            // Expand along +X while same quantized height & dirt bucket
-            i32 w = 1;
-            while (sx + w < kSubGrid &&
-                   !topVisited[dIdx(sx + w, sz)] &&
-                   subH[hIdx(sx + w, sz)] == h &&
-                   subDirt[dIdx(sx + w, sz)] == db) {
-                ++w;
-            }
+            if (chooseTerrainQuadFlip(h00, h01, h11, h10)) {
+                // Split along (0,1) -- (1,0)
+                mesh.indices.push_back(i00);
+                mesh.indices.push_back(i01);
+                mesh.indices.push_back(i10);
 
-            // Expand along +Z while entire row matches
-            i32 d = 1;
-            while (sz + d < kSubGrid) {
-                bool rowOk = true;
-                for (i32 rx = 0; rx < w; ++rx) {
-                    if (topVisited[dIdx(sx + rx, sz + d)] ||
-                        subH[hIdx(sx + rx, sz + d)] != h ||
-                        subDirt[dIdx(sx + rx, sz + d)] != db) {
-                        rowOk = false;
-                        break;
-                    }
-                }
-                if (!rowOk) {
-                    break;
-                }
-                ++d;
-            }
+                mesh.indices.push_back(i10);
+                mesh.indices.push_back(i01);
+                mesh.indices.push_back(i11);
+            } else {
+                // Split along (0,0) -- (1,1)
+                mesh.indices.push_back(i00);
+                mesh.indices.push_back(i01);
+                mesh.indices.push_back(i11);
 
-            for (i32 rz = 0; rz < d; ++rz) {
-                for (i32 rx = 0; rx < w; ++rx) {
-                    topVisited[dIdx(sx + rx, sz + rz)] = true;
-                }
+                mesh.indices.push_back(i00);
+                mesh.indices.push_back(i11);
+                mesh.indices.push_back(i10);
             }
-
-            const f32 fx0 = static_cast<f32>(sx) * kCellSize;
-            const f32 fx1 = static_cast<f32>(sx + w) * kCellSize;
-            const f32 fz0 = static_cast<f32>(sz) * kCellSize;
-            const f32 fz1 = static_cast<f32>(sz + d) * kCellSize;
-            appendTerrainQuad(
-                {fx0, h, fz0},
-                {fx0, h, fz1},
-                {fx1, h, fz1},
-                {fx1, h, fz0},
-                {0.0f, 1.0f, 0.0f},
-                static_cast<f32>(db) / 15.0f,
-                h);
-        }
-    }
-
-    // 2. Run-length merged vertical micro-voxel cliff skirts (±X, ±Z) only where neighbor is lower
-    //    -X and +X faces (merged along Z)
-    for (i32 sx = 0; sx < kSubGrid; ++sx) {
-        const f32 fx0 = static_cast<f32>(sx) * kCellSize;
-        const f32 fx1 = static_cast<f32>(sx + 1) * kCellSize;
-
-        // -X
-        for (i32 sz = 0; sz < kSubGrid;) {
-            const f32 h = subH[hIdx(sx, sz)];
-            const f32 hL = subH[hIdx(sx - 1, sz)];
-            if (hL >= h - 1e-4f) {
-                ++sz;
-                continue;
-            }
-            const u8 db = subDirt[dIdx(sx, sz)];
-            i32 len = 1;
-            while (sz + len < kSubGrid &&
-                   subH[hIdx(sx, sz + len)] == h &&
-                   subH[hIdx(sx - 1, sz + len)] == hL &&
-                   subDirt[dIdx(sx, sz + len)] == db) {
-                ++len;
-            }
-            const f32 fz0 = static_cast<f32>(sz) * kCellSize;
-            const f32 fz1 = static_cast<f32>(sz + len) * kCellSize;
-            appendTerrainQuad(
-                {fx0, hL, fz0}, {fx0, hL, fz1}, {fx0, h, fz1}, {fx0, h, fz0},
-                {-1.0f, 0.0f, 0.0f}, static_cast<f32>(db) / 15.0f, h);
-            sz += len;
-        }
-
-        // +X
-        for (i32 sz = 0; sz < kSubGrid;) {
-            const f32 h = subH[hIdx(sx, sz)];
-            const f32 hR = subH[hIdx(sx + 1, sz)];
-            if (hR >= h - 1e-4f) {
-                ++sz;
-                continue;
-            }
-            const u8 db = subDirt[dIdx(sx, sz)];
-            i32 len = 1;
-            while (sz + len < kSubGrid &&
-                   subH[hIdx(sx, sz + len)] == h &&
-                   subH[hIdx(sx + 1, sz + len)] == hR &&
-                   subDirt[dIdx(sx, sz + len)] == db) {
-                ++len;
-            }
-            const f32 fz0 = static_cast<f32>(sz) * kCellSize;
-            const f32 fz1 = static_cast<f32>(sz + len) * kCellSize;
-            appendTerrainQuad(
-                {fx1, hR, fz1}, {fx1, hR, fz0}, {fx1, h, fz0}, {fx1, h, fz1},
-                {1.0f, 0.0f, 0.0f}, static_cast<f32>(db) / 15.0f, h);
-            sz += len;
-        }
-    }
-
-    //    -Z and +Z faces (merged along X)
-    for (i32 sz = 0; sz < kSubGrid; ++sz) {
-        const f32 fz0 = static_cast<f32>(sz) * kCellSize;
-        const f32 fz1 = static_cast<f32>(sz + 1) * kCellSize;
-
-        // -Z
-        for (i32 sx = 0; sx < kSubGrid;) {
-            const f32 h = subH[hIdx(sx, sz)];
-            const f32 hD = subH[hIdx(sx, sz - 1)];
-            if (hD >= h - 1e-4f) {
-                ++sx;
-                continue;
-            }
-            const u8 db = subDirt[dIdx(sx, sz)];
-            i32 len = 1;
-            while (sx + len < kSubGrid &&
-                   subH[hIdx(sx + len, sz)] == h &&
-                   subH[hIdx(sx + len, sz - 1)] == hD &&
-                   subDirt[dIdx(sx + len, sz)] == db) {
-                ++len;
-            }
-            const f32 fx0 = static_cast<f32>(sx) * kCellSize;
-            const f32 fx1 = static_cast<f32>(sx + len) * kCellSize;
-            appendTerrainQuad(
-                {fx1, hD, fz0}, {fx0, hD, fz0}, {fx0, h, fz0}, {fx1, h, fz0},
-                {0.0f, 0.0f, -1.0f}, static_cast<f32>(db) / 15.0f, h);
-            sx += len;
-        }
-
-        // +Z
-        for (i32 sx = 0; sx < kSubGrid;) {
-            const f32 h = subH[hIdx(sx, sz)];
-            const f32 hU = subH[hIdx(sx, sz + 1)];
-            if (hU >= h - 1e-4f) {
-                ++sx;
-                continue;
-            }
-            const u8 db = subDirt[dIdx(sx, sz)];
-            i32 len = 1;
-            while (sx + len < kSubGrid &&
-                   subH[hIdx(sx + len, sz)] == h &&
-                   subH[hIdx(sx + len, sz + 1)] == hU &&
-                   subDirt[dIdx(sx + len, sz)] == db) {
-                ++len;
-            }
-            const f32 fx0 = static_cast<f32>(sx) * kCellSize;
-            const f32 fx1 = static_cast<f32>(sx + len) * kCellSize;
-            appendTerrainQuad(
-                {fx0, hU, fz1}, {fx1, hU, fz1}, {fx1, h, fz1}, {fx0, h, fz1},
-                {0.0f, 0.0f, 1.0f}, static_cast<f32>(db) / 15.0f, h);
-            sx += len;
         }
     }
 
@@ -321,12 +123,14 @@ TerrainMeshData buildHeightmapMesh(
             for (i32 lx = 0; lx < kN; ++lx) {
                 const auto idx = static_cast<std::size_t>(HeightmapChunk::index(lx, lz));
                 const TerrainVertexSample& s = chunk.at(lx, lz);
-                const f32 seaDepth = std::max(0.0f, waterLevelY - s.height);
+                const f32 seaDepth = s.isOceanSource
+                    ? std::max(0.0f, waterLevelY - s.height)
+                    : 0.0f;
                 const f32 d = std::max(s.waterDepth, seaDepth);
                 depthGrid[idx] = d;
 
                 const bool wetDyn = (s.waterDepth > 0.015f);
-                const bool wetSea = (s.height < waterLevelY);
+                const bool wetSea = s.isOceanSource && (s.height < waterLevelY);
                 if (wetDyn || wetSea) {
                     const f32 dynY = wetDyn ? (s.height + s.waterDepth) : -1e9f;
                     const f32 seaY = wetSea ? waterLevelY : -1e9f;
@@ -353,7 +157,7 @@ TerrainMeshData buildHeightmapMesh(
                             continue;
                         }
                         const TerrainVertexSample& s = chunk.at(lx, lz);
-                        if (s.waterDepth <= 0.015f && s.height < waterLevelY) {
+                        if (s.waterDepth <= 0.015f && s.isOceanSource && s.height < waterLevelY) {
                             // Pure flat sea-level ocean
                             smoothSurf[idx] = waterLevelY;
                             continue;
@@ -497,6 +301,37 @@ TerrainMeshData buildHeightmapMesh(
         (void)hasWater;
     }
 
+    if (growGrass) {
+        const ColumnCoord origin = chunk.coord();
+        for (i32 z = 0; z < kChunkSize; ++z) {
+            for (i32 x = 0; x < kChunkSize; ++x) {
+                const auto& s = chunk.at(x, z);
+                if (s.biome != BiomeId::Plains && s.biome != BiomeId::Forest && s.biome != BiomeId::Taiga) continue;
+                if (s.height < waterLevelY + 0.4f || s.waterDepth > 0.04f || s.paintDirt > 0.25f) continue;
+                const f32 slope = std::max(std::abs(chunk.at(x + 1, z).height - s.height),
+                    std::abs(chunk.at(x, z + 1).height - s.height));
+                if (slope > 0.85f) continue;
+                u32 h = static_cast<u32>(origin.x * kChunkSize + x) * 0x9e3779b9U ^
+                    static_cast<u32>(origin.z * kChunkSize + z) * 0x85ebca6bU;
+                h ^= h >> 16U; h *= 0x7feb352dU; h ^= h >> 15U; h *= 0x846ca68bU; h ^= h >> 16U;
+                const f32 px = static_cast<f32>(x) + 0.15f + 0.70f * static_cast<f32>((h >> 3U) & 255U) / 255.0f;
+                const f32 pz = static_cast<f32>(z) + 0.15f + 0.70f * static_cast<f32>((h >> 11U) & 255U) / 255.0f;
+                const f32 py = chunk.sampleLocalTriangleHeight(px, pz, spacing) - 0.025f;
+                for (u32 blade = 0; blade < 3U; ++blade) {
+                    const f32 angle = static_cast<f32>(blade) * 1.0472f + static_cast<f32>(h & 255U) * 0.02464f;
+                    const glm::vec3 side{std::cos(angle) * 0.045f, 0.0f, std::sin(angle) * 0.045f};
+                    const glm::vec3 base{px, py, pz};
+                    const glm::vec3 tip = base + glm::vec3{side.z * 1.8f, 0.22f + 0.055f * static_cast<f32>(blade), -side.x * 1.8f};
+                    const glm::vec3 normal{0.0f, 1.0f, 0.0f};
+                    const u32 first = static_cast<u32>(mesh.vertices.size());
+                    mesh.vertices.push_back({base - side, normal, 0.0f, -1.0f, {0.0f, 0.0f}});
+                    mesh.vertices.push_back({base + side, normal, 0.0f, -1.0f, {0.0f, 0.0f}});
+                    mesh.vertices.push_back({tip, normal, 0.0f, -1.0f, {0.0f, 0.0f}});
+                    for (const u32 idx : {first, first + 1U, first + 2U, first + 2U, first + 1U, first}) mesh.indices.push_back(idx);
+                }
+            }
+        }
+    }
     return mesh;
 }
 

@@ -176,16 +176,6 @@ void emitGreedySlice(
                 } else if (cell.smooth) {
                     flags = kVertexFlagSmoothOffset;
                     smoothOffsetFixed = cell.smoothOffsets[corners[i].aoIdx];
-                } else if (isSlab(cell.block)) {
-                    const bool isTopFace = (spec.dAxis == 1 && spec.normalSign > 0);
-                    const bool isTopEdgeU = (spec.uAxis == 1 && corners[i].cu == u + w);
-                    const bool isTopEdgeV = (spec.vAxis == 1 && corners[i].cv == v + h);
-                    if (isTopFace || isTopEdgeU || isTopEdgeV) {
-                        const u8 step = blockHeightStep(cell.block);
-                        flags = (step == 1U) ? kVertexFlagQuarterHeight
-                              : (step == 3U) ? kVertexFlagThreeQuarter
-                                             : kVertexFlagHalfHeight;
-                    }
                 }
 
                 cornerAo[i] = static_cast<u32>(cell.ao[corners[i].aoIdx]);
@@ -322,7 +312,7 @@ template <typename SampleFn, typename SampleLightFn, typename IsLoadedFn>
                     }
                     if (isTopFace && (isOpaque(block) || isSmoothTerrain(block)) &&
                         coversBottomFace(nb)) {
-                        // Buried blocks beneath any solid/slab/smooth block never expose +Y
+                        // Buried blocks beneath any solid or smooth block never expose +Y
                         continue;
                     }
                     if (isBottomFace && isSmoothTerrain(nb)) {
@@ -330,10 +320,6 @@ template <typename SampleFn, typename SampleLightFn, typename IsLoadedFn>
                         continue;
                     }
                     if (isSideFace) {
-                        if (isSlab(block) && isSlab(nb) &&
-                            blockHeightStep(block) == blockHeightStep(nb)) {
-                            continue;
-                        }
                         // Deep underground smooth crust (>= 2 solid blocks below B's surface)
                         // is strictly below any possible sloped triangle of B.
                         if (isSmoothTerrain(nb) &&

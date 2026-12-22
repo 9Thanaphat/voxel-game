@@ -112,11 +112,6 @@ template <typename BlockSamplerFn>
                     };
                     hitSurface =
                         belowAtT(dist) || belowAtT(0.5f * (dist + nextT)) || belowAtT(nextT);
-                } else if (isSlab(id)) {
-                    const f32 topY = static_cast<f32>(y) + blockTopHeight(id);
-                    hitSurface =
-                        (origin.y + dir.y * dist <= topY + 0.01f) ||
-                        (origin.y + dir.y * nextT <= topY + 0.01f);
                 }
 
                 if (hitSurface) {

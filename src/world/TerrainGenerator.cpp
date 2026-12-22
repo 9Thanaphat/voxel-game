@@ -747,9 +747,10 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
                 const bool isGround = (density >= 0.0f);
 
                 if (!isGround) {
-                    if (wy <= config_.waterLevel) {
-                        id = BlockId::Water;
-                    }
+                    // Overworld ocean and river surfaces are rendered by the
+                    // heightmap water mesh. Never bake water into an air voxel
+                    // from its altitude; underground water must arrive through
+                    // a connected, explicit water source.
                 } else if (wy <= bedrockTopY) {
                     id = BlockId::Bedrock;
                 } else {

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace voxel {
@@ -21,6 +22,12 @@ struct PipeWaterParams {
     f32 springHysteresis = 0.08f; // Only refill after water drops noticeably below target
 };
 
+struct PipeBarrierGrid {
+    // Crest heights on the pipe edges between adjacent grid nodes.
+    std::vector<f32> xEdges;
+    std::vector<f32> zEdges;
+};
+
 /// Steps one strictly mass-conserving Virtual-Pipe Shallow-Water tick over a flat grid.
 /// `width x height` row-major array of `TerrainVertexSample`.
 /// Returns true if any cell changed significantly (so chunks can sleep when calm).
@@ -30,13 +37,26 @@ inline bool stepPipeWaterGrid(
     i32 height,
     f32 dt,
     f32 seaLevelY,
-    const PipeWaterParams& params = {}) noexcept {
+    const PipeWaterParams& params = {},
+    const PipeBarrierGrid* barriers = nullptr) noexcept {
     if (width < 2 || height < 2 || dt <= 0.0f) {
         return false;
     }
 
     auto idx = [width](i32 x, i32 z) noexcept -> std::size_t {
         return static_cast<std::size_t>(x + z * width);
+    };
+    auto edgeCrest = [&](i32 x, i32 z, i32 nx, i32 nz) noexcept {
+        if (barriers == nullptr) return -std::numeric_limits<f32>::infinity();
+        if (nz == z && nx != x && !barriers->xEdges.empty()) {
+            const i32 ex = std::min(x, nx);
+            return barriers->xEdges[static_cast<std::size_t>(ex + z * (width - 1))];
+        }
+        if (nx == x && nz != z && !barriers->zEdges.empty()) {
+            const i32 ez = std::min(z, nz);
+            return barriers->zEdges[static_cast<std::size_t>(x + ez * width)];
+        }
+        return -std::numeric_limits<f32>::infinity();
     };
 
     const f32 accelScale = dt * params.pipeArea * params.gravity / params.pipeLength;
@@ -48,17 +68,21 @@ inline bool stepPipeWaterGrid(
         for (i32 x = 0; x < width; ++x) {
             TerrainVertexSample& c = grid[idx(x, z)];
 
-            // Ocean boundary acts as an infinite constant-level sink/source
-            if (c.height < seaLevelY) {
+            // Only naturally submerged terrain is an infinite ocean source. A
+            // terraform cut below sea level must receive water through a real
+            // connected source instead of becoming an ocean by altitude alone.
+            if (c.isOceanSource) {
                 c.waterDepth = std::max(c.waterDepth, seaLevelY - c.height);
             }
             // Mountain spring head gently pulls local water surface toward springTargetY,
             // waiting until water drops past `springHysteresis` to avoid micro-oscillation.
-            if (c.isSpring && c.springTargetY > -1e8f) {
-                const f32 desiredDepth = std::clamp(c.springTargetY - c.height, 0.0f, 1.4f);
+            if (c.isSpring && c.springEnabled && !c.springStopped && c.springTargetY > -1e8f) {
+                const f32 desiredDepth = std::clamp(c.springTargetY - c.height, 0.0f, params.maxDepth);
                 const f32 diff = desiredDepth - c.waterDepth;
-                if (diff > params.springHysteresis) {
-                    c.waterDepth += diff * std::min(1.0f, params.springRate * dt * 4.0f);
+                if (c.springStopWhenFull && diff <= params.springHysteresis) {
+                    c.springStopped = true;
+                } else if (diff > params.springHysteresis) {
+                    c.waterDepth += diff * std::min(1.0f, c.springFlowRate * dt * 4.0f);
                     anyMoved = true;
                 }
             }
@@ -77,11 +101,17 @@ inline bool stepPipeWaterGrid(
                     return 0.0f;
                 }
                 const TerrainVertexSample& nb = grid[idx(nx, nz)];
-                const f32 nbDepth = (nb.height < seaLevelY)
+                const f32 nbDepth = nb.isOceanSource
                     ? std::max(nb.waterDepth, seaLevelY - nb.height)
                     : nb.waterDepth;
                 const f32 hNb = nb.height + nbDepth;
-                const f32 deltaH = hSelf - hNb;
+                const f32 crest = edgeCrest(x, z, nx, nz);
+                const f32 deltaH = std::isfinite(crest)
+                    ? std::max(hSelf - crest, 0.0f) - std::max(hNb - crest, 0.0f)
+                    : hSelf - hNb;
+                if (std::isfinite(crest) && hSelf <= crest && hNb <= crest) {
+                    return 0.0f;
+                }
                 const f32 f = oldF * params.damping + accelScale * deltaH;
                 return (f > 0.0f) ? f : 0.0f;
             };
@@ -121,10 +151,10 @@ inline bool stepPipeWaterGrid(
             const f32 oldDepth = c.waterDepth;
 
             f32 newDepth = oldDepth + dV / cellArea;
-            if (c.height < seaLevelY) {
+            if (c.isOceanSource) {
                 newDepth = std::max(newDepth, seaLevelY - c.height);
             }
-            if (newDepth < params.minDepth && !c.isSpring && c.height >= seaLevelY) {
+            if (newDepth < params.minDepth && !c.isSpring && !c.isOceanSource) {
                 newDepth = 0.0f;
             }
             c.waterDepth = std::clamp(newDepth, 0.0f, params.maxDepth);

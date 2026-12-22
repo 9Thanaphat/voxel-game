@@ -1013,7 +1013,21 @@ std::optional<f32> World::sampleHeightmapY(f32 wx, f32 wz) const noexcept {
     }
     const f32 fx = wx - static_cast<f32>(col.x * kChunkSize);
     const f32 fz = wz - static_cast<f32>(col.z * kChunkSize);
-    return it->second.data->sampleLocalTriangleHeight(fx, fz);
+    return it->second.data->sampleLocalTriangleHeight(fx, fz, config_.terrain.meshCellSize);
+}
+
+void World::setTerrainMeshCellSize(i32 meters) noexcept {
+    const i32 clamped = std::clamp(meters, 1, kChunkSize);
+    if (config_.terrain.meshCellSize == clamped) {
+        return;
+    }
+    config_.terrain.meshCellSize = clamped;
+    for (auto& [coord, slot] : heightmapSlots_) {
+        (void)coord;
+        if (slot.data) {
+            slot.meshDirty = true;
+        }
+    }
 }
 
 void World::remeshHeightmapSlot(
@@ -1051,7 +1065,8 @@ void World::remeshHeightmapSlot(
         return nbIt->second.data->at(nlx, nlz).height;
     };
 
-    const TerrainMeshData cpuMesh = buildHeightmapMesh(*slot.data, waterLevelY(), neighborSampler, slot.lodSubDiv);
+    const TerrainMeshData cpuMesh = buildHeightmapMesh(
+        *slot.data, waterLevelY(), neighborSampler, config_.terrain.meshCellSize, true);
     TerrainChunkGpuMesh gpuMesh = renderer.uploadTerrainMesh(cpuMesh);
     TerrainChunkTag tag{colCoord, slot.data->minHeight(), slot.data->maxHeight(), {}};
     // Collect visible mountain spring heads inside this chunk (deduplicated slightly for clean visuals)
@@ -1142,7 +1157,101 @@ bool World::isInRiverChannel(f32 wx, f32 wz) const noexcept {
     return sampleLoadedRiverInfluence(wx, wz).inChannel;
 }
 
-void World::stepDynamicWater(f32 dt, entt::registry& registry, const Renderer& renderer) {
+void World::notifyWaterBarrierChanged() noexcept {
+    for (const auto& [coord, slot] : heightmapSlots_) {
+        if (!slot.data) continue;
+        bool hasWater = false;
+        for (i32 z = 0; z < kTerrainSamplesPerSide && !hasWater; ++z) {
+            for (i32 x = 0; x < kTerrainSamplesPerSide; ++x) {
+                const TerrainVertexSample& sample = slot.data->at(x, z);
+                if (sample.waterDepth > 0.015f ||
+                    (sample.isOceanSource && sample.height < waterLevelY())) {
+                    hasWater = true;
+                    break;
+                }
+            }
+        }
+        if (hasWater) activeWaterCols_.insert(coord);
+    }
+}
+
+bool World::spawnWaterSpring(f32 wx, f32 wz, std::optional<f32> sourceY) noexcept {
+    if (!isHeightmapMode()) return false;
+    const i32 ix = static_cast<i32>(std::floor(wx));
+    const i32 iz = static_cast<i32>(std::floor(wz));
+    const ColumnCoord col{floorDivChunk(ix), floorDivChunk(iz)};
+    const auto it = heightmapSlots_.find(col);
+    if (it == heightmapSlots_.end() || !it->second.data) return false;
+    const i32 lx = ix - col.x * kChunkSize;
+    const i32 lz = iz - col.z * kChunkSize;
+    TerrainVertexSample& sample = it->second.data->at(lx, lz);
+    sample.isSpring = true;
+    sample.springEnabled = true;
+    sample.springStopped = false;
+    sample.springTargetY = std::max(sample.height + 0.72f, sourceY.value_or(sample.height + 0.72f));
+    sample.waterDepth = std::max(sample.waterDepth, sample.springTargetY - sample.height);
+    it->second.meshDirty = true;
+    activeWaterCols_.insert(col);
+    return true;
+}
+
+std::optional<glm::ivec2> World::findWaterSpringNear(f32 wx, f32 wz, f32 radius) const noexcept {
+    if (!isHeightmapMode() || radius < 0.0f) return std::nullopt;
+    const i32 minX = static_cast<i32>(std::floor(wx - radius));
+    const i32 maxX = static_cast<i32>(std::ceil(wx + radius));
+    const i32 minZ = static_cast<i32>(std::floor(wz - radius));
+    const i32 maxZ = static_cast<i32>(std::ceil(wz + radius));
+    const f32 radiusSq = radius * radius;
+    f32 bestSq = radiusSq;
+    std::optional<glm::ivec2> best;
+    for (i32 z = minZ; z <= maxZ; ++z) {
+        for (i32 x = minX; x <= maxX; ++x) {
+            const ColumnCoord col{floorDivChunk(x), floorDivChunk(z)};
+            const auto it = heightmapSlots_.find(col);
+            if (it == heightmapSlots_.end() || !it->second.data) continue;
+            const TerrainVertexSample& sample = it->second.data->at(x - col.x * kChunkSize, z - col.z * kChunkSize);
+            if (!sample.isSpring) continue;
+            const f32 dx = static_cast<f32>(x) - wx;
+            const f32 dz = static_cast<f32>(z) - wz;
+            const f32 distSq = dx * dx + dz * dz;
+            if (distSq <= bestSq) {
+                bestSq = distSq;
+                best = glm::ivec2{x, z};
+            }
+        }
+    }
+    return best;
+}
+
+std::optional<WaterSpringSettings> World::waterSpringSettings(i32 wx, i32 wz) const noexcept {
+    const ColumnCoord col{floorDivChunk(wx), floorDivChunk(wz)};
+    const auto it = heightmapSlots_.find(col);
+    if (it == heightmapSlots_.end() || !it->second.data) return std::nullopt;
+    const TerrainVertexSample& sample = it->second.data->at(wx - col.x * kChunkSize, wz - col.z * kChunkSize);
+    if (!sample.isSpring) return std::nullopt;
+    return WaterSpringSettings{sample.springEnabled, sample.springStopWhenFull, sample.springFlowRate};
+}
+
+bool World::setWaterSpringSettings(i32 wx, i32 wz, const WaterSpringSettings& settings) noexcept {
+    const ColumnCoord col{floorDivChunk(wx), floorDivChunk(wz)};
+    const auto it = heightmapSlots_.find(col);
+    if (it == heightmapSlots_.end() || !it->second.data) return false;
+    TerrainVertexSample& sample = it->second.data->at(wx - col.x * kChunkSize, wz - col.z * kChunkSize);
+    if (!sample.isSpring) return false;
+    sample.springEnabled = settings.enabled;
+    sample.springStopWhenFull = settings.stopWhenFull;
+    sample.springFlowRate = std::clamp(settings.flowRate, 0.0f, 2.0f);
+    sample.springStopped = false;
+    activeWaterCols_.insert(col);
+    it->second.meshDirty = true;
+    return true;
+}
+
+void World::stepDynamicWater(
+    f32 dt,
+    entt::registry& registry,
+    const Renderer& renderer,
+    const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& buildPieces) {
     if (!isHeightmapMode() || activeWaterCols_.empty()) {
         return;
     }
@@ -1187,6 +1296,58 @@ void World::stepDynamicWater(f32 dt, entt::registry& registry, const Renderer& r
 
     std::vector<TerrainVertexSample> grid(static_cast<std::size_t>(gridW * gridH));
     std::vector<bool> loaded(static_cast<std::size_t>(gridW * gridH), false);
+    PipeBarrierGrid barriers{};
+    barriers.xEdges.assign(static_cast<std::size_t>((gridW - 1) * gridH),
+        -std::numeric_limits<f32>::infinity());
+    barriers.zEdges.assign(static_cast<std::size_t>(gridW * (gridH - 1)),
+        -std::numeric_limits<f32>::infinity());
+
+    // Walls are vertical hydraulic barriers. Project each intact wall onto the matching
+    // X/Z pipe edges; the solver lets water pass once its surface rises above the crest.
+    for (const auto& [key, piece] : buildPieces) {
+        if (key.type != BuildPieceType::Wall || piece.volume.solidCount <= 0) continue;
+        const f32 c = std::cos(piece.yawRad);
+        const f32 s = std::sin(piece.yawRad);
+        const bool normalAlongX = std::abs(s) > 0.7f;
+        const f32 crestY = piece.worldCenter.y + static_cast<f32>(piece.volume.sizeY) * kBuildVoxelSize;
+        const f32 minX = piece.worldCenter.x - 2.5f;
+        const f32 maxX = piece.worldCenter.x + 2.5f;
+        const f32 minZ = piece.worldCenter.z - 2.5f;
+        const f32 maxZ = piece.worldCenter.z + 2.5f;
+        const i32 x0 = std::max(0, static_cast<i32>(std::floor(minX)) - baseX - 1);
+        const i32 x1 = std::min(gridW - 1, static_cast<i32>(std::ceil(maxX)) - baseX + 1);
+        const i32 z0 = std::max(0, static_cast<i32>(std::floor(minZ)) - baseZ - 1);
+        const i32 z1 = std::min(gridH - 1, static_cast<i32>(std::ceil(maxZ)) - baseZ + 1);
+        for (i32 z = z0; z <= z1; ++z) {
+            for (i32 x = x0; x <= x1; ++x) {
+                if (normalAlongX && x + 1 < gridW) {
+                    const f32 wx = static_cast<f32>(baseX) + static_cast<f32>(x) + 0.5f;
+                    const f32 wz = static_cast<f32>(baseZ + z);
+                    const f32 dx = wx - piece.worldCenter.x;
+                    const f32 dz = wz - piece.worldCenter.z;
+                    const f32 along = c * dx + s * dz;
+                    const f32 across = -s * dx + c * dz;
+                    // Water pipe edges sit halfway between integer terrain samples;
+                    // include that half-cell offset when matching a snapped wall plane.
+                    if (std::abs(along) <= 2.05f && std::abs(across) <= 0.55f) {
+                        f32& edge = barriers.xEdges[static_cast<std::size_t>(x + z * (gridW - 1))];
+                        edge = std::max(edge, crestY);
+                    }
+                } else if (!normalAlongX && z + 1 < gridH) {
+                    const f32 wx = static_cast<f32>(baseX + x);
+                    const f32 wz = static_cast<f32>(baseZ) + static_cast<f32>(z) + 0.5f;
+                    const f32 dx = wx - piece.worldCenter.x;
+                    const f32 dz = wz - piece.worldCenter.z;
+                    const f32 along = c * dx + s * dz;
+                    const f32 across = -s * dx + c * dz;
+                    if (std::abs(along) <= 2.05f && std::abs(across) <= 0.55f) {
+                        f32& edge = barriers.zEdges[static_cast<std::size_t>(x + z * gridW)];
+                        edge = std::max(edge, crestY);
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Gather current heightmap + pipe water state into contiguous solve grid
     for (i32 cz = minCz; cz <= maxCz; ++cz) {
@@ -1213,7 +1374,7 @@ void World::stepDynamicWater(f32 dt, entt::registry& registry, const Renderer& r
     PipeWaterParams params{};
     bool anyMoved = false;
     for (i32 s = 0; s < steps; ++s) {
-        if (stepPipeWaterGrid(grid, gridW, gridH, kFixedStep, seaY, params)) {
+        if (stepPipeWaterGrid(grid, gridW, gridH, kFixedStep, seaY, params, &barriers)) {
             anyMoved = true;
         }
     }
@@ -1259,6 +1420,7 @@ void World::stepDynamicWater(f32 dt, entt::registry& registry, const Renderer& r
                     dst.fluxD = updated.fluxD;
                     dst.fluxU = updated.fluxU;
                     dst.flowVel = updated.flowVel;
+                    dst.springStopped = updated.springStopped;
                 }
             }
 
@@ -1286,6 +1448,102 @@ void World::stepDynamicWater(f32 dt, entt::registry& registry, const Renderer& r
     }
 }
 
+void World::queueSoilSlump(i32 x, i32 z) {
+    const ColumnCoord p{x, z};
+    if (slumpQueued_.insert(p).second) {
+        slumpQueue_.push_back(p);
+    }
+}
+
+void World::writeTerrainVertex(
+    i32 x, i32 z, f32 delta, f32 dirt,
+    std::unordered_set<ColumnCoord, ColumnCoordHash>& dirty) {
+    const u64 key = makeTerrainGridKey(x, z);
+    heightDeltas_[key] = delta;
+    dirtWeights_[key] = dirt;
+    for (i32 dz = -1; dz <= 0; ++dz) {
+        for (i32 dx = -1; dx <= 0; ++dx) {
+            const ColumnCoord cc{floorDivChunk(x + dx), floorDivChunk(z + dz)};
+            const i32 lx = x - cc.x * kChunkSize;
+            const i32 lz = z - cc.z * kChunkSize;
+            if (lx < 0 || lx >= kTerrainSamplesPerSide || lz < 0 || lz >= kTerrainSamplesPerSide) continue;
+            const auto it = heightmapSlots_.find(cc);
+            if (it == heightmapSlots_.end() || !it->second.data) continue;
+            auto& v = it->second.data->at(lx, lz);
+            v.height = v.baseHeight + delta;
+            v.paintDirt = dirt;
+            dirty.insert(cc);
+        }
+    }
+}
+
+void World::refreshEditedTerrain(
+    const std::unordered_set<ColumnCoord, ColumnCoordHash>& dirty,
+    entt::registry& registry, const Renderer& renderer) {
+    auto remesh = dirty;
+    for (const ColumnCoord& c : dirty) {
+        heightmapSlots_.at(c).data->recomputeBounds();
+        for (const ColumnCoord d : std::array<ColumnCoord, 4>{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}}) {
+            const ColumnCoord n{c.x + d.x, c.z + d.z};
+            activeWaterCols_.insert(n);
+            remesh.insert(n);
+        }
+        activeWaterCols_.insert(c);
+    }
+    for (const ColumnCoord& c : remesh) {
+        const auto it = heightmapSlots_.find(c);
+        if (it != heightmapSlots_.end() && it->second.data) {
+            remeshHeightmapSlot(c, it->second, registry, renderer);
+        }
+    }
+}
+
+void World::stepSoilSlump(f32 dt, entt::registry& registry, const Renderer& renderer) {
+    if (!isHeightmapMode() || slumpQueue_.empty() || dt <= 0.0f) return;
+    slumpAccum_ += dt;
+    if (slumpAccum_ < 0.15f) return;
+    slumpAccum_ = 0.0f;
+    constexpr std::array<ColumnCoord, 4> dirs{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+    const auto sample = [this](i32 x, i32 z) -> const TerrainVertexSample* {
+        const ColumnCoord c{floorDivChunk(x), floorDivChunk(z)};
+        const auto it = heightmapSlots_.find(c);
+        if (it == heightmapSlots_.end() || !it->second.data) return nullptr;
+        return &it->second.data->at(x - c.x * kChunkSize, z - c.z * kChunkSize);
+    };
+    std::unordered_set<ColumnCoord, ColumnCoordHash> dirty;
+    const std::size_t count = std::min<std::size_t>(slumpQueue_.size(), 48);
+    for (std::size_t i = 0; i < count; ++i) {
+        const ColumnCoord p = slumpQueue_.front();
+        slumpQueue_.pop_front();
+        slumpQueued_.erase(p);
+        const auto* src = sample(p.x, p.z);
+        if (!src || src->baseHeight - src->height >= kSoilDigDepth) continue;
+        ColumnCoord low = p;
+        f32 lowY = src->height;
+        for (const ColumnCoord d : dirs) {
+            const auto* n = sample(p.x + d.x, p.z + d.z);
+            if (n && n->height < lowY) {
+                low = {p.x + d.x, p.z + d.z};
+                lowY = n->height;
+            }
+        }
+        if (low == p || src->height - lowY <= 1.5f) continue;
+        const auto* dst = sample(low.x, low.z);
+        if (!dst) continue;
+        const f32 srcDelta = src->height - src->baseHeight;
+        const f32 dstDelta = dst->height - dst->baseHeight;
+        const f32 amount = soilTransferAmount(src->height, src->baseHeight, dst->height, dst->baseHeight);
+        if (amount <= 1e-4f) continue;
+        writeTerrainVertex(p.x, p.z, srcDelta - amount, 1.0f, dirty);
+        writeTerrainVertex(low.x, low.z, dstDelta + amount, 1.0f, dirty);
+        for (const ColumnCoord q : {p, low}) {
+            queueSoilSlump(q.x, q.z);
+            for (const ColumnCoord d : dirs) queueSoilSlump(q.x + d.x, q.z + d.z);
+        }
+    }
+    if (!dirty.empty()) refreshEditedTerrain(dirty, registry, renderer);
+}
+
 bool World::applyTerraformBrush(
     f32 centerX,
     f32 centerZ,
@@ -1294,7 +1552,8 @@ bool World::applyTerraformBrush(
     f32 strength,
     f32 targetY,
     entt::registry& registry,
-    const Renderer& renderer) {
+    const Renderer& renderer,
+    f32 maxDigDepth) {
     if (!isHeightmapMode() || radius <= 0.05f || strength <= 0.0f) {
         return false;
     }
@@ -1339,7 +1598,11 @@ bool World::applyTerraformBrush(
                 newH = curH + (targetY - curH) * blend;
             }
 
-            const f32 newDelta = std::clamp(newH - baseH, -kMaxTerraformDelta, kMaxTerraformDelta);
+            const f32 newDelta = clampTerraformDelta(
+                limitExcavation(newH - baseH, oldDelta, std::clamp(maxDigDepth, 0.0f, kMaxDigDepth)));
+            if (std::abs(newDelta - oldDelta) < 1e-4f) {
+                continue;
+            }
             const f32 oldDirt = dirtWeights_.contains(key) ? dirtWeights_[key] : 0.0f;
             // Expose rich topsoil Dirt immediately on shallow edits (0..~3m), and ramp smoothly
             // toward deep rock only past ~3.5m of excavation.
@@ -1350,61 +1613,21 @@ bool World::applyTerraformBrush(
             const f32 newDirt = std::clamp(std::max(oldDirt + paintBump * 0.25f, std::max(depthDirt, std::min(oldDirt, 0.62f))), 0.0f, 1.0f);
 
             if (std::abs(newDelta - oldDelta) > 1e-4f || std::abs(newDirt - oldDirt) > 1e-3f) {
-                heightDeltas_[key] = newDelta;
-                dirtWeights_[key] = newDirt;
                 changed = true;
-
-                // Update every loaded HeightmapChunk sharing vertex (gx, gz) (1, 2, or 4 chunks at borders)
-                for (i32 czOff = -1; czOff <= 0; ++czOff) {
-                    for (i32 cxOff = -1; cxOff <= 0; ++cxOff) {
-                        const ColumnCoord cc{
-                            floorDivChunk(gx + cxOff),
-                            floorDivChunk(gz + czOff),
-                        };
-                        const i32 lx = gx - cc.x * kChunkSize;
-                        const i32 lz = gz - cc.z * kChunkSize;
-                        if (lx < 0 || lx >= kTerrainSamplesPerSide ||
-                            lz < 0 || lz >= kTerrainSamplesPerSide) {
-                            continue;
-                        }
-                        const auto cIt = heightmapSlots_.find(cc);
-                        if (cIt != heightmapSlots_.end() && cIt->second.data) {
-                            TerrainVertexSample& vs = cIt->second.data->at(lx, lz);
-                            vs.height = vs.baseHeight + newDelta;
-                            vs.paintDirt = newDirt;
-                            cIt->second.data->recomputeBounds();
-                            dirtyCols.insert(cc);
-                        }
-                    }
+                writeTerrainVertex(gx, gz, newDelta, newDirt, dirtyCols);
+                if (mode == TerraformMode::Lower && newDelta < oldDelta) {
+                    queueSoilSlump(gx, gz);
+                    queueSoilSlump(gx + 1, gz);
+                    queueSoilSlump(gx - 1, gz);
+                    queueSoilSlump(gx, gz + 1);
+                    queueSoilSlump(gx, gz - 1);
                 }
             }
         }
     }
 
     if (changed) {
-        // Wake dynamic shallow-water simulation around the edited trench/dam so water flows live!
-        for (const ColumnCoord& dc : dirtyCols) {
-            activeWaterCols_.insert(dc);
-            activeWaterCols_.insert(ColumnCoord{dc.x + 1, dc.z});
-            activeWaterCols_.insert(ColumnCoord{dc.x - 1, dc.z});
-            activeWaterCols_.insert(ColumnCoord{dc.x, dc.z + 1});
-            activeWaterCols_.insert(ColumnCoord{dc.x, dc.z - 1});
-        }
-
-        // Also refresh immediate cardinal neighbors so central-diff normals remain 100% seamless
-        std::unordered_set<ColumnCoord, ColumnCoordHash> remeshCols = dirtyCols;
-        for (const ColumnCoord& dc : dirtyCols) {
-            remeshCols.insert(ColumnCoord{dc.x + 1, dc.z});
-            remeshCols.insert(ColumnCoord{dc.x - 1, dc.z});
-            remeshCols.insert(ColumnCoord{dc.x, dc.z + 1});
-            remeshCols.insert(ColumnCoord{dc.x, dc.z - 1});
-        }
-        for (const ColumnCoord& rc : remeshCols) {
-            const auto it = heightmapSlots_.find(rc);
-            if (it != heightmapSlots_.end() && it->second.data) {
-                remeshHeightmapSlot(rc, it->second, registry, renderer);
-            }
-        }
+        refreshEditedTerrain(dirtyCols, registry, renderer);
     }
 
     return changed;
@@ -1513,6 +1736,12 @@ void World::updateHeightmapOverworld(
                         }
                     }
 
+                    // Keep sea ownership tied to the generated, pre-terraform
+                    // terrain. Lowering dry land below sea level does not make
+                    // that column an infinite water source.
+                    hm->at(lx, lz).isOceanSource =
+                        hm->at(lx, lz).baseHeight < waterLevelY();
+
                     const u64 key = makeTerrainGridKey(baseX + lx, baseZ + lz);
                     if (const auto dIt = heightDeltas_.find(key); dIt != heightDeltas_.end()) {
                         hm->at(lx, lz).height = hm->at(lx, lz).baseHeight + dIt->second;
@@ -1545,12 +1774,9 @@ void World::updateHeightmapOverworld(
             hm->recomputeBounds();
         }
 
-        const i32 chebDist = std::max(std::abs(colCoord.x - center.x), std::abs(colCoord.z - center.z));
-        const i32 initLod = (chebDist <= 2) ? 8 : ((chebDist <= 6) ? 4 : 2);
         HeightmapSlot slot{};
         slot.data = std::move(hm);
         slot.meshDirty = true;
-        slot.lodSubDiv = initLod;
         heightmapSlots_.emplace(colCoord, std::move(slot));
         ++builtThisFrame;
 
@@ -1559,39 +1785,6 @@ void World::updateHeightmapOverworld(
             if (const auto nbIt = heightmapSlots_.find(ColumnCoord{colCoord.x + d.x, colCoord.z + d.z});
                 nbIt != heightmapSlots_.end() && nbIt->second.data) {
                 nbIt->second.meshDirty = true;
-            }
-        }
-    }
-
-    // 3.5. Adaptive micro-voxel LOD refresh (1/8 near, 1/4 mid, 1/2 far) with hysteresis
-    //      so walking across a chunk border never thrashes remeshing.
-    {
-        u32 lodUpdates = 0;
-        constexpr u32 kMaxLodUpdatesPerFrame = 4;
-        for (const ColumnCoord& offset : columnOffsets_) {
-            if (lodUpdates >= kMaxLodUpdatesPerFrame) {
-                break;
-            }
-            const ColumnCoord colCoord{center.x + offset.x, center.z + offset.z};
-            const auto it = heightmapSlots_.find(colCoord);
-            if (it == heightmapSlots_.end() || !it->second.data || it->second.meshDirty) {
-                continue;
-            }
-            const i32 dist = std::max(std::abs(offset.x), std::abs(offset.z));
-            const i32 cur = it->second.lodSubDiv;
-            i32 next = cur;
-            if (dist <= 2) {
-                next = 8; // Upgrade immediately to crisp 0.125m around player
-            } else if (dist <= 6) {
-                if (cur < 4) next = 4;
-                else if (cur == 8 && dist > 3) next = 4; // +1 chunk hysteresis before downgrade
-            } else if (cur > 2 && dist > 7) {
-                next = 2;
-            }
-            if (next != cur) {
-                it->second.lodSubDiv = next;
-                it->second.meshDirty = true;
-                ++lodUpdates;
             }
         }
     }

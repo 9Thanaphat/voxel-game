@@ -25,6 +25,7 @@ constexpr std::array<SliderDef, WorldGenPanelLayout::kSliderCount> kSliderDefs =
     {"Snow Line",       30.0f, 180.f, true,  "%.0f"},
     {"Rivers / Region", 0.00f, 8.00f, true,  "%.0f"},
     {"River Width",     0.50f, 2.20f, false, "%.2fx"},
+    {"Low Poly Shading", 0.0f, 100.0f, true, "%.0f%%"},
 }};
 
 [[nodiscard]] u32 nextSeedRng(u32& state) noexcept {
@@ -46,6 +47,7 @@ constexpr std::array<SliderDef, WorldGenPanelLayout::kSliderCount> kSliderDefs =
         case 5: return static_cast<f32>(cfg.snowLevel);
         case 6: return static_cast<f32>(cfg.riverCount);
         case 7: return cfg.riverWidthScale;
+        case 8: return cfg.lowPolyAmount * 100.0f;
         default: return 0.0f;
     }
 }
@@ -60,6 +62,7 @@ void setSliderDisplayValue(TerrainConfig& cfg, int index, f32 val) noexcept {
         case 5: cfg.snowLevel = static_cast<i32>(std::lround(val)); break;
         case 6: cfg.riverCount = static_cast<i32>(std::lround(val)); break;
         case 7: cfg.riverWidthScale = val; break;
+        case 8: cfg.lowPolyAmount = val * 0.01f; break;
         default: break;
     }
 }
@@ -179,7 +182,7 @@ WorldGenUiAction WorldGenUi::onMouseDown(f32 mx, f32 my, i32 vw, i32 vh) {
             const f32 ratio = (mx - s.trackRect.x) / std::max(s.trackRect.w, 1.0f);
             applySliderRatio(activeSlider_, ratio);
             sliderChanged_ = true;
-            return WorldGenUiAction::None;
+            return activeSlider_ == 8 ? WorldGenUiAction::TerrainAppearanceChanged : WorldGenUiAction::None;
         }
     }
 
@@ -215,10 +218,11 @@ void WorldGenUi::onMouseMove(f32 mx, f32 my, i32 vw, i32 vh) {
 
 WorldGenUiAction WorldGenUi::onMouseUp() {
     if (activeSlider_ >= 0) {
+        const bool terrainAppearanceSlider = activeSlider_ == 8;
         activeSlider_ = -1;
         if (sliderChanged_) {
             sliderChanged_ = false;
-            return WorldGenUiAction::Regenerate;
+            return terrainAppearanceSlider ? WorldGenUiAction::TerrainAppearanceChanged : WorldGenUiAction::Regenerate;
         }
     }
     return WorldGenUiAction::None;
