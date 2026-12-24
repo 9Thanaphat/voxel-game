@@ -15,6 +15,13 @@ const char* resourceName(ResourceId id) noexcept {
         case ResourceId::IronOre:   return "Iron Ore";
         case ResourceId::Food:      return "Food";
         case ResourceId::Dirt:      return "Dirt";
+        case ResourceId::GoldOre:   return "Gold Ore";
+        case ResourceId::Stick:     return "Stick";
+        case ResourceId::Flint:     return "Flint";
+        case ResourceId::WoodPlank: return "Wood Plank";
+        case ResourceId::Coal:      return "Coal";
+        case ResourceId::TinOre:    return "Tin Ore";
+        case ResourceId::SilverOre: return "Silver Ore";
         case ResourceId::None:      return "Empty";
     }
     return "Empty";

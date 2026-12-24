@@ -2,11 +2,14 @@
 
 #include "core/Types.hpp"
 #include "gfx/GlHandle.hpp"
+#include "world/AnimationSystem.hpp"
 #include "world/BuildSystem.hpp"
+#include "world/MeshSlicer.hpp"
 #include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
 #include "world/RiverSystem.hpp"
 #include "world/TreeSystem.hpp"
+#include "world/FelledLogSystem.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/vec3.hpp>
@@ -73,15 +76,39 @@ inline constexpr std::array<BlockId, 10> kHotbarBlocks = {{
     BlockId::Air,
 }};
 
+struct PlayerVitals {
+    f32 health = 100.0f;
+    f32 maxHealth = 100.0f;
+    f32 hunger = 100.0f;
+    f32 maxHunger = 100.0f;
+    f32 stamina = 100.0f;
+    f32 maxStamina = 100.0f;
+    f32 staminaRegenDelay = 0.0f;
+    f32 hurtFlash = 0.0f;
+    bool exhausted = false; // Auto-set when stamina hits ~0; clears at >= 18
+};
+
+struct CarriedLogSlot {
+    TreeSpecies species = TreeSpecies::Oak;
+    u32 treeSeed = 0U;
+    f32 radius = 0.24f;
+    f32 length = 1.9f;
+};
+
 struct PlayerController {
     PlayerBody body{};
     PhysicsParams physics{};
+    PlayerVitals vitals{};
+    std::array<CarriedLogSlot, 1> carriedLogs{};
+    i32 carriedLogCount = 0;
     bool flyMode = false;
     bool thirdPerson = false;
     f32 walkPhase = 0.0f;
     f32 walkBlend = 0.0f;
     f32 actionPhase = 0.0f;
     f32 actionBlend = 0.0f;
+    HoldStyle holdStyle = HoldStyle::Empty;
+    SwingState swing{};
     f32 flySpeed = 24.0f;
     f32 flyFastMultiplier = 2.5f;
     f32 mouseSensitivity = 0.12f;
@@ -97,12 +124,17 @@ struct ChunkTag {
     ChunkCoord coord{};
 };
 
+struct SpringHeadVisual {
+    glm::vec3 position{};
+    bool active = false;
+};
+
 /// Tag for an Overworld Valheim-style heightmap chunk entity.
 struct TerrainChunkTag {
     ColumnCoord coord{};
     f32 minHeight = 0.0f;
     f32 maxHeight = 0.0f;
-    std::vector<glm::vec3> springHeads; // World positions of visible riverhead water springs
+    std::vector<SpringHeadVisual> springHeads;
 };
 
 /// Move-only GPU buffers for one draw (VAO + VBO + EBO).
@@ -148,6 +180,23 @@ struct RiverGpuMesh {
     [[nodiscard]] bool empty() const noexcept { return indexCount == 0; }
 };
 
+struct BuildPieceGpuMesh {
+    gl::VertexArray vao;
+    gl::Buffer vbo;
+    gl::Buffer ebo;
+    u32 indexCount = 0;
+
+    [[nodiscard]] bool empty() const noexcept { return indexCount == 0; }
+};
+
+/// Move-only GPU mesh storing a sliced object split into outer shell (bark) and fresh-cut cap (heartwood).
+struct SlicedMeshGpu {
+    GpuSubMesh outer;
+    GpuSubMesh cap;
+
+    [[nodiscard]] bool empty() const noexcept { return outer.empty() && cap.empty(); }
+};
+
 struct TreeEntity {
     u64 key = 0;
     u64 treeSeed = 0;
@@ -171,26 +220,129 @@ struct TreeEntity {
     bool falling = false;
     f32 fallProgress = 0.0f;
     glm::vec2 fallDir{1.0f, 0.0f};
+    bool hasChopNotch = false;
+    f32 chopHeightLocal = 1.05f;
+    glm::vec2 chopDirXZ{1.0f, 0.0f}; // Outward normal toward the player's primary axe cut
+    struct ChopNotchSlot {
+        bool active = false;
+        glm::vec2 dirXZ{1.0f, 0.0f};
+        f32 heightLocal = 1.05f;
+        i32 hits = 0;
+    };
+    ChopNotchSlot chopNotches[2]{};
+    bool hasSlicedTrunk = false;
+    SlicedMeshGpu slicedTrunkMesh{};
+    bool hasVoxelTrunk = false;
+    f32 voxelTrunkHeight = 0.0f;
+    BuildPieceData voxelTrunk{};
+    BuildPieceGpuMesh voxelTrunkMesh{};
     LightSample light = packLight(0, 0, 0, 15);
+};
+
+/// Leftover fresh-cut stump rendered after felling a tree (uses Chisel voxel volume!).
+struct TreeStumpEntity {
+    glm::vec3 basePos{0.0f};
+    f32 radius = 0.28f;
+    f32 height = 0.72f;
+    i32 hp = 4;
+    f32 shakeTimer = 0.0f;
+    TreeSpecies species = TreeSpecies::Oak;
+    u32 treeSeed = 0U;
+    bool hasVoxelStump = false;
+    BuildPieceData voxelStump{};
+    BuildPieceGpuMesh voxelStumpMesh{};
+    bool hasSlicedMesh = false;
+    SlicedMeshGpu slicedMesh{};
+    LightSample light = packLight(0, 0, 0, 15);
+};
+
+struct FelledLogEntity {
+    FelledLog log{};
+    LightSample light = packLight(0, 0, 0, 15);
+    bool hasCanopy = false;
+    TreeSkeleton canopySkeleton{};
+    f32 canopyYawRad = 0.0f;
+    f32 canopyGrowth = 1.0f;
+    bool hasSlicedMesh = false;
+    SliceMesh slicedCpu{};
+    SlicedMeshGpu slicedMesh{};
+    bool hasCutNotch = false;
+    glm::vec2 localNotchDirXZ{1.0f, 0.0f};
+    f32 localNotchY = 0.0f;
 };
 
 struct DroppedItem {
     BlockId block = BlockId::Wood;
+    ResourceId resource = ResourceId::None; // If != None, overrides blockToResource()
     i32 amount = 1;
     glm::vec3 position{0.0f};
     glm::vec3 velocity{0.0f};
+    glm::vec3 scale{0.32f, 0.32f, 0.56f};
     f32 bobPhase = 0.0f;
+    f32 yawRad = 0.0f;
+    f32 pitchRad = 0.0f;
+    f32 rollRad = 0.0f;
+    glm::vec3 angularVel{0.0f};
+    f32 halfHeight = 0.16f;
+    bool onGround = false;
+    bool highlighted = false;
     f32 ageSec = 0.0f;
+    bool hasSpeciesColor = false;
+    TreeSpecies species = TreeSpecies::Oak;
+    u32 treeSeed = 0U;
     LightSample light = packLight(0, 0, 0, 15);
 };
 
-struct BuildPieceGpuMesh {
-    gl::VertexArray vao;
-    gl::Buffer vbo;
-    gl::Buffer ebo;
-    u32 indexCount = 0;
+/// Optional move-only GPU mesh attached to a `DroppedItem` created from Voronoi fracture.
+/// Kept as a sibling component so `DroppedItem` remains copyable.
+struct DroppedShardMesh {
+    SlicedMeshGpu mesh{};
+    glm::vec3 outerColor{0.44f, 0.46f, 0.49f};
+    glm::vec3 innerColor{0.68f, 0.70f, 0.73f};
+};
 
-    [[nodiscard]] bool empty() const noexcept { return indexCount == 0; }
+struct BoulderShardSlot {
+    glm::vec3 centroid{0.0f};
+    f32 boundingRadius = 0.25f;
+    SliceMesh cpuMesh{};
+    SlicedMeshGpu gpuMesh{};
+};
+
+/// Large world boulder generated across terrain; mining with Pickaxe fractures it
+/// progressively shard-by-shard using 3D Voronoi fracture!
+struct BoulderEntity {
+    u64 key = 0U;
+    glm::vec3 basePos{0.0f};
+    f32 radius = 1.0f;
+    u32 seed = 0U;
+    i32 hp = 3;
+    i32 maxHp = 3;
+    ResourceId dropResource = ResourceId::Stone;
+    f32 shakeTimer = 0.0f;
+    glm::vec3 outerColor{0.44f, 0.46f, 0.49f};
+    glm::vec3 innerColor{0.68f, 0.70f, 0.73f};
+    SliceMesh cpuMesh{};
+    SlicedMeshGpu gpuMesh{};
+    bool fractured = false;
+    std::vector<BoulderShardSlot> remainingShards;
+    LightSample light = packLight(0, 0, 0, 15);
+};
+
+/// Translucent blueprint ghost placed in Build Mode (The Forest style);
+/// Wood blueprints require carrying physical logs ([F]) and placing them with [E].
+struct BuildBlueprintEntity {
+    BuildCellKey key{};
+    BuildMaterial material = BuildMaterial::Wood;
+    bool hasWoodSpecies = false;
+    TreeSpecies woodSpecies = TreeSpecies::Oak;
+    u32 woodTreeSeed = 0U;
+    std::vector<CarriedLogSlot> depositedLogs;
+    glm::vec3 worldCenter{0.0f};
+    f32 yawRad = 0.0f;
+    i32 requiredCount = 2;
+    i32 filledCount = 0;
+    f32 stability = 1.0f;
+    bool highlighted = false;
 };
 
 struct BuildPieceEntity {

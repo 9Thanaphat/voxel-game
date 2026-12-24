@@ -101,7 +101,7 @@ std::shared_ptr<HeightmapChunk> generateHeightmapChunk(
             v.baseHeight = s.baseHeight + 1.0f;
             v.height = v.baseHeight;
             v.temperature = s.temperature;
-            v.moisture = std::clamp(0.5f - s.erosion * 0.45f, 0.0f, 1.0f);
+            v.moisture = s.moisture;
             v.paintDirt = 0.0f;
             v.biome = s.biome;
             chunk->at(lx, lz) = v;

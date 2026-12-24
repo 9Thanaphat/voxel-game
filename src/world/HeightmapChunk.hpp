@@ -65,7 +65,8 @@ struct TerrainVertexSample {
     f32 fluxR = 0.0f;        // Virtual pipe outflow (+X)
     f32 fluxD = 0.0f;        // Virtual pipe outflow (-Z)
     f32 fluxU = 0.0f;        // Virtual pipe outflow (+Z)
-    glm::vec2 flowVel{0.0f}; // Physical horizontal velocity for shader ripples/waterfalls
+    glm::vec2 flowDischarge{0.0f}; // EMA-filtered volumetric discharge q (m^3/s per 1m width)
+    glm::vec2 flowVel{0.0f};       // Clamped, depth-ramped horizontal velocity for ripples/drift
     f32 springTargetY = -1e9f; // Cities: Skylines style water emitter target surface Y (> -1e8 = active)
     bool isSpring = false;   // Convenience mirror of springTargetY > -1e8f
     bool springEnabled = true;

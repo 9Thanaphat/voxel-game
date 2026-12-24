@@ -3,24 +3,16 @@
 #include <glm/geometric.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <numeric>
+#include <queue>
+#include <utility>
 
 namespace voxel {
 
 namespace {
-
-[[nodiscard]] constexpr u64 splitMix64(u64 x) noexcept {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31U);
-}
-
-[[nodiscard]] f32 rand01(u64& state) noexcept {
-    state = splitMix64(state);
-    return static_cast<f32>(state & 0xFFFFFFU) / static_cast<f32>(0x1000000U);
-}
 
 [[nodiscard]] glm::vec3 catmullRom(
     const glm::vec3& p0,
@@ -43,43 +35,159 @@ std::vector<RiverPath> generateRegionRivers(
     i32 worldSeed,
     RegionCoord region,
     const TerrainGenerator& generator) {
+    (void)worldSeed;
     std::vector<RiverPath> rivers;
-    const f32 waterY = static_cast<f32>(generator.config().waterLevel) + 0.8f;
-    const f32 minSpringY = waterY + 14.0f;
-
-    const i32 originX = region.x * kRegionSizeBlocks;
-    const i32 originZ = region.z * kRegionSizeBlocks;
-
-    u64 rng = hashRegionCoord(
-        static_cast<i32>(static_cast<u32>(worldSeed) ^ 0x51C391U),
-        region.x,
-        region.z);
-
-    // Try up to 48 candidate mountain springs; honor configured rivers per 512x512 region.
     const std::size_t targetRivers =
         static_cast<std::size_t>(std::clamp(generator.config().riverCount, 0, 8));
     if (targetRivers == 0U) {
         return rivers;
     }
-    const f32 widthScale = std::clamp(generator.config().riverWidthScale, 0.5f, 2.2f);
-    constexpr i32 kMaxCandidates = 48;
-    constexpr f32 kTraceStep = 5.0f;
-    constexpr i32 kMaxTraceSteps = 78;
 
-    for (i32 cand = 0; cand < kMaxCandidates && rivers.size() < targetRivers; ++cand) {
-        const f32 sx = static_cast<f32>(originX + 48) + rand01(rng) * static_cast<f32>(kRegionSizeBlocks - 96);
-        const f32 sz = static_cast<f32>(originZ + 48) + rand01(rng) * static_cast<f32>(kRegionSizeBlocks - 96);
-        const f32 startGroundY = generator.sampleSurface(sx, sz).baseHeight + 1.0f;
-        if (startGroundY < minSpringY) {
+    const f32 waterY = static_cast<f32>(generator.config().waterLevel) + 0.8f;
+    const f32 widthScale = std::clamp(generator.config().riverWidthScale, 0.5f, 2.2f);
+    const f32 originX = static_cast<f32>(region.x * kRegionSizeBlocks);
+    const f32 originZ = static_cast<f32>(region.z * kRegionSizeBlocks);
+
+    // Stage 1: Priority-Flood Depression Filling (Barnes et al. 2014) on 96x96 regional grid (~5.33m/cell)
+    constexpr i32 kN = 96;
+    constexpr std::size_t kTotal = static_cast<std::size_t>(kN * kN);
+    constexpr f32 kCell = static_cast<f32>(kRegionSizeBlocks) / static_cast<f32>(kN);
+    auto idxOf = [](i32 gx, i32 gz) noexcept -> std::size_t {
+        return static_cast<std::size_t>(gx + gz * kN);
+    };
+
+    std::vector<f32> rawH(kTotal, 0.0f);
+    std::vector<f32> filledH(kTotal, 0.0f);
+    std::vector<u8> visited(kTotal, 0U);
+    for (i32 gz = 0; gz < kN; ++gz) {
+        const f32 wz = originZ + (static_cast<f32>(gz) + 0.5f) * kCell;
+        for (i32 gx = 0; gx < kN; ++gx) {
+            const f32 wx = originX + (static_cast<f32>(gx) + 0.5f) * kCell;
+            rawH[idxOf(gx, gz)] = generator.sampleSurface(wx, wz).baseHeight + 1.0f;
+        }
+    }
+
+    struct HeapNode {
+        f32 h = 0.0f;
+        i32 gx = 0;
+        i32 gz = 0;
+        [[nodiscard]] bool operator>(const HeapNode& other) const noexcept { return h > other.h; }
+    };
+    std::priority_queue<HeapNode, std::vector<HeapNode>, std::greater<HeapNode>> pq;
+
+    // Seed all ocean cells AND region boundary cells so every basin drains cleanly to sea/edge
+    for (i32 gz = 0; gz < kN; ++gz) {
+        for (i32 gx = 0; gx < kN; ++gx) {
+            const std::size_t id = idxOf(gx, gz);
+            const bool isEdge = (gx == 0 || gx == kN - 1 || gz == 0 || gz == kN - 1);
+            const bool isOcean = (rawH[id] <= waterY - 0.5f);
+            if (isEdge || isOcean) {
+                filledH[id] = rawH[id];
+                visited[id] = 1U;
+                pq.push(HeapNode{filledH[id], gx, gz});
+            }
+        }
+    }
+
+    constexpr std::array<std::pair<i32, i32>, 8> kDirs{{
+        {-1, 0}, {1, 0}, {0, -1}, {0, 1},
+        {-1, -1}, {1, -1}, {-1, 1}, {1, 1},
+    }};
+    constexpr f32 kFillEps = 0.002f;
+
+    while (!pq.empty()) {
+        const HeapNode cur = pq.top();
+        pq.pop();
+        for (const auto& [dx, dz] : kDirs) {
+            const i32 nx = cur.gx + dx;
+            const i32 nz = cur.gz + dz;
+            if (nx < 0 || nx >= kN || nz < 0 || nz >= kN) {
+                continue;
+            }
+            const std::size_t nid = idxOf(nx, nz);
+            if (visited[nid] != 0U) {
+                continue;
+            }
+            visited[nid] = 1U;
+            filledH[nid] = std::max(rawH[nid], cur.h + kFillEps);
+            pq.push(HeapNode{filledH[nid], nx, nz});
+        }
+    }
+
+    // Stage 2: D8 Steepest-Descent Flow Direction & Flow Accumulation
+    std::vector<i32> flowDown(kTotal, -1);
+    std::vector<f32> accum(kTotal, 1.0f);
+    std::vector<i32> order(kTotal);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](i32 a, i32 b) noexcept {
+        return filledH[static_cast<std::size_t>(a)] > filledH[static_cast<std::size_t>(b)];
+    });
+
+    for (i32 idI : order) {
+        const auto id = static_cast<std::size_t>(idI);
+        if (rawH[id] <= waterY - 0.5f) {
             continue;
         }
+        const i32 gx = idI % kN;
+        const i32 gz = idI / kN;
+        f32 bestDrop = 0.0f;
+        i32 bestTarget = -1;
+        for (const auto& [dx, dz] : kDirs) {
+            const i32 nx = gx + dx;
+            const i32 nz = gz + dz;
+            if (nx < 0 || nx >= kN || nz < 0 || nz >= kN) {
+                continue;
+            }
+            const std::size_t nid = idxOf(nx, nz);
+            const f32 dist = (dx != 0 && dz != 0) ? 1.41421356f : 1.0f;
+            const f32 slope = (filledH[id] - filledH[nid]) / dist;
+            if (slope > bestDrop) {
+                bestDrop = slope;
+                bestTarget = static_cast<i32>(nid);
+            }
+        }
+        flowDown[id] = bestTarget;
+        if (bestTarget >= 0) {
+            accum[static_cast<std::size_t>(bestTarget)] += accum[id];
+        }
+    }
 
-        // Enforce spacing between river springs
+    // Stage 3: Select major river headwaters & trace strictly downhill to the ocean!
+    struct HeadCand {
+        i32 id = 0;
+        f32 score = 0.0f;
+    };
+    std::vector<HeadCand> cands;
+    for (i32 gz = 6; gz < kN - 6; ++gz) {
+        for (i32 gx = 6; gx < kN - 6; ++gx) {
+            const auto id = idxOf(gx, gz);
+            if (rawH[id] < waterY + 11.0f) {
+                continue;
+            }
+            if (accum[id] >= 3.0f && flowDown[id] >= 0) {
+                cands.push_back(HeadCand{static_cast<i32>(id), rawH[id] * 0.55f + std::sqrt(accum[id]) * 4.5f});
+            }
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const HeadCand& a, const HeadCand& b) noexcept {
+        return a.score > b.score;
+    });
+
+    std::vector<glm::vec2> usedStarts;
+    std::vector<u8> claimed(kTotal, 0U);
+    for (const HeadCand& hc : cands) {
+        if (rivers.size() >= targetRivers) {
+            break;
+        }
+        const i32 sx = hc.id % kN;
+        const i32 sz = hc.id / kN;
+        const glm::vec2 sWorld{
+            originX + (static_cast<f32>(sx) + 0.5f) * kCell,
+            originZ + (static_cast<f32>(sz) + 0.5f) * kCell,
+        };
         bool tooClose = false;
-        for (const RiverPath& existing : rivers) {
-            const f32 dx = existing.springPos.x - sx;
-            const f32 dz = existing.springPos.z - sz;
-            if (dx * dx + dz * dz < 85.0f * 85.0f) {
+        for (const glm::vec2& prev : usedStarts) {
+            if (glm::length(sWorld - prev) < 88.0f) {
                 tooClose = true;
                 break;
             }
@@ -88,78 +196,68 @@ std::vector<RiverPath> generateRegionRivers(
             continue;
         }
 
-        // Trace downhill using steepest descent + momentum
+        // Trace downstream strictly following the Priority-Flood + D8 drainage graph
         std::vector<glm::vec3> rawPts;
-        rawPts.reserve(static_cast<std::size_t>(kMaxTraceSteps + 1));
-        glm::vec2 pos{sx, sz};
-        glm::vec2 dir{0.0f, 0.0f};
-        f32 prevH = startGroundY;
-        rawPts.push_back(glm::vec3{pos.x, prevH, pos.y});
+        std::vector<f32> rawAccum;
+        i32 cur = hc.id;
+        i32 guard = 0;
+        bool mergedOrSea = false;
+        f32 prevY = rawH[static_cast<std::size_t>(cur)];
+        while (cur >= 0 && guard < kN * 3) {
+            ++guard;
+            const i32 gx = cur % kN;
+            const i32 gz = cur / kN;
+            const f32 wx = originX + (static_cast<f32>(gx) + 0.5f) * kCell;
+            const f32 wz = originZ + (static_cast<f32>(gz) + 0.5f) * kCell;
+            const auto uid = static_cast<std::size_t>(cur);
+            const f32 monoY = std::max(waterY, std::min(rawH[uid], prevY - 0.03f));
+            prevY = monoY;
+            rawPts.push_back(glm::vec3{wx, monoY, wz});
+            rawAccum.push_back(accum[uid]);
 
-        bool reachedWater = false;
-        for (i32 s = 0; s < kMaxTraceSteps; ++s) {
-            constexpr f32 kGradEps = 3.5f;
-            const f32 hL = generator.sampleSurface(pos.x - kGradEps, pos.y).baseHeight + 1.0f;
-            const f32 hR = generator.sampleSurface(pos.x + kGradEps, pos.y).baseHeight + 1.0f;
-            const f32 hD = generator.sampleSurface(pos.x, pos.y - kGradEps).baseHeight + 1.0f;
-            const f32 hU = generator.sampleSurface(pos.x, pos.y + kGradEps).baseHeight + 1.0f;
-
-            glm::vec2 grad{-(hR - hL), -(hU - hD)};
-            const f32 gradLen = glm::length(grad);
-            if (gradLen > 1e-4f) {
-                grad /= gradLen;
-            } else if (glm::length(dir) > 1e-4f) {
-                grad = dir;
-            } else {
-                const f32 ang = rand01(rng) * 6.2831853f;
-                grad = glm::vec2{std::cos(ang), std::sin(ang)};
-            }
-
-            if (glm::length(dir) > 1e-4f) {
-                dir = dir * 0.62f + grad * 0.38f;
-            } else {
-                dir = grad;
-            }
-            const f32 dirLen = glm::length(dir);
-            if (dirLen <= 1e-4f) {
+            if (rawH[uid] <= waterY - 0.8f) {
+                mergedOrSea = true;
                 break;
             }
-            dir /= dirLen;
-
-            pos += dir * kTraceStep;
-            const f32 rawH = generator.sampleSurface(pos.x, pos.y).baseHeight + 1.0f;
-            // Enforce monotonic non-increasing water height so rivers never flow uphill
-            const f32 monoH = std::min(rawH, prevH - 0.04f);
-            prevH = std::max(monoH, waterY);
-            rawPts.push_back(glm::vec3{pos.x, prevH, pos.y});
-
-            if (prevH <= waterY + 0.05f) {
-                reachedWater = true;
+            if (claimed[uid] != 0U && rawPts.size() >= 6U) {
+                mergedOrSea = true;
                 break;
             }
+            cur = flowDown[uid];
         }
 
-        const f32 totalDrop = rawPts.front().y - rawPts.back().y;
-        const f32 approxLen = static_cast<f32>(rawPts.size()) * kTraceStep;
-        if (rawPts.size() < 8U || approxLen < 35.0f || (!reachedWater && totalDrop < 8.0f)) {
+        if (rawPts.size() < 9U || (!mergedOrSea && (rawPts.front().y - rawPts.back().y) < 10.0f)) {
             continue;
+        }
+        usedStarts.push_back(sWorld);
+
+        for (const glm::vec3& rp : rawPts) {
+            const i32 cx = std::clamp(static_cast<i32>((rp.x - originX) / kCell), 0, kN - 1);
+            const i32 cz = std::clamp(static_cast<i32>((rp.z - originZ) / kCell), 0, kN - 1);
+            claimed[idxOf(cx, cz)] = 1U;
         }
 
         // Subdivide with Catmull-Rom spline for sweeping organic curves
         std::vector<glm::vec3> smoothPts;
-        constexpr i32 kSubdivs = 2;
+        std::vector<f32> smoothAccum;
+        constexpr i32 kSubdivs = 3;
         smoothPts.reserve(rawPts.size() * kSubdivs + 1U);
+        smoothAccum.reserve(rawPts.size() * kSubdivs + 1U);
         for (std::size_t i = 0; i + 1 < rawPts.size(); ++i) {
             const glm::vec3& p0 = (i == 0) ? rawPts[i] : rawPts[i - 1];
             const glm::vec3& p1 = rawPts[i];
             const glm::vec3& p2 = rawPts[i + 1];
             const glm::vec3& p3 = (i + 2 < rawPts.size()) ? rawPts[i + 2] : rawPts[i + 1];
+            const f32 a1 = rawAccum[i];
+            const f32 a2 = rawAccum[i + 1];
             for (i32 k = 0; k < kSubdivs; ++k) {
                 const f32 t = static_cast<f32>(k) / static_cast<f32>(kSubdivs);
                 smoothPts.push_back(catmullRom(p0, p1, p2, p3, t));
+                smoothAccum.push_back(a1 + (a2 - a1) * t);
             }
         }
         smoothPts.push_back(rawPts.back());
+        smoothAccum.push_back(rawAccum.back());
 
         // Re-clamp monotonic Y strictly after spline smoothing
         for (std::size_t i = 1; i < smoothPts.size(); ++i) {
@@ -175,36 +273,34 @@ std::vector<RiverPath> generateRegionRivers(
         f32 along = 0.0f;
         const std::size_t n = smoothPts.size();
         for (std::size_t i = 0; i < n; ++i) {
-            const glm::vec3& cur = smoothPts[i];
-            const glm::vec3& prev = (i > 0) ? smoothPts[i - 1] : cur;
-            const glm::vec3& next = (i + 1 < n) ? smoothPts[i + 1] : cur;
+            const glm::vec3& curPt = smoothPts[i];
+            const glm::vec3& prev = (i > 0) ? smoothPts[i - 1] : curPt;
+            const glm::vec3& next = (i + 1 < n) ? smoothPts[i + 1] : curPt;
 
-            const f32 segLenXZ = std::hypot(cur.x - prev.x, cur.z - prev.z);
+            const f32 segLenXZ = std::hypot(curPt.x - prev.x, curPt.z - prev.z);
             if (i > 0) {
                 along += segLenXZ;
             }
 
             glm::vec2 tangent{next.x - prev.x, next.z - prev.z};
             const f32 tLen = glm::length(tangent);
-            if (tLen > 1e-4f) {
-                tangent /= tLen;
-            } else {
-                tangent = glm::vec2{0.0f, 1.0f};
-            }
+            tangent = (tLen > 1e-4f) ? (tangent / tLen) : glm::vec2{0.0f, 1.0f};
             const glm::vec2 right{-tangent.y, tangent.x};
 
-            const f32 frac = static_cast<f32>(i) / static_cast<f32>(std::max<std::size_t>(n - 1, 1));
-            const f32 width = (2.8f + frac * 4.4f) * widthScale; // Narrow spring -> wide lowland river
+            // Hydraulic geometry: width scales naturally with sqrt(upstream flow accumulation)
+            const f32 flowT = std::clamp(std::sqrt(std::max(1.0f, smoothAccum[i])) / 16.0f, 0.0f, 1.0f);
+            const f32 distT = static_cast<f32>(i) / static_cast<f32>(std::max<std::size_t>(n - 1, 1));
+            const f32 width = (2.3f + 5.2f * std::max(flowT, distT * 0.65f)) * widthScale;
 
             const f32 dropY = prev.y - next.y;
             const f32 spanXZ = std::max(0.5f, std::hypot(next.x - prev.x, next.z - prev.z));
             const f32 slopeRatio = std::max(0.0f, dropY / spanXZ);
             const f32 steepness = std::clamp((slopeRatio - 0.16f) / 0.55f, 0.0f, 1.0f);
 
-            path.points.push_back(RiverPoint{cur, width, along, steepness, right});
-            const glm::vec3 pad{width * 0.6f + 2.0f, 2.0f, width * 0.6f + 2.0f};
-            bMin = glm::min(bMin, cur - pad);
-            bMax = glm::max(bMax, cur + pad);
+            path.points.push_back(RiverPoint{curPt, width, along, steepness, right});
+            const glm::vec3 pad{width * 0.65f + 2.5f, 2.5f, width * 0.65f + 2.5f};
+            bMin = glm::min(bMin, curPt - pad);
+            bMax = glm::max(bMax, curPt + pad);
         }
         path.boundsMin = bMin;
         path.boundsMax = bMax;
@@ -255,7 +351,14 @@ RiverInfluence sampleRiverInfluence(
                 const f32 u = std::clamp(1.0f - normDist, 0.0f, 1.0f);
                 const f32 smooth = u * u * (3.0f - 2.0f * u);
                 const f32 centerMask = std::clamp(1.0f - (dist / std::max(halfW * 1.15f, 0.5f)), 0.0f, 1.0f);
-                const f32 depth = 0.85f + 0.65f * centerMask;
+                // Stage 4: Point-bar (shallow inside bend) vs Cut-bank (deeper outside bend) asymmetry!
+                f32 bendAsym = 0.0f;
+                if (i + 1 < pts.size()) {
+                    const f32 turn = a.right.x * b.right.y - a.right.y * b.right.x;
+                    const f32 sideSign = (wx - cx) * a.right.x + (wz - cz) * a.right.y;
+                    bendAsym = std::clamp(turn * sideSign * 2.4f, -0.35f, 0.35f);
+                }
+                const f32 depth = std::max(0.45f, 0.90f + 0.70f * centerMask + bendAsym);
 
                 out.inChannel = (dist <= halfW * 0.92f);
                 out.waterSurfaceY = waterY;

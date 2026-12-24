@@ -5,9 +5,13 @@
 #include "world/Chunk.hpp"
 #include "world/ChunkWorkerPool.hpp"
 #include "world/BuildSystem.hpp"
+#include "world/CarveVolume.hpp"
+#include "world/CaveWaterSystem.hpp"
 #include "world/HeightmapChunk.hpp"
+#include "world/MineDualHeightmap.hpp"
 #include "world/RiverSystem.hpp"
 #include "world/TerrainGenerator.hpp"
+#include "world/WeatherSystem.hpp"
 
 #include <entt/entt.hpp>
 #include <glm/vec3.hpp>
@@ -58,6 +62,16 @@ struct TopBlockSample {
     i32 y = 0;
 };
 
+struct WaterFlowSample {
+    bool loaded = false;
+    f32 terrainY = 0.0f;
+    f32 waterDepth = 0.0f;
+    f32 surfaceY = -1e9f;
+    f32 moisture = 0.5f;
+    glm::vec2 dischargeXZ{0.0f}; // Volumetric discharge q (m^3/s per 1m width)
+    glm::vec2 velocityXZ{0.0f};  // Clamped & depth-ramped flow velocity (m/s)
+};
+
 /// Main-thread 3D chunk streaming manager coordinating ChunkWorkerPool,
 /// 2D ColumnMeta caching, and bounded GPU mesh uploads into EnTT.
 class World {
@@ -104,17 +118,47 @@ public:
         i32 centerZ,
         i32 mapSize,
         i32 blocksPerPixel,
-        std::vector<u8>& outRgba) const;
+        std::vector<u8>& outRgba,
+        const std::unordered_set<u64>* exploredMineCells = nullptr) const;
 
     [[nodiscard]] const WorldConfig& config() const noexcept { return config_; }
     [[nodiscard]] bool isHeightmapMode() const noexcept {
         return config_.layer.type == WorldLayerType::Overworld;
+    }
+    [[nodiscard]] bool isDualHeightmapMode() const noexcept {
+        return config_.layer.type == WorldLayerType::Mine;
+    }
+    [[nodiscard]] std::optional<f32> sampleMineFloorY(f32 wx, f32 wz) const noexcept;
+    [[nodiscard]] std::optional<f32> sampleMineCeilingY(f32 wx, f32 wz) const noexcept;
+    struct MineCarveResult {
+        bool hitWall = false;
+        bool brokeThrough = false;
+        u8 brokenOreType = 0;
+        u8 remainingWallHp = 0;
+        MineBiome biome = MineBiome::DirtCavern;
+    };
+    MineCarveResult carveMineDualHeightmap(
+        f32 wx, f32 wz, f32 radius, u8 damage,
+        entt::registry& registry, const Renderer& renderer);
+    void ensureMineShaftChamber(
+        f32 wx, f32 wz, f32 radius = 6.5f,
+        entt::registry* registry = nullptr, const Renderer* renderer = nullptr);
+    void importMineCellEdits(const std::unordered_map<u64, DualHeightCell>& edits);
+    [[nodiscard]] const std::unordered_map<u64, DualHeightCell>& mineCellEdits() const noexcept {
+        return mineCellEdits_;
     }
     [[nodiscard]] f32 waterLevelY() const noexcept {
         return static_cast<f32>(generator_->config().waterLevel) + 0.8f;
     }
     [[nodiscard]] i32 waterLevel() const noexcept { return generator_->config().waterLevel; }
     [[nodiscard]] i32 snowLevel() const noexcept { return generator_->config().snowLevel; }
+    [[nodiscard]] SurfaceSample sampleTerrainSurface(f32 wx, f32 wz) const noexcept {
+        return generator_->sampleSurface(wx, wz);
+    }
+    [[nodiscard]] OreSample sampleOreVein(
+        f32 wx, f32 wy, f32 wz, f32 surfaceY, BiomeId biome) const noexcept {
+        return generator_->sampleOreVein(wx, wy, wz, surfaceY, biome);
+    }
     [[nodiscard]] u32 workerCount() const noexcept { return workers_.workerCount(); }
     [[nodiscard]] const std::unordered_map<ColumnCoord, std::shared_ptr<const ColumnMeta>, ColumnCoordHash>&
     columns() const noexcept {
@@ -126,6 +170,43 @@ public:
 
     /// Exact triangle height on loaded Overworld heightmap (nullopt if unloaded or in Mine).
     [[nodiscard]] std::optional<f32> sampleHeightmapY(f32 wx, f32 wz) const noexcept;
+
+    // -----------------------------------------------------------------------
+    // Sparse 0.25m Overworld Voxel Carve Overlay (vertical shafts & tunnels)
+    // Coupled to WaterSolver via effectiveBedY (pits) + CaveWaterSystem (tunnels).
+    // -----------------------------------------------------------------------
+    struct CarveResult {
+        u32 removedVoxels = 0;
+        ResourceId dominantMaterial = ResourceId::Stone;
+        bool brokeThroughSurface = false;
+    };
+    struct CarveSupport {
+        f32 floorY = 0.0f;
+        f32 ceilingY = 1e9f;
+        bool hasCeiling = false;
+        bool insideCarvedColumn = false;
+    };
+    struct CarveRaycastHit {
+        glm::vec3 point{0.0f};
+        glm::vec3 normal{0.0f, 1.0f, 0.0f};
+        f32 distance = 0.0f;
+        bool hitCarvedVoxel = false;
+    };
+
+    [[nodiscard]] bool isChunkCarved(ColumnCoord col) const noexcept;
+    [[nodiscard]] const CarveVolume* carveVolumeAt(ColumnCoord col) const noexcept;
+    [[nodiscard]] bool isCarvedCell(f32 wx, f32 wy, f32 wz) const noexcept;
+    [[nodiscard]] bool isCarveSolidWorld(f32 wx, f32 wy, f32 wz) const noexcept;
+    [[nodiscard]] std::optional<CarveSupport> sampleCarveSupport(
+        f32 wx, f32 yFeet, f32 wz, f32 headroom = 1.8f) const noexcept;
+    [[nodiscard]] std::optional<CarveRaycastHit> raycastCarveOrHeightmap(
+        const glm::vec3& origin, const glm::vec3& dir, f32 maxDist) const noexcept;
+    CarveResult applyCarveBrush(
+        const glm::vec3& centerWorld,
+        f32 radius,
+        entt::registry& registry,
+        const Renderer& renderer);
+
     void setTerrainMeshCellSize(i32 meters) noexcept;
     [[nodiscard]] i32 terrainMeshCellSize() const noexcept {
         return config_.terrain.meshCellSize;
@@ -150,12 +231,24 @@ public:
     /// True if world (wx, wz) lies inside a deterministic spline river channel.
     [[nodiscard]] bool isInRiverChannel(f32 wx, f32 wz) const noexcept;
 
-    /// Steps the active-chunk 2D shallow-water trench-flow simulation (~12 Hz).
+    /// Bilinear query of live water depth, surface height, moisture, discharge, and velocity.
+    [[nodiscard]] WaterFlowSample sampleWaterFlow(f32 wx, f32 wz) const noexcept;
+
+    /// 3D-aware water query: checks subsurface cave/tunnel water at `wy` first,
+    /// then falls back to surface water (prevents drowning on dry ground above a flooded tunnel).
+    [[nodiscard]] WaterFlowSample sampleWaterFlowAt(f32 wx, f32 wy, f32 wz) const noexcept;
+
+    /// True if column lies inside the live 9x9 dynamic water window from the last tick.
+    [[nodiscard]] bool isColumnInActiveWaterWindow(ColumnCoord col) const noexcept;
+
+    /// Steps the active-chunk 2D shallow-water trench-flow & rain simulation (20 Hz).
     void stepDynamicWater(
         f32 dt,
         entt::registry& registry,
         const Renderer& renderer,
-        const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& buildPieces);
+        const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& buildPieces,
+        const WeatherState* weather = nullptr,
+        const glm::vec3* focusWorldPos = nullptr);
     void notifyWaterBarrierChanged() noexcept;
     [[nodiscard]] bool spawnWaterSpring(f32 wx, f32 wz, std::optional<f32> sourceY = std::nullopt) noexcept;
     [[nodiscard]] std::optional<glm::ivec2> findWaterSpringNear(f32 wx, f32 wz, f32 radius) const noexcept;
@@ -182,6 +275,12 @@ private:
 
     struct HeightmapSlot {
         std::shared_ptr<HeightmapChunk> data;
+        entt::entity entity{entt::null};
+        bool meshDirty = false;
+    };
+
+    struct MineDualSlot {
+        std::unique_ptr<MineDualHeightmapChunk> data;
         entt::entity entity{entt::null};
         bool meshDirty = false;
     };
@@ -222,6 +321,10 @@ private:
         const glm::vec3& cameraForward,
         entt::registry& registry,
         const Renderer& renderer);
+    void updateDualHeightmapMine(
+        ChunkCoord center,
+        entt::registry& registry,
+        const Renderer& renderer);
     void remeshHeightmapSlot(
         ColumnCoord colCoord,
         HeightmapSlot& slot,
@@ -242,8 +345,16 @@ private:
     std::unordered_map<ColumnCoord, std::shared_ptr<const ColumnMeta>, ColumnCoordHash> columns_;
     std::unordered_set<ColumnCoord, ColumnCoordHash> columnsInFlight_;
     std::unordered_map<ColumnCoord, HeightmapSlot, ColumnCoordHash> heightmapSlots_;
+    std::unordered_map<ColumnCoord, CarveVolume, ColumnCoordHash> carveVolumes_; // Persists across unload/reload
+    CaveWaterSystem caveWater_;
+    std::unordered_map<ColumnCoord, MineDualSlot, ColumnCoordHash> mineDualSlots_;
+    std::unordered_map<u64, DualHeightCell> mineCellEdits_;
     std::unordered_map<RegionCoord, RiverRegionSlot, RegionCoordHash> riverRegions_;
     std::unordered_set<ColumnCoord, ColumnCoordHash> activeWaterCols_;
+    i32 lastWaterMinCx_ = 0;
+    i32 lastWaterMaxCx_ = -1;
+    i32 lastWaterMinCz_ = 0;
+    i32 lastWaterMaxCz_ = -1;
     f32 waterSimAccum_ = 0.0f;
     std::unordered_map<u64, f32> heightDeltas_;
     std::unordered_map<u64, f32> dirtWeights_;

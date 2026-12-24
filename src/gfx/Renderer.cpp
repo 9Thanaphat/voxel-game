@@ -110,8 +110,8 @@ struct FoliageMeshData {
         {-0.82f, 1.0f,  0.82f},
     }};
 
-    mesh.vertices.reserve(20U);
-    mesh.indices.reserve(30U);
+    mesh.vertices.reserve(24U);
+    mesh.indices.reserve(36U);
 
     auto appendFace = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& c, const glm::vec3& d, const glm::vec3& n) {
         const u32 base = static_cast<u32>(mesh.vertices.size());
@@ -132,6 +132,7 @@ struct FoliageMeshData {
     appendFace(kBot[3], kBot[2], kTop[2], kTop[3], { 0.0f, 0.0f,  1.0f}); // +Z
     appendFace(kBot[0], kBot[3], kTop[3], kTop[0], {-1.0f, 0.0f,  0.0f}); // -X
     appendFace(kTop[0], kTop[3], kTop[2], kTop[1], { 0.0f, 1.0f,  0.0f}); // +Y cap
+    appendFace(kBot[0], kBot[1], kBot[2], kBot[3], { 0.0f, -1.0f, 0.0f}); // -Y solid bottom cap (never hollow!)
     return mesh;
 }
 
@@ -262,7 +263,7 @@ void appendTextString(
     f32 scale,
     std::string_view text,
     const glm::vec4& color) {
-    const f32 unit = scale * (static_cast<f32>(kFontGlyphSize) / static_cast<f32>(kUiFontRasterHeight));
+    const f32 unit = scale * (kUiFontLogicalSize / static_cast<f32>(kUiFontRasterHeight));
     const glm::vec4 shadowColor{0.0f, 0.0f, 0.0f, color.a * 0.75f};
     auto appendGlyph = [&](const UiGlyph& glyph, f32 left, f32 top, const glm::vec4& tint) {
         if (glyph.width <= 0 || glyph.height <= 0 || verts.size() + 6 > kMaxTextVerts) return;
@@ -314,6 +315,10 @@ void appendTextString(
         case BlockId::MineShaft:  return {0.95f, 0.72f, 0.25f};
         case BlockId::OreCopper:  return {0.76f, 0.44f, 0.24f};
         case BlockId::OreIron:    return {0.78f, 0.72f, 0.66f};
+        case BlockId::OreCoal:    return {0.18f, 0.19f, 0.22f};
+        case BlockId::OreTin:     return {0.64f, 0.67f, 0.70f};
+        case BlockId::OreSilver:  return {0.83f, 0.88f, 0.94f};
+        case BlockId::OreGold:    return {0.94f, 0.78f, 0.26f};
         case BlockId::Air:        return {0.0f, 0.0f, 0.0f};
     }
     return {1.0f, 0.0f, 1.0f};
@@ -531,27 +536,39 @@ void appendToolProfile(std::vector<EntityVertex>& out, std::vector<glm::vec2> po
 [[nodiscard]] glm::vec3 buildPieceColor(BuildPieceType type, BuildMaterial material = BuildMaterial::Wood) noexcept {
     if (material == BuildMaterial::Stone) {
         switch (type) {
-            case BuildPieceType::Floor: return {0.57f, 0.58f, 0.60f};
-            case BuildPieceType::Wall:  return {0.49f, 0.51f, 0.54f};
-            case BuildPieceType::Ramp:  return {0.54f, 0.55f, 0.58f};
-            case BuildPieceType::Roof:  return {0.44f, 0.46f, 0.49f};
+            case BuildPieceType::Floor:      return {0.57f, 0.58f, 0.60f};
+            case BuildPieceType::Wall:       return {0.49f, 0.51f, 0.54f};
+            case BuildPieceType::Ramp:       return {0.54f, 0.55f, 0.58f};
+            case BuildPieceType::Roof:       return {0.44f, 0.46f, 0.49f};
+            case BuildPieceType::Pillar:     return {0.46f, 0.47f, 0.50f};
+            case BuildPieceType::DoorWall:   return {0.52f, 0.53f, 0.56f};
+            case BuildPieceType::WindowWall: return {0.50f, 0.52f, 0.55f};
+            case BuildPieceType::Beam:       return {0.46f, 0.47f, 0.50f};
         }
         return {0.52f, 0.53f, 0.56f};
     }
     if (material == BuildMaterial::Dirt) {
         switch (type) {
-            case BuildPieceType::Floor: return {0.48f, 0.34f, 0.21f};
-            case BuildPieceType::Wall:  return {0.42f, 0.29f, 0.18f};
-            case BuildPieceType::Ramp:  return {0.52f, 0.37f, 0.23f};
-            case BuildPieceType::Roof:  return {0.38f, 0.26f, 0.16f};
+            case BuildPieceType::Floor:      return {0.48f, 0.34f, 0.21f};
+            case BuildPieceType::Wall:       return {0.42f, 0.29f, 0.18f};
+            case BuildPieceType::Ramp:       return {0.52f, 0.37f, 0.23f};
+            case BuildPieceType::Roof:       return {0.38f, 0.26f, 0.16f};
+            case BuildPieceType::Pillar:     return {0.36f, 0.25f, 0.15f};
+            case BuildPieceType::DoorWall:   return {0.44f, 0.31f, 0.19f};
+            case BuildPieceType::WindowWall: return {0.43f, 0.30f, 0.18f};
+            case BuildPieceType::Beam:       return {0.36f, 0.25f, 0.15f};
         }
         return {0.45f, 0.32f, 0.20f};
     }
     switch (type) {
-        case BuildPieceType::Floor: return {0.66f, 0.46f, 0.27f};
-        case BuildPieceType::Wall:  return {0.58f, 0.39f, 0.22f};
-        case BuildPieceType::Ramp:  return {0.72f, 0.51f, 0.30f};
-        case BuildPieceType::Roof:  return {0.50f, 0.32f, 0.19f};
+        case BuildPieceType::Floor:      return {0.66f, 0.46f, 0.27f};
+        case BuildPieceType::Wall:       return {0.58f, 0.39f, 0.22f};
+        case BuildPieceType::Ramp:       return {0.72f, 0.51f, 0.30f};
+        case BuildPieceType::Roof:       return {0.50f, 0.32f, 0.19f};
+        case BuildPieceType::Pillar:     return {0.46f, 0.30f, 0.16f};
+        case BuildPieceType::DoorWall:   return {0.60f, 0.41f, 0.23f};
+        case BuildPieceType::WindowWall: return {0.59f, 0.40f, 0.23f};
+        case BuildPieceType::Beam:       return {0.46f, 0.30f, 0.16f};
     }
     return {0.62f, 0.43f, 0.25f};
 }
@@ -717,6 +734,10 @@ void Renderer::uploadTerrainSubMesh(
     glVertexArrayAttribFormat(out.vao.id(), 4, 2, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(TerrainVertex, flowVel)));
     glVertexArrayAttribBinding(out.vao.id(), 4, 0);
 
+    glEnableVertexArrayAttrib(out.vao.id(), 5);
+    glVertexArrayAttribFormat(out.vao.id(), 5, 2, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(TerrainVertex, climate)));
+    glVertexArrayAttribBinding(out.vao.id(), 5, 0);
+
     out.indexCount = static_cast<u32>(indices.size());
 }
 
@@ -847,6 +868,10 @@ Renderer::Renderer(
     locEntityColor_ = glGetUniformLocation(entityProgram_.id(), "u_Color");
     locUsePlayerSkin_=glGetUniformLocation(entityProgram_.id(),"u_UsePlayerSkin");
     locSkinNode_=glGetUniformLocation(entityProgram_.id(),"u_SkinNode");
+    locEntitySurfacePattern_=glGetUniformLocation(entityProgram_.id(),"u_SurfacePattern");
+    if (locEntitySurfacePattern_ >= 0) {
+        glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 0);
+    }
     glProgramUniform1i(entityProgram_.id(),glGetUniformLocation(entityProgram_.id(),"u_PlayerSkin"),3);
     playerSkinTexture_=gl::createTexture(GL_TEXTURE_2D);
     glTextureStorage2D(playerSkinTexture_.id(),1,GL_RGBA8,kSkinWidth,kSkinHeight);
@@ -934,6 +959,11 @@ Renderer::Renderer(
     locTerrainLightSpace_ = glGetUniformLocation(terrainProgram_.id(), "u_LightSpace");
     locTerrainShadowsEnabled_ = glGetUniformLocation(terrainProgram_.id(), "u_ShadowsEnabled");
     locTerrainLowPolyAmount_ = glGetUniformLocation(terrainProgram_.id(), "u_LowPolyAmount");
+    locTerrainMoistureDebug_ = glGetUniformLocation(terrainProgram_.id(), "u_MoistureDebug");
+    locTerrainIsMinePass_ = glGetUniformLocation(terrainProgram_.id(), "u_IsMinePass");
+    locTerrainPointLightCount_ = glGetUniformLocation(terrainProgram_.id(), "u_PointLightCount");
+    locTerrainPointLights_ = glGetUniformLocation(terrainProgram_.id(), "u_PointLights");
+    locTerrainPointLightColors_ = glGetUniformLocation(terrainProgram_.id(), "u_PointLightColors");
     const GLint locTerrainShadowMap = glGetUniformLocation(terrainProgram_.id(), "u_ShadowMap");
     if (locTerrainShadowMap >= 0) {
         glProgramUniform1i(terrainProgram_.id(), locTerrainShadowMap, 1);
@@ -1033,7 +1063,7 @@ Renderer::Renderer(
             0,
             static_cast<GLsizei>(sizeof(BranchInstanceData)));
         glVertexArrayBindingDivisor(out.vao.id(), 1, 1);
-        for (GLuint col = 0U; col < 4U; ++col) {
+        for (GLuint col = 0U; col < 6U; ++col) {
             glEnableVertexArrayAttrib(out.vao.id(), 3U + col);
             glVertexArrayAttribFormat(
                 out.vao.id(),
@@ -1217,6 +1247,32 @@ Renderer::Renderer(
         uploadEntityVertList(
             buildMeshes_[3].vao, buildMeshes_[3].vbo, buildMeshes_[3].vertexCount,
             buildSlopedPieceVerts(half, kBuildWallHeight * 0.5f, kBuildThickness));
+        uploadEntityVertList(
+            buildMeshes_[4].vao, buildMeshes_[4].vbo, buildMeshes_[4].vertexCount,
+            buildBoxPieceVerts(-0.1875f, 0.1875f, 0.0f, kBuildWallHeight, -0.1875f, 0.1875f));
+        // DoorWall (index 5) & WindowWall (index 6) cutout ghost meshes matching voxel cutouts
+        {
+            auto appendBox = [](std::vector<EntityVertex>& out, f32 x0, f32 x1, f32 y0, f32 y1, f32 z0, f32 z1) {
+                const auto v = buildBoxPieceVerts(x0, x1, y0, y1, z0, z1);
+                out.insert(out.end(), v.begin(), v.end());
+            };
+            std::vector<EntityVertex> doorVerts;
+            appendBox(doorVerts, -half, -0.75f, 0.0f, kBuildWallHeight, -halfThick, halfThick);
+            appendBox(doorVerts,  0.75f, half,  0.0f, kBuildWallHeight, -halfThick, halfThick);
+            appendBox(doorVerts, -0.75f, 0.75f, 2.25f, kBuildWallHeight, -halfThick, halfThick);
+            uploadEntityVertList(buildMeshes_[5].vao, buildMeshes_[5].vbo, buildMeshes_[5].vertexCount, doorVerts);
+
+            std::vector<EntityVertex> winVerts;
+            appendBox(winVerts, -half, -0.875f, 0.0f, kBuildWallHeight, -halfThick, halfThick);
+            appendBox(winVerts,  0.875f, half,  0.0f, kBuildWallHeight, -halfThick, halfThick);
+            appendBox(winVerts, -0.875f, 0.875f, 0.0f, 1.125f, -halfThick, halfThick);
+            appendBox(winVerts, -0.875f, 0.875f, 2.25f, kBuildWallHeight, -halfThick, halfThick);
+            uploadEntityVertList(buildMeshes_[6].vao, buildMeshes_[6].vbo, buildMeshes_[6].vertexCount, winVerts);
+        }
+        // Beam (index 7): horizontal log/timber beam spanning [-half, +half] along X
+        uploadEntityVertList(
+            buildMeshes_[7].vao, buildMeshes_[7].vbo, buildMeshes_[7].vertexCount,
+            buildBoxPieceVerts(-half, half, -0.1875f, 0.1875f, -0.1875f, 0.1875f));
     }
 
     // Soft-brush ground ring (32 segments flat ribbon around origin, radius = 1.0)
@@ -1364,6 +1420,67 @@ RiverGpuMesh Renderer::uploadRiverMesh(const RiverRibbonMeshData& meshData) cons
     return gpu;
 }
 
+SlicedMeshGpu Renderer::uploadSlicedMesh(const SliceMesh& meshData) const {
+    SlicedMeshGpu gpu{};
+    if (meshData.empty()) {
+        return gpu;
+    }
+
+    auto uploadGroup = [](const std::vector<SliceVertex>& srcVerts,
+                          const std::vector<u32>& srcIdx,
+                          u8 targetMat,
+                          GpuSubMesh& out) {
+        std::vector<BuildPieceVertex> verts;
+        std::vector<u32> idx;
+        for (std::size_t i = 0; i + 2 < srcIdx.size(); i += 3) {
+            const SliceVertex& v0 = srcVerts[srcIdx[i + 0]];
+            const SliceVertex& v1 = srcVerts[srcIdx[i + 1]];
+            const SliceVertex& v2 = srcVerts[srcIdx[i + 2]];
+            if (v0.materialId != targetMat) {
+                continue;
+            }
+            const u32 base = static_cast<u32>(verts.size());
+            verts.push_back(BuildPieceVertex{v0.pos, v0.normal});
+            verts.push_back(BuildPieceVertex{v1.pos, v1.normal});
+            verts.push_back(BuildPieceVertex{v2.pos, v2.normal});
+            idx.push_back(base + 0U);
+            idx.push_back(base + 1U);
+            idx.push_back(base + 2U);
+        }
+        if (idx.empty()) {
+            return;
+        }
+        out.vao = gl::createVertexArray();
+        out.vbo = gl::createBuffer();
+        out.ebo = gl::createBuffer();
+        glNamedBufferStorage(
+            out.vbo.id(),
+            static_cast<GLsizeiptr>(verts.size() * sizeof(BuildPieceVertex)),
+            verts.data(),
+            GL_NONE);
+        glNamedBufferStorage(
+            out.ebo.id(),
+            static_cast<GLsizeiptr>(idx.size() * sizeof(u32)),
+            idx.data(),
+            GL_NONE);
+        glVertexArrayVertexBuffer(
+            out.vao.id(), 0, out.vbo.id(), 0, static_cast<GLsizei>(sizeof(BuildPieceVertex)));
+        glVertexArrayElementBuffer(out.vao.id(), out.ebo.id());
+        glEnableVertexArrayAttrib(out.vao.id(), 0);
+        glVertexArrayAttribFormat(out.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, 0);
+        glVertexArrayAttribBinding(out.vao.id(), 0, 0);
+        glEnableVertexArrayAttrib(out.vao.id(), 1);
+        glVertexArrayAttribFormat(
+            out.vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(BuildPieceVertex, normal)));
+        glVertexArrayAttribBinding(out.vao.id(), 1, 0);
+        out.indexCount = static_cast<u32>(idx.size());
+    };
+
+    uploadGroup(meshData.vertices, meshData.indices, 0U, gpu.outer);
+    uploadGroup(meshData.vertices, meshData.indices, 1U, gpu.cap);
+    return gpu;
+}
+
 BuildPieceGpuMesh Renderer::uploadBuildPieceMesh(const BuildPieceMeshData& meshData) const {
     BuildPieceGpuMesh gpu;
     if (meshData.empty()) {
@@ -1444,7 +1561,10 @@ RenderStats Renderer::renderFrame(
     std::optional<u32> targetedCrateId,
     const char* clockText,
     const BuildWheelUi* buildWheelUi,
-    const SpringSettingsUi* springSettingsUi) const {
+    const SpringSettingsUi* springSettingsUi,
+    const std::vector<WaterwheelState>* waterwheels,
+    const WaterwheelUi* waterwheelUi,
+    std::optional<WaterwheelState> waterwheelGhost) const {
     const i32 safeWidth = std::max(viewportWidth, 1);
     const i32 safeHeight = std::max(viewportHeight, 1);
 
@@ -1536,10 +1656,16 @@ RenderStats Renderer::renderFrame(
 
         const glm::vec3 toTree = tree.basePos - camTransform.position;
         const f32 distSq = glm::dot(toTree, toTree);
-        const bool inShadowRange = (distSq < 95.0f * 95.0f);
+        constexpr f32 kMaxTreeDist = 175.0f;
+        if (distSq > kMaxTreeDist * kMaxTreeDist) {
+            continue;
+        }
+        const bool inShadowRange = (distSq < 52.0f * 52.0f);
         if (!inShadowRange && !frustum.intersectsAabb(aabbMin, aabbMax)) {
             continue;
         }
+        const bool midLod = (distSq > 55.0f * 55.0f);
+        const bool farLod = (distSq > 95.0f * 95.0f);
 
         const LightChannels lc = unpackLight(tree.light);
         const glm::vec4 lightVec{
@@ -1548,16 +1674,52 @@ RenderStats Renderer::renderFrame(
             lightLevelToFloat(lc.b),
             lightLevelToFloat(lc.sky),
         };
-        const bool pine = (tree.species == TreeSpecies::Pine);
-        const f32 speciesLayer = pine ? 1.0f : 0.0f;
+        const TreePalette pal = treePaletteFor(tree.species, static_cast<u32>(tree.treeSeed));
+        const f32 speciesLayer = pal.foliageLayer;
 
-        for (const TreeBranchSegment& branch : skeleton.branches) {
-            const glm::vec3 start = glm::vec3(model * glm::vec4(branch.start, 1.0f));
-            const glm::vec3 end = glm::vec3(model * glm::vec4(branch.end, 1.0f));
-            glm::vec3 bark{0.40f, 0.27f, 0.16f};
-            if (pine) {
-                bark = glm::vec3{0.32f, 0.22f, 0.14f};
+        auto notchToVec4 = [&](const TreeEntity::ChopNotchSlot& slot) -> glm::vec4 {
+            if (!slot.active || slot.hits <= 0) {
+                return glm::vec4{0.0f};
             }
+            const f32 prog = std::clamp(
+                static_cast<f32>(slot.hits) / static_cast<f32>(std::max(1, tree.maxHp)),
+                0.18f,
+                0.96f);
+            return glm::vec4{slot.dirXZ.x, tree.basePos.y + slot.heightLocal, slot.dirXZ.y, prog};
+        };
+        glm::vec4 trunkChop1 = notchToVec4(tree.chopNotches[0]);
+        glm::vec4 trunkChop2 = notchToVec4(tree.chopNotches[1]);
+        if (trunkChop1.w <= 0.0f && trunkChop2.w <= 0.0f && tree.hasChopNotch && tree.hp < tree.maxHp) {
+            trunkChop1 = glm::vec4{
+                tree.chopDirXZ.x,
+                tree.basePos.y + tree.chopHeightLocal,
+                tree.chopDirXZ.y,
+                std::clamp(1.0f - static_cast<f32>(tree.hp) / static_cast<f32>(std::max(1, tree.maxHp)), 0.18f, 0.96f),
+            };
+        }
+        const bool skipBaseTrunk = tree.hasSlicedTrunk && !tree.slicedTrunkMesh.empty();
+        bool skippedFirstTrunk = false;
+        f32 firstTrunkEndY = 0.0f;
+        for (const TreeBranchSegment& branch : skeleton.branches) {
+            if (skipBaseTrunk && !skippedFirstTrunk && branch.depth == 0U) {
+                skippedFirstTrunk = true;
+                firstTrunkEndY = branch.end.y;
+                continue;
+            }
+            if (farLod && branch.depth >= 1U) {
+                continue;
+            }
+            if (midLod && branch.depth >= 2U) {
+                continue;
+            }
+            glm::vec3 bStart = branch.start;
+            // Prevent the second trunk segment's `jointSink` in tree.vert from poking down into the carved 3D wedge!
+            if (skipBaseTrunk && branch.depth == 0U && bStart.y <= firstTrunkEndY + 0.1f) {
+                bStart.y += branch.radiusStart * 0.46f;
+            }
+            const glm::vec3 start = glm::vec3(model * glm::vec4(bStart, 1.0f));
+            const glm::vec3 end = glm::vec3(model * glm::vec4(branch.end, 1.0f));
+            glm::vec3 bark = pal.barkColor;
             if (branch.depth == 1U) {
                 bark *= 0.92f;
             } else if (branch.depth >= 2U) {
@@ -1568,12 +1730,77 @@ RenderStats Renderer::renderFrame(
                 glm::vec4{end, branch.radiusEnd},
                 glm::vec4{bark, static_cast<f32>(branch.phase) / 15.0f},
                 lightVec,
+                (branch.depth == 0U) ? trunkChop1 : glm::vec4{0.0f},
+                (branch.depth == 0U) ? trunkChop2 : glm::vec4{0.0f},
             });
         }
 
-        const glm::vec3 foliageTint =
-            pine ? glm::vec3{0.78f, 0.94f, 0.88f} : glm::vec3{0.92f, 0.98f, 0.82f};
-        for (const TreeFoliageCluster& cluster : skeleton.foliage) {
+        const glm::vec3 foliageTint = pal.foliageTint;
+        const std::size_t foliageStep = farLod ? 3U : (midLod ? 2U : 1U);
+        const f32 foliageScale = farLod ? 1.48f : (midLod ? 1.24f : 1.0f);
+        for (std::size_t ci = 0; ci < skeleton.foliage.size(); ci += foliageStep) {
+            const TreeFoliageCluster& cluster = skeleton.foliage[ci];
+            const glm::vec3 center = glm::vec3(model * glm::vec4(cluster.center, 1.0f));
+            const glm::vec3 crown = glm::vec3(model * glm::vec4(cluster.crownCenter, 1.0f));
+            foliageInstances_.push_back(FoliageInstanceData{
+                glm::vec4{center, cluster.radius * foliageScale},
+                glm::vec4{crown, cluster.rotationRad},
+                glm::vec4{foliageTint, cluster.shade},
+                lightVec,
+                glm::vec4{
+                    static_cast<f32>(cluster.phase) / 15.0f,
+                    speciesLayer,
+                    static_cast<f32>(cluster.variant),
+                    tree.growth,
+                },
+            });
+        }
+    }
+
+    // Also render branches & foliage canopy attached to freshly felled ragdoll trees until first split
+    const auto felledCanopyView = registry.view<const FelledLogEntity>();
+    for (const auto [entity, fle] : felledCanopyView.each()) {
+        if (!fle.hasCanopy || (fle.canopySkeleton.branches.empty() && fle.canopySkeleton.foliage.empty())) {
+            continue;
+        }
+        const FelledLog& log = fle.log;
+        if (glm::length(log.posB - log.posA) < 0.05f) continue;
+
+        glm::mat4 model = log.baseWorldMatrix();
+        if (log.shakeTimer > 0.0f) {
+            const glm::vec3 shakeRight = log.orientation * glm::vec3{1.0f, 0.0f, 0.0f};
+            const glm::vec3 shakeOffset = shakeRight * (std::sin(log.shakeTimer * 48.0f) * 0.05f * (log.shakeTimer / 0.18f));
+            model[3] += glm::vec4{shakeOffset, 0.0f};
+        }
+        model = glm::rotate(model, fle.canopyYawRad, glm::vec3{0.0f, 1.0f, 0.0f});
+
+        const LightChannels lc = unpackLight(fle.light);
+        const glm::vec4 lightVec{
+            lightLevelToFloat(lc.r),
+            lightLevelToFloat(lc.g),
+            lightLevelToFloat(lc.b),
+            lightLevelToFloat(lc.sky),
+        };
+        const TreePalette pal = treePaletteFor(log.species, log.treeSeed);
+        const f32 speciesLayer = pal.foliageLayer;
+
+        for (const TreeBranchSegment& branch : fle.canopySkeleton.branches) {
+            const glm::vec3 start = glm::vec3(model * glm::vec4(branch.start, 1.0f));
+            const glm::vec3 end = glm::vec3(model * glm::vec4(branch.end, 1.0f));
+            glm::vec3 bark = pal.barkColor;
+            if (branch.depth == 1U) bark *= 0.92f;
+            else if (branch.depth >= 2U) bark *= 0.82f;
+            if (log.highlighted) bark = bark * 1.38f + glm::vec3{0.08f};
+            branchInstances_.push_back(BranchInstanceData{
+                glm::vec4{start, branch.radiusStart},
+                glm::vec4{end, branch.radiusEnd},
+                glm::vec4{bark, static_cast<f32>(branch.phase) / 15.0f},
+                lightVec,
+            });
+        }
+
+        const glm::vec3 foliageTint = pal.foliageTint;
+        for (const TreeFoliageCluster& cluster : fle.canopySkeleton.foliage) {
             const glm::vec3 center = glm::vec3(model * glm::vec4(cluster.center, 1.0f));
             const glm::vec3 crown = glm::vec3(model * glm::vec4(cluster.crownCenter, 1.0f));
             foliageInstances_.push_back(FoliageInstanceData{
@@ -1585,7 +1812,7 @@ RenderStats Renderer::renderFrame(
                     static_cast<f32>(cluster.phase) / 15.0f,
                     speciesLayer,
                     static_cast<f32>(cluster.variant),
-                    tree.growth,
+                    fle.canopyGrowth,
                 },
             });
         }
@@ -1613,6 +1840,26 @@ RenderStats Renderer::renderFrame(
             instances.data());
         return count;
     };
+    // Push leftover stumps straight into branchInstances_ ONLY when not using a sliced diagonal mesh!
+    for (const auto [entity, stump] : registry.view<const TreeStumpEntity>().each()) {
+        if (stump.hasSlicedMesh && !stump.slicedMesh.empty()) {
+            continue;
+        }
+        const glm::vec3 barkCol = treePaletteFor(stump.species, stump.treeSeed).barkColor;
+        const LightChannels lc = unpackLight(stump.light);
+        const glm::vec4 lightVec{
+            lightLevelToFloat(lc.r), lightLevelToFloat(lc.g),
+            lightLevelToFloat(lc.b), lightLevelToFloat(lc.sky),
+        };
+        branchInstances_.push_back(BranchInstanceData{
+            glm::vec4{stump.basePos, stump.radius * 1.12f},
+            glm::vec4{stump.basePos + glm::vec3{0.0f, stump.height, 0.0f}, stump.radius},
+            glm::vec4{barkCol, 0.0f},
+            lightVec,
+            glm::vec4{0.0f},
+        });
+    }
+
     const u32 branchCount = uploadTreeInstances(branchMesh_, branchInstances_);
     const u32 foliageCount = uploadTreeInstances(foliageMesh_, foliageInstances_);
 
@@ -1623,7 +1870,7 @@ RenderStats Renderer::renderFrame(
     const auto terrainView = registry.view<const TerrainChunkTag, const TerrainChunkGpuMesh>();
 
     if (shadowsEnabled) {
-        constexpr f32 kShadowHalfExtent = 78.0f;
+        constexpr f32 kShadowHalfExtent = 56.0f;
         const glm::vec3 sunDir = glm::normalize(daylight.sunDir);
         const glm::vec3 upHint = (std::abs(sunDir.y) > 0.95f)
             ? glm::vec3{0.0f, 0.0f, 1.0f}
@@ -1815,6 +2062,63 @@ RenderStats Renderer::renderFrame(
         glProgramUniform1i(terrainProgram_.id(), locTerrainIsWaterPass_, 0);
         glProgramUniform1f(terrainProgram_.id(), locTerrainLowPolyAmount_,
             worldGenUi != nullptr ? worldGenUi->draft().lowPolyAmount : 0.0f);
+        glProgramUniform1i(terrainProgram_.id(), locTerrainMoistureDebug_, daylight.moistureDebug ? 1 : 0);
+        if (locTerrainIsMinePass_ >= 0) {
+            glProgramUniform1i(terrainProgram_.id(), locTerrainIsMinePass_, daylight.isMineLayer ? 1 : 0);
+        }
+        if (daylight.isMineLayer && locTerrainPointLightCount_ >= 0 &&
+            locTerrainPointLights_ >= 0 && locTerrainPointLightColors_ >= 0) {
+            std::array<glm::vec4, 32> ptLights{};
+            std::array<glm::vec3, 32> ptColors{};
+            int ptCount = 0;
+            // Light 0: Player personal cavern lantern
+            ptLights[static_cast<std::size_t>(ptCount)] =
+                glm::vec4{camTransform.position + glm::vec3{0.0f, -0.22f, 0.0f}, 16.5f};
+            ptColors[static_cast<std::size_t>(ptCount)] = glm::vec3{1.00f, 0.86f, 0.68f};
+            ++ptCount;
+
+            // Mine Shaft Exit Pillars (cool-gold beacon glow so exits are easy to spot)
+            if (daylight.mineShafts != nullptr) {
+                for (const glm::vec3& sp : *daylight.mineShafts) {
+                    if (ptCount >= 32) break;
+                    const glm::vec3 lp = sp + glm::vec3{0.0f, 1.85f, 0.0f};
+                    if (glm::length(lp - camTransform.position) > 65.0f) continue;
+                    ptLights[static_cast<std::size_t>(ptCount)] = glm::vec4{lp, 14.5f};
+                    ptColors[static_cast<std::size_t>(ptCount)] = glm::vec3{0.58f, 0.90f, 1.00f};
+                    ++ptCount;
+                }
+            }
+
+            // Placed Torches (sorted by distance, warm flickering firelight)
+            if (daylight.mineTorches != nullptr && !daylight.mineTorches->empty()) {
+                std::vector<std::pair<f32, glm::vec3>> sortedTorches;
+                sortedTorches.reserve(daylight.mineTorches->size());
+                for (const glm::vec3& tp : *daylight.mineTorches) {
+                    const glm::vec3 d = tp - camTransform.position;
+                    const f32 distSq = glm::dot(d, d);
+                    if (distSq <= 75.0f * 75.0f) {
+                        sortedTorches.emplace_back(distSq, tp);
+                    }
+                }
+                std::sort(sortedTorches.begin(), sortedTorches.end(),
+                    [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+                for (std::size_t ti = 0; ti < sortedTorches.size() && ptCount < 32; ++ti) {
+                    const glm::vec3& tp = sortedTorches[ti].second;
+                    const f32 flicker = 0.92f + 0.08f * std::sin(static_cast<f32>(nowSec) * 9.5f + tp.x * 3.1f + tp.z * 2.7f);
+                    ptLights[static_cast<std::size_t>(ptCount)] =
+                        glm::vec4{tp + glm::vec3{0.0f, 1.05f, 0.0f}, 17.0f * flicker};
+                    ptColors[static_cast<std::size_t>(ptCount)] =
+                        glm::vec3{1.00f, 0.64f, 0.26f} * (1.15f * flicker);
+                    ++ptCount;
+                }
+            }
+
+            glProgramUniform1i(terrainProgram_.id(), locTerrainPointLightCount_, ptCount);
+            glProgramUniform4fv(terrainProgram_.id(), locTerrainPointLights_, ptCount, glm::value_ptr(ptLights[0]));
+            glProgramUniform3fv(terrainProgram_.id(), locTerrainPointLightColors_, ptCount, glm::value_ptr(ptColors[0]));
+        } else if (locTerrainPointLightCount_ >= 0) {
+            glProgramUniform1i(terrainProgram_.id(), locTerrainPointLightCount_, 0);
+        }
         glProgramUniformMatrix4fv(
             terrainProgram_.id(), locTerrainLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
         glProgramUniform1i(terrainProgram_.id(), locTerrainShadowsEnabled_, shadowsEnabled ? 1 : 0);
@@ -1985,8 +2289,14 @@ RenderStats Renderer::renderFrame(
             const glm::vec3 forward = camTransform.forwardXZ();
             glm::mat4 root = glm::translate(glm::mat4{1.0f}, playerController->body.position);
             root = glm::rotate(root, std::atan2(forward.x, forward.z), glm::vec3{0, 1, 0});
-            const auto pose=playerAnimationPose(animations_, playerController->walkPhase, playerController->walkBlend,
-                playerController->actionPhase, playerController->actionBlend, static_cast<f32>(nowSec), camTransform.pitchDeg);
+            auto pose=playerAnimationPose(animations_, playerController->walkPhase, playerController->walkBlend,
+                playerController->actionPhase, playerController->actionBlend, static_cast<f32>(nowSec), camTransform.pitchDeg,
+                playerController->holdStyle, &playerController->swing);
+            if (playerController->carriedLogCount > 0) {
+                // Raise left arm up onto the shoulder to support carried logs (The Forest stance!)
+                pose[5].rotation = {-58.0f, -12.0f, -18.0f};
+                pose[6].rotation = {-72.0f, 0.0f, 0.0f};
+            }
             const auto rig=evaluateRig(AnimationTarget::PlayerIdle,pose);
             const auto& nodes=animationRig(AnimationTarget::PlayerIdle);
             for (std::size_t i=0;i<nodes.size();++i) {
@@ -2007,12 +2317,13 @@ RenderStats Renderer::renderFrame(
                 stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
             }
             const ToolType held = toolForHotbarSlot(playerController->hotbarIndex);
-            if (held >= ToolType::Axe && held <= ToolType::Chisel) {
+            if (playerController->carriedLogCount == 0 && held >= ToolType::Axe && held <= ToolType::Chisel) {
                 glm::mat4 grip = root * toolGrip(rig);
                 const auto profile = assetCatalog_ ? assetCatalog_->profileFor(held) :
                     static_cast<AssetProfile>(static_cast<u8>(held));
                 const auto target = profileTarget(profile);
-                if (target != AnimationTarget::Count && animations_ && animations_->get(target)) {
+                if (playerController->holdStyle == HoldStyle::Empty &&
+                target != AnimationTarget::Count && animations_ && animations_->get(target)) {
                     const auto& clip = *animations_->get(target);
                     const f32 f = playerController->actionBlend > .01f ?
                         playerController->actionPhase/6.2831853f*static_cast<f32>(clip.frames) : 0;
@@ -2039,13 +2350,42 @@ RenderStats Renderer::renderFrame(
                 }
                 glBindVertexArray(cubeVao_.id());
             }
+            // Third-person carried log seated snugly on the shoulder with flush pixelated end caps!
+            // Note: kUnitCubeVerts spans Y in [0, 1], so shift by -0.5*len to center on the shoulder.
+            if (playerController->carriedLogCount > 0) {
+                const auto& slot = playerController->carriedLogs[0];
+                const glm::vec3 bark = treePaletteFor(slot.species, slot.treeSeed).barkColor;
+                const glm::vec3 endCol = glm::mix(bark, glm::vec3{0.82f, 0.68f, 0.46f}, 0.58f);
+                const f32 rad = 0.375f; // Exact flush match to placed Pillar & Beam cross-section!
+                const f32 len = std::clamp(slot.length * 0.65f, 1.85f, 2.15f);
+                glm::mat4 mBase = glm::translate(root * rig[1], glm::vec3{0.24f, 0.72f, 0.04f});
+                mBase = glm::rotate(mBase, glm::radians(-90.0f), glm::vec3{1.0f, 0.0f, 0.0f});
+                mBase = glm::rotate(mBase, glm::radians(-3.0f), glm::vec3{0.0f, 0.0f, 1.0f});
+                glm::mat4 mLog = glm::scale(glm::translate(mBase, glm::vec3{0.0f, -0.5f * len, 0.0f}), glm::vec3{rad, len, rad});
+                if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 1);
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mLog));
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(bark));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+
+                // Flush pixelated growth-ring end caps on both front (+len/2) & rear (-len/2) ends
+                if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 2);
+                for (const f32 capY : {-0.5f * len - 0.015f, 0.5f * len - 0.015f}) {
+                    glm::mat4 mCap = glm::scale(glm::translate(mBase, glm::vec3{0.0f, capY, 0.0f}), glm::vec3{rad * 0.94f, 0.03f, rad * 0.94f});
+                    glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mCap));
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(endCol));
+                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                    stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+                }
+                if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 0);
+            }
             boundEntityShader = true;
         }
 
-        // ---------------- Pass 1.54: Colony NPC Capsules + Storage Crates (Overworld only) ----------------
+        // ---------------- Pass 1.54: Colony NPC Humanoid Rigs (role-based skins) + Storage Crates ----------------
         if (colony != nullptr && colony->initialized() && (hotbarHud == nullptr || hotbarHud->isHeightmap)) {
             const auto colonistView = registry.view<const ColonistTag, const MobBody>();
-            if (capsuleVertCount_ > 0U) {
+            {
                 glUseProgram(entityProgram_.id());
                 glProgramUniformMatrix4fv(
                     entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
@@ -2062,34 +2402,125 @@ RenderStats Renderer::renderFrame(
                     entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
                 glProgramUniform1i(
                     entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
-                glBindVertexArray(capsuleVao_.id());
+                glBindVertexArray(cubeVao_.id());
+                setSkinNode(-1);
                 boundEntityShader = true;
 
+                const auto& nodes = animationRig(AnimationTarget::PlayerIdle);
+                const auto& details = playerDetails();
                 const glm::vec3 zeroLight{0.0f};
+                glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+                glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+
                 for (const auto [entity, tag, mob] : colonistView.each()) {
                     const NpcRecord* npc = colony->findNpc(tag.npcId);
                     if (!npc) {
                         continue;
                     }
                     const glm::vec3 pos = mob.body.position;
-                    if (!frustum.intersectsAabb(pos - glm::vec3{0.6f, 0.0f, 0.6f}, pos + glm::vec3{0.6f, 2.0f, 0.6f})) {
+                    if (!frustum.intersectsAabb(pos - glm::vec3{0.7f, 0.0f, 0.7f}, pos + glm::vec3{0.7f, 2.2f, 0.7f})) {
                         continue;
                     }
-                    const f32 capHeight = 1.65f;
-                    glm::mat4 model = glm::translate(glm::mat4{1.0f}, pos);
-                    model = glm::scale(model, glm::vec3{1.15f, capHeight, 1.15f});
-                    const glm::vec3 col = npcRoleColor(npc->role);
-                    glProgramUniformMatrix4fv(
-                        entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
-                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
-                    glProgramUniform3fv(
-                        entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
-                    glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
-                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(capsuleVertCount_));
-                    stats.trianglesDrawn += capsuleVertCount_ / 3U;
+
+                    // Deterministic per-NPC randomized skin colors based on role + npcId
+                    u32 h = npc->npcId * 2654435761U ^ (static_cast<u32>(npc->role) * 2246822519U);
+                    auto rand01 = [&h]() noexcept -> f32 {
+                        h = h * 1664525U + 1013904223U;
+                        return static_cast<f32>((h >> 8U) & 0xFFFFU) / 65535.0f;
+                    };
+                    static constexpr std::array<glm::vec3, 4> kSkinTones{{
+                        {0.82f, 0.63f, 0.48f},
+                        {0.72f, 0.50f, 0.35f},
+                        {0.60f, 0.40f, 0.27f},
+                        {0.46f, 0.31f, 0.21f},
+                    }};
+                    static constexpr std::array<glm::vec3, 5> kHairTones{{
+                        {0.14f, 0.10f, 0.08f},
+                        {0.26f, 0.15f, 0.08f},
+                        {0.44f, 0.24f, 0.10f},
+                        {0.62f, 0.50f, 0.30f},
+                        {0.48f, 0.48f, 0.50f},
+                    }};
+                    const glm::vec3 skinCol = kSkinTones[static_cast<std::size_t>(rand01() * 3.99f)];
+                    const glm::vec3 hairCol = kHairTones[static_cast<std::size_t>(rand01() * 4.99f)];
+                    const f32 shadeVar = 0.88f + rand01() * 0.24f;
+                    glm::vec3 shirtCol = npcRoleColor(npc->role) * shadeVar;
+                    glm::vec3 pantsCol{0.22f, 0.22f, 0.25f};
+                    glm::vec3 sleeveCol{0.62f, 0.54f, 0.40f};
+                    glm::vec3 bootCol{0.22f, 0.15f, 0.10f};
+                    switch (npc->role) {
+                        case NpcRole::Lumberjack:
+                            shirtCol = ((npc->npcId & 1U) == 0U)
+                                ? glm::vec3{0.58f, 0.20f, 0.18f} * shadeVar
+                                : glm::vec3{0.22f, 0.38f, 0.24f} * shadeVar;
+                            pantsCol = glm::vec3{0.20f, 0.24f, 0.32f} * shadeVar;
+                            break;
+                        case NpcRole::Miner:
+                            shirtCol = glm::vec3{0.28f, 0.32f, 0.38f} * shadeVar;
+                            pantsCol = glm::vec3{0.18f, 0.19f, 0.22f} * shadeVar;
+                            sleeveCol = glm::vec3{0.52f, 0.50f, 0.46f};
+                            break;
+                        case NpcRole::Farmer:
+                            shirtCol = glm::vec3{0.34f, 0.46f, 0.26f} * shadeVar;
+                            pantsCol = glm::vec3{0.34f, 0.26f, 0.18f} * shadeVar;
+                            sleeveCol = glm::vec3{0.72f, 0.64f, 0.46f};
+                            break;
+                        case NpcRole::Builder:
+                            shirtCol = glm::vec3{0.62f, 0.44f, 0.22f} * shadeVar;
+                            pantsCol = glm::vec3{0.26f, 0.22f, 0.18f} * shadeVar;
+                            break;
+                        case NpcRole::Idle:
+                            shirtCol = glm::vec3{0.40f, 0.44f, 0.48f} * shadeVar;
+                            pantsCol = glm::vec3{0.24f, 0.24f, 0.26f} * shadeVar;
+                            break;
+                    }
+
+                    const f32 speedXZ = std::hypot(mob.body.velocity.x, mob.body.velocity.z);
+                    const f32 walkBlend = std::clamp(speedXZ / 2.2f, 0.0f, 1.0f);
+                    const f32 npcWalkPhase = static_cast<f32>(nowSec) * (2.6f + speedXZ * 2.1f) +
+                                             static_cast<f32>(npc->npcId) * 1.37f;
+                    const f32 yawRad = (speedXZ > 0.15f)
+                        ? std::atan2(mob.body.velocity.x, mob.body.velocity.z)
+                        : (static_cast<f32>(npc->npcId) * 0.9f);
+
+                    glm::mat4 root = glm::translate(glm::mat4{1.0f}, pos);
+                    root = glm::rotate(root, yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
+                    const auto pose = playerAnimationPose(
+                        nullptr, npcWalkPhase, walkBlend, 0.0f, 0.0f,
+                        static_cast<f32>(nowSec), 0.0f, HoldStyle::Empty, nullptr);
+                    const auto rig = evaluateRig(AnimationTarget::PlayerIdle, pose);
+
+                    for (std::size_t i = 0; i < nodes.size(); ++i) {
+                        if (nodes[i].boxSize.x <= 0.0f) continue;
+                        glm::vec3 col = nodes[i].color;
+                        if (i == 1U || i == 5U || i == 7U) col = shirtCol;
+                        else if (i == 2U) col = skinCol;
+                        else if (i == 3U) col = hairCol;
+                        else if (i == 6U || i == 8U) col = sleeveCol;
+                        else if (i == 9U || i == 10U || i == 12U || i == 13U) col = pantsCol;
+                        else if (i == 11U || i == 14U) col = bootCol;
+                        const glm::mat4 m = glm::scale(glm::translate(root * rig[i], nodes[i].boxOffset), nodes[i].boxSize);
+                        glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(m));
+                        glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
+                        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                        stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+                    }
+                    for (const auto& detail : details) {
+                        glm::vec3 dCol = detail.color;
+                        if (detail.node == 2U && detail.color.r < 0.35f) dCol = hairCol;
+                        else if (detail.node == 3U) dCol = hairCol;
+                        else if (detail.node == 6U || detail.node == 8U) {
+                            if (detail.color.r > 0.55f) dCol = skinCol;
+                        }
+                        const glm::mat4 m = playerDetailModel(root * rig[detail.node], detail);
+                        glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(m));
+                        glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(dCol));
+                        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                        stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+                    }
 
                     projectLabel(
-                        pos + glm::vec3{0.0f, capHeight + 0.42f, 0.0f},
+                        pos + glm::vec3{0.0f, 2.08f, 0.0f},
                         36.0f,
                         npc->name + " [" + npcRoleName(npc->role) + "]",
                         npc->statusText,
@@ -2161,12 +2592,8 @@ RenderStats Renderer::renderFrame(
         // ---------------- Pass 1.55: spinning dropped item entities ----------------
         const auto dropView = registry.view<const DroppedItem>();
         for (const auto [entity, drop] : dropView.each()) {
-            const glm::vec3 bobPos = drop.position + glm::vec3{
-                0.0f,
-                0.18f + std::sin(static_cast<f32>(nowSec) * 3.2f + drop.bobPhase) * 0.08f,
-                0.0f,
-            };
-            if (!frustum.intersectsAabb(bobPos - glm::vec3{0.35f}, bobPos + glm::vec3{0.35f})) {
+            const glm::vec3 dropPos = drop.position;
+            if (!frustum.intersectsAabb(dropPos - glm::vec3{0.45f}, dropPos + glm::vec3{0.45f})) {
                 continue;
             }
             if (!boundEntityShader) {
@@ -2189,12 +2616,10 @@ RenderStats Renderer::renderFrame(
                 glBindVertexArray(cubeVao_.id());
                 boundEntityShader = true;
             }
-            glm::mat4 model = glm::translate(glm::mat4{1.0f}, bobPos);
-            model = glm::rotate(
-                model,
-                static_cast<f32>(nowSec) * 1.9f + drop.bobPhase,
-                glm::vec3{0.0f, 1.0f, 0.0f});
-            model = glm::scale(model, glm::vec3{0.32f, 0.32f, 0.56f});
+            glm::mat4 model = glm::translate(glm::mat4{1.0f}, drop.position);
+            model = glm::rotate(model, drop.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
+            model = glm::rotate(model, drop.pitchRad, glm::vec3{1.0f, 0.0f, 0.0f});
+            model = glm::rotate(model, drop.rollRad, glm::vec3{0.0f, 0.0f, 1.0f});
 
             const LightChannels lc = unpackLight(drop.light);
             const glm::vec3 blockLight{
@@ -2205,14 +2630,54 @@ RenderStats Renderer::renderFrame(
             const f32 skyLight = lightLevelToFloat(lc.sky);
             glProgramUniformMatrix4fv(
                 entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
-            const glm::vec3 col = hotbarSwatchColor(drop.block);
-            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
             glProgramUniform3fv(
                 entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(blockLight));
             glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, skyLight);
 
+            if (const auto* shard = registry.try_get<const DroppedShardMesh>(entity);
+                shard != nullptr && !shard->mesh.empty()) {
+                const f32 boost = drop.highlighted ? 1.28f : 1.0f;
+                if (!shard->mesh.outer.empty()) {
+                    const glm::vec3 c = glm::clamp(shard->outerColor * boost, glm::vec3{0.0f}, glm::vec3{1.0f});
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(c));
+                    glBindVertexArray(shard->mesh.outer.vao.id());
+                    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(shard->mesh.outer.indexCount), GL_UNSIGNED_INT, nullptr);
+                    stats.trianglesDrawn += shard->mesh.outer.indexCount / 3U;
+                }
+                if (!shard->mesh.cap.empty()) {
+                    const glm::vec3 c = glm::clamp(shard->innerColor * boost, glm::vec3{0.0f}, glm::vec3{1.0f});
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(c));
+                    glBindVertexArray(shard->mesh.cap.vao.id());
+                    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(shard->mesh.cap.indexCount), GL_UNSIGNED_INT, nullptr);
+                    stats.trianglesDrawn += shard->mesh.cap.indexCount / 3U;
+                }
+                glBindVertexArray(cubeVao_.id());
+                continue;
+            }
+
+            model = glm::scale(model, drop.scale);
+            glProgramUniformMatrix4fv(
+                entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
+            glm::vec3 col = hotbarSwatchColor(drop.block);
+            if (drop.resource == ResourceId::Stick) {
+                col = glm::vec3{0.48f, 0.31f, 0.16f};
+            } else if (drop.resource == ResourceId::Stone) {
+                col = glm::vec3{0.56f, 0.58f, 0.62f};
+            } else if (drop.resource == ResourceId::Flint) {
+                col = glm::vec3{0.20f, 0.22f, 0.26f};
+            } else if (drop.hasSpeciesColor) {
+                col = treePaletteFor(drop.species, drop.treeSeed).barkColor;
+            }
+            if (locEntitySurfacePattern_ >= 0 && drop.hasSpeciesColor) {
+                glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 1);
+            }
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
+
             glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
             stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+            if (locEntitySurfacePattern_ >= 0 && drop.hasSpeciesColor) {
+                glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 0);
+            }
         }
 
         // ---------------- Pass 1.58: Fortnite-style placed build pieces ----------------
@@ -2252,10 +2717,16 @@ RenderStats Renderer::renderFrame(
             model = glm::rotate(model, data.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
 
             const glm::vec3 blockLight{0.0f};
-            const glm::vec3 col = buildPieceColor(data.key.type, data.material);
+            const bool useWoodSpecies = (data.material == BuildMaterial::Wood && data.hasWoodSpecies);
+            const glm::vec3 col = useWoodSpecies
+                ? treePaletteFor(data.woodSpecies, data.woodTreeSeed).barkColor
+                : buildPieceColor(data.key.type, data.material);
             glProgramUniformMatrix4fv(
                 entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
             glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
+            if (locEntitySurfacePattern_ >= 0) {
+                glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, useWoodSpecies ? 1 : 0);
+            }
             glProgramUniform3fv(
                 entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(blockLight));
             glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
@@ -2274,9 +2745,320 @@ RenderStats Renderer::renderFrame(
                 glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mesh.vertexCount));
                 stats.trianglesDrawn += mesh.vertexCount / 3U;
             }
+            if (locEntitySurfacePattern_ >= 0 && useWoodSpecies) {
+                glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 0);
+            }
         }
         if (boundEntityShader) {
             glBindVertexArray(cubeVao_.id());
+        }
+
+        // ---------------- Pass 1.584: physical felled tree trunks & bucked logs ----------------
+        const auto logView = registry.view<const FelledLogEntity>();
+        for (const auto [entity, fle] : logView.each()) {
+            const FelledLog& log = fle.log;
+            const glm::vec3 axis = log.posB - log.posA;
+            const f32 len = glm::length(axis);
+            if (len < 0.05f) continue;
+
+            const glm::vec3 mid = 0.5f * (log.posA + log.posB);
+            const f32 halfExtent = len * 0.5f + log.radius + 0.5f;
+            if (!frustum.intersectsAabb(mid - glm::vec3{halfExtent}, mid + glm::vec3{halfExtent})) {
+                continue;
+            }
+            if (!boundEntityShader) {
+                glUseProgram(entityProgram_.id());
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                glProgramUniform1i(
+                    entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                glBindVertexArray(cubeVao_.id());
+                boundEntityShader = true;
+            }
+            if (locUsePlayerSkin_ >= 0) {
+                glProgramUniform1i(entityProgram_.id(), locUsePlayerSkin_, 0);
+            }
+
+            // Full 6-DOF rigid-body transform (local +Y along trunk axis; free roll/twist preserved!)
+            glm::mat4 basis = log.worldMatrix();
+            if (log.shakeTimer > 0.0f) {
+                const glm::vec3 shakeRight = log.orientation * glm::vec3{1.0f, 0.0f, 0.0f};
+                const f32 s = std::sin(log.shakeTimer * 48.0f) * 0.05f * (log.shakeTimer / 0.18f);
+                basis[3] += glm::vec4{shakeRight * s, 0.0f};
+            }
+
+            const glm::vec3 barkCol = treePaletteFor(log.species, log.treeSeed).barkColor;
+            const glm::vec3 drawBark = log.highlighted ? (barkCol * 1.38f + glm::vec3{0.08f}) : barkCol;
+            // Species-matched inner heartwood derived from the tree's actual bark color (matches tree.frag!)
+            const glm::vec3 heartBase = glm::mix(barkCol, glm::vec3{0.76f, 0.58f, 0.36f}, 0.52f);
+            const glm::vec3 heartOuter = glm::mix(heartBase, glm::vec3{0.90f, 0.78f, 0.54f}, 0.42f);
+            const glm::vec3 heartwood = log.highlighted
+                ? glm::clamp(heartOuter * 1.24f, glm::vec3{0.0f}, glm::vec3{1.0f})
+                : glm::mix(heartBase, heartOuter, 0.55f);
+            const f32 diam = log.radius * 1.95f;
+            const glm::vec3 zeroLight{0.0f};
+            glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+
+            // Outer bark timber body (use real sliced diagonal mesh if present!)
+            if (fle.hasSlicedMesh && !fle.slicedMesh.empty() && !fle.hasCanopy) {
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(basis));
+                if (!fle.slicedMesh.outer.empty()) {
+                    if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 1);
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(drawBark));
+                    glBindVertexArray(fle.slicedMesh.outer.vao.id());
+                    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(fle.slicedMesh.outer.indexCount), GL_UNSIGNED_INT, nullptr);
+                    stats.trianglesDrawn += fle.slicedMesh.outer.indexCount / 3U;
+                }
+                if (!fle.slicedMesh.cap.empty()) {
+                    if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 2);
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(heartwood));
+                    glBindVertexArray(fle.slicedMesh.cap.vao.id());
+                    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(fle.slicedMesh.cap.indexCount), GL_UNSIGNED_INT, nullptr);
+                    stats.trianglesDrawn += fle.slicedMesh.cap.indexCount / 3U;
+                }
+                if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 0);
+                glBindVertexArray(cubeVao_.id());
+                continue;
+            }
+            if (!fle.hasCanopy) {
+                const glm::mat4 mBody = glm::scale(basis, glm::vec3{diam, len, diam});
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mBody));
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(drawBark));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+
+                // Solid end caps for detached non-canopy log segments (aligned with `basis`)
+                const glm::mat4 mEndA = glm::scale(
+                    glm::translate(basis, glm::vec3{0.0f, -len * 0.5f, 0.0f}),
+                    glm::vec3{diam * 0.86f, 0.05f, diam * 0.86f});
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mEndA));
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(heartwood));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+
+                const glm::mat4 mEndB = glm::scale(
+                    glm::translate(basis, glm::vec3{0.0f, len * 0.5f, 0.0f}),
+                    glm::vec3{diam * 0.86f, 0.05f, diam * 0.86f});
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mEndB));
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(heartwood));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+            }
+            // Note: canopy felled trunks use the newly closed 6-face `buildBranchUnitMesh()`,
+            // so their bottom end is 100% solid and flush with zero floating diamond caps!
+        }
+
+        // ---------------- Pass 1.5835: Real 3D CSG wedge-carved standing tree trunks ----------------
+        for (const auto [entity, tree] : registry.view<const TreeEntity>().each()) {
+            (void)entity;
+            if (!tree.hasSlicedTrunk || tree.slicedTrunkMesh.empty() || tree.falling) {
+                continue;
+            }
+            if (!frustum.intersectsAabb(tree.basePos - glm::vec3{1.5f}, tree.basePos + glm::vec3{1.5f, 8.0f, 1.5f})) {
+                continue;
+            }
+            if (!boundEntityShader) {
+                glUseProgram(entityProgram_.id());
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                glProgramUniform1i(
+                    entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                boundEntityShader = true;
+            }
+            const glm::vec3 barkCol = treePaletteFor(tree.species, static_cast<u32>(tree.treeSeed)).barkColor * 0.90f;
+            const glm::vec3 heartBase = glm::mix(barkCol, glm::vec3{0.76f, 0.58f, 0.36f}, 0.52f);
+            const glm::vec3 heartwood = glm::mix(heartBase, glm::vec3{0.90f, 0.78f, 0.54f}, 0.40f);
+            const glm::mat4 mTrunk = glm::translate(glm::mat4{1.0f}, tree.basePos);
+            const glm::vec3 zeroLight{0.0f};
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mTrunk));
+            glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+            if (!tree.slicedTrunkMesh.outer.empty()) {
+                if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 1);
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(barkCol));
+                glBindVertexArray(tree.slicedTrunkMesh.outer.vao.id());
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(tree.slicedTrunkMesh.outer.indexCount), GL_UNSIGNED_INT, nullptr);
+                stats.trianglesDrawn += tree.slicedTrunkMesh.outer.indexCount / 3U;
+            }
+            if (!tree.slicedTrunkMesh.cap.empty()) {
+                if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 2);
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(heartwood));
+                glBindVertexArray(tree.slicedTrunkMesh.cap.vao.id());
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(tree.slicedTrunkMesh.cap.indexCount), GL_UNSIGNED_INT, nullptr);
+                stats.trianglesDrawn += tree.slicedTrunkMesh.cap.indexCount / 3U;
+            }
+            if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 0);
+            glBindVertexArray(cubeVao_.id());
+        }
+
+        // ---------------- Pass 1.584: pale fresh-cut heartwood top cap on leftover stumps ----------------
+        for (const auto [entity, stump] : registry.view<const TreeStumpEntity>().each()) {
+            if (!frustum.intersectsAabb(stump.basePos - glm::vec3{1.0f}, stump.basePos + glm::vec3{1.0f, 1.8f, 1.0f})) {
+                continue;
+            }
+            if (!boundEntityShader) {
+                glUseProgram(entityProgram_.id());
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                boundEntityShader = true;
+            }
+            const glm::vec3 stumpBark = treePaletteFor(stump.species, stump.treeSeed).barkColor;
+            const glm::vec3 heartBase = glm::mix(stumpBark, glm::vec3{0.76f, 0.58f, 0.36f}, 0.52f);
+            const glm::vec3 sapwood = glm::mix(heartBase, glm::vec3{0.90f, 0.78f, 0.54f}, 0.35f);
+            const glm::vec3 zeroLight{0.0f};
+            glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+
+            if (stump.hasSlicedMesh && !stump.slicedMesh.empty()) {
+                glm::vec3 sp = stump.basePos;
+                if (stump.shakeTimer > 0.0f) {
+                    const f32 amp = stump.shakeTimer * 0.22f;
+                    sp.x += std::sin(stump.shakeTimer * 58.0f) * amp;
+                    sp.z += std::cos(stump.shakeTimer * 50.0f) * amp;
+                }
+                const glm::mat4 mStump = glm::translate(glm::mat4{1.0f}, sp);
+                const glm::vec3 barkCol = treePaletteFor(stump.species, stump.treeSeed).barkColor;
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mStump));
+                if (!stump.slicedMesh.outer.empty()) {
+                    if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 1);
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(barkCol));
+                    glBindVertexArray(stump.slicedMesh.outer.vao.id());
+                    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(stump.slicedMesh.outer.indexCount), GL_UNSIGNED_INT, nullptr);
+                    stats.trianglesDrawn += stump.slicedMesh.outer.indexCount / 3U;
+                }
+                if (!stump.slicedMesh.cap.empty()) {
+                    if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 2);
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(sapwood));
+                    glBindVertexArray(stump.slicedMesh.cap.vao.id());
+                    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(stump.slicedMesh.cap.indexCount), GL_UNSIGNED_INT, nullptr);
+                    stats.trianglesDrawn += stump.slicedMesh.cap.indexCount / 3U;
+                }
+                if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 0);
+                continue;
+            }
+
+            const f32 diam = stump.radius * 1.82f;
+            const glm::vec3 ringCore{0.66f, 0.50f, 0.30f};
+            glBindVertexArray(cubeVao_.id());
+            glm::mat4 mCap = glm::translate(glm::mat4{1.0f}, stump.basePos + glm::vec3{0.0f, stump.height + 0.01f, 0.0f});
+            mCap = glm::scale(mCap, glm::vec3{diam, 0.028f, diam});
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mCap));
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(sapwood));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+            glm::mat4 mCore = glm::translate(glm::mat4{1.0f}, stump.basePos + glm::vec3{0.0f, stump.height + 0.018f, 0.0f});
+            mCore = glm::scale(mCore, glm::vec3{diam * 0.48f, 0.024f, diam * 0.48f});
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mCore));
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(ringCore));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+        }
+
+        // ---------------- Pass 1.584: Large mineable boulders (progressive Voronoi Fracture!) ----------------
+        for (const auto [entity, boulder] : registry.view<const BoulderEntity>().each()) {
+            (void)entity;
+            if (!boulder.fractured && boulder.gpuMesh.empty()) {
+                continue;
+            }
+            if (!frustum.intersectsAabb(
+                    boulder.basePos - glm::vec3{boulder.radius * 1.3f},
+                    boulder.basePos + glm::vec3{boulder.radius * 1.3f})) {
+                continue;
+            }
+            if (!boundEntityShader) {
+                glUseProgram(entityProgram_.id());
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                glProgramUniform3fv(
+                    entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                glProgramUniformMatrix4fv(
+                    entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                glProgramUniform1i(
+                    entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                boundEntityShader = true;
+            }
+            glm::vec3 pos = boulder.basePos;
+            if (boulder.shakeTimer > 0.0f) {
+                const f32 amp = boulder.shakeTimer * 0.25f;
+                pos.x += std::sin(boulder.shakeTimer * 60.0f) * amp;
+                pos.z += std::cos(boulder.shakeTimer * 52.0f) * amp;
+            }
+            const glm::vec3 zeroLight{0.0f};
+            glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+
+            if (boulder.fractured) {
+                for (const BoulderShardSlot& sh : boulder.remainingShards) {
+                    const glm::mat4 mSh = glm::translate(glm::mat4{1.0f}, pos + sh.centroid);
+                    glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mSh));
+                    if (!sh.gpuMesh.outer.empty()) {
+                        glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(boulder.outerColor));
+                        glBindVertexArray(sh.gpuMesh.outer.vao.id());
+                        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(sh.gpuMesh.outer.indexCount), GL_UNSIGNED_INT, nullptr);
+                        stats.trianglesDrawn += sh.gpuMesh.outer.indexCount / 3U;
+                    }
+                    if (!sh.gpuMesh.cap.empty()) {
+                        glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(boulder.innerColor));
+                        glBindVertexArray(sh.gpuMesh.cap.vao.id());
+                        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(sh.gpuMesh.cap.indexCount), GL_UNSIGNED_INT, nullptr);
+                        stats.trianglesDrawn += sh.gpuMesh.cap.indexCount / 3U;
+                    }
+                }
+            } else {
+                const glm::mat4 mBoulder = glm::translate(glm::mat4{1.0f}, pos);
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mBoulder));
+                if (!boulder.gpuMesh.outer.empty()) {
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(boulder.outerColor));
+                    glBindVertexArray(boulder.gpuMesh.outer.vao.id());
+                    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(boulder.gpuMesh.outer.indexCount), GL_UNSIGNED_INT, nullptr);
+                    stats.trianglesDrawn += boulder.gpuMesh.outer.indexCount / 3U;
+                }
+                if (!boulder.gpuMesh.cap.empty()) {
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(boulder.innerColor));
+                    glBindVertexArray(boulder.gpuMesh.cap.vao.id());
+                    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(boulder.gpuMesh.cap.indexCount), GL_UNSIGNED_INT, nullptr);
+                    stats.trianglesDrawn += boulder.gpuMesh.cap.indexCount / 3U;
+                }
+            }
         }
 
         // ---------------- Pass 1.585: flying 0.125m Teardown-style wood debris chips ----------------
@@ -2368,13 +3150,104 @@ RenderStats Renderer::renderFrame(
             glBindVertexArray(cubeVao_.id());
         }
 
+        // ---------------- Pass 1.588: medieval wooden waterwheels ----------------
+        if (waterwheels != nullptr && !waterwheels->empty()) {
+            auto ensureEntityBound = [&]() {
+                if (!boundEntityShader) {
+                    glUseProgram(entityProgram_.id());
+                    glProgramUniformMatrix4fv(
+                        entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                    glProgramUniform3fv(
+                        entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                    glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                    glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                    glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                    glProgramUniformMatrix4fv(
+                        entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                    glProgramUniform1i(
+                        entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                    glBindVertexArray(cubeVao_.id());
+                    boundEntityShader = true;
+                }
+            };
+            auto drawBox = [&](const glm::mat4& m, const glm::vec3& col) {
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(m));
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(col));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+            };
+
+            const glm::vec3 darkWood{0.34f, 0.22f, 0.13f};
+            const glm::vec3 midWood{0.52f, 0.35f, 0.20f};
+            const glm::vec3 paddleWood{0.64f, 0.44f, 0.26f};
+            const glm::vec3 ironCol{0.28f, 0.30f, 0.33f};
+            const glm::vec3 zeroLight{0.0f};
+
+            for (const WaterwheelState& wh : *waterwheels) {
+                if (!frustum.intersectsAabb(
+                        wh.worldPos - glm::vec3{wh.radius + 1.0f},
+                        wh.worldPos + glm::vec3{wh.radius + 1.0f, wh.radius * 2.2f, wh.radius + 1.0f})) {
+                    continue;
+                }
+                ensureEntityBound();
+                glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+                glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+
+                const glm::vec3 hubPos = wh.worldPos + glm::vec3{0.0f, wh.radius * 0.92f, 0.0f};
+                const glm::mat4 baseFrame = glm::rotate(
+                    glm::translate(glm::mat4{1.0f}, hubPos),
+                    wh.yawRad,
+                    glm::vec3{0.0f, 1.0f, 0.0f});
+
+                // Support posts flanking the wheel along local X
+                for (f32 side : {-1.0f, 1.0f}) {
+                    const f32 sx = side * (wh.width * 0.5f + 0.20f);
+                    glm::mat4 post = glm::translate(baseFrame, glm::vec3{sx, -wh.radius * 0.92f, 0.0f});
+                    post = glm::scale(post, glm::vec3{0.20f, wh.radius * 1.15f, 0.24f});
+                    drawBox(post, darkWood);
+                }
+
+                // Rotating hub & axle
+                const glm::mat4 spinFrame = glm::rotate(
+                    baseFrame, wh.angleRad, glm::vec3{1.0f, 0.0f, 0.0f});
+                {
+                    glm::mat4 axle = glm::translate(spinFrame, glm::vec3{0.0f, -0.14f, 0.0f});
+                    axle = glm::scale(axle, glm::vec3{wh.width + 0.65f, 0.28f, 0.28f});
+                    drawBox(axle, ironCol);
+                }
+
+                // 8 radial spokes & wide paddles
+                constexpr i32 kPaddles = 8;
+                constexpr f32 kTwoPi = 6.28318530717958647692f;
+                for (i32 p = 0; p < kPaddles; ++p) {
+                    const f32 ang = (kTwoPi * static_cast<f32>(p)) / static_cast<f32>(kPaddles);
+                    const glm::mat4 arm = glm::rotate(spinFrame, ang, glm::vec3{1.0f, 0.0f, 0.0f});
+                    // Left & right timber rim spokes
+                    for (f32 side : {-0.46f, 0.46f}) {
+                        glm::mat4 spoke = glm::translate(arm, glm::vec3{side * wh.width, 0.0f, 0.0f});
+                        spoke = glm::scale(spoke, glm::vec3{0.11f, wh.radius, 0.14f});
+                        drawBox(spoke, midWood);
+                    }
+                    // Flat paddle blade catching the water current
+                    glm::mat4 blade = glm::translate(arm, glm::vec3{0.0f, wh.radius - 0.16f, -0.06f});
+                    blade = glm::scale(blade, glm::vec3{wh.width, 0.34f, 0.11f});
+                    drawBox(blade, paddleWood);
+                }
+            }
+        }
+
         // ---------------- Pass 1.59: water spring markers ----------------
         const auto springTerrainView = registry.view<const TerrainChunkTag>();
         for (const auto [entity, tTag] : springTerrainView.each()) {
             if (tTag.springHeads.empty()) {
                 continue;
             }
-            for (const glm::vec3& spPos : tTag.springHeads) {
+            for (const auto& head : tTag.springHeads) {
+                const glm::vec3& spPos = head.position;
                 if (!frustum.intersectsAabb(spPos - glm::vec3{2.0f}, spPos + glm::vec3{2.0f})) {
                     continue;
                 }
@@ -2436,7 +3309,7 @@ RenderStats Renderer::renderFrame(
             glProgramUniform1i(treeProgram_.id(), locTreeShadowsEnabled_, shadowsEnabled ? 1 : 0);
             glBindTextureUnit(0, foliageArray_.id());
 
-            glEnable(GL_CULL_FACE);
+            glEnable(GL_CULL_FACE); // Solid closed branch geometry (no hollow discard carving!)
             glProgramUniform1i(treeProgram_.id(), locTreeIsFoliage_, 0);
             if (branchCount > 0U) {
                 glBindVertexArray(branchMesh_.vao.id());
@@ -2523,6 +3396,7 @@ RenderStats Renderer::renderFrame(
         glProgramUniform1f(terrainProgram_.id(), locTerrainTimeSec_, static_cast<f32>(nowSec));
         glProgramUniform1i(terrainProgram_.id(), locTerrainIsWaterPass_, 1);
         glProgramUniform1f(terrainProgram_.id(), locTerrainLowPolyAmount_, 0.0f);
+        glProgramUniform1i(terrainProgram_.id(), locTerrainMoistureDebug_, 0);
         glProgramUniformMatrix4fv(
             terrainProgram_.id(), locTerrainLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
         glProgramUniform1i(terrainProgram_.id(), locTerrainShadowsEnabled_, shadowsEnabled ? 1 : 0);
@@ -2591,8 +3465,14 @@ RenderStats Renderer::renderFrame(
     if (renderWorldScene && playerController && !playerController->thirdPerson && !drawMap &&
         !(mainMenuUi && mainMenuUi->isOpen()) && !(loadingOverlay && loadingOverlay->active)) {
         const auto pose=playerAnimationPose(animations_,playerController->walkPhase,playerController->walkBlend,
-            playerController->actionPhase,playerController->actionBlend,static_cast<f32>(nowSec),camTransform.pitchDeg);
-        const auto arms=firstPersonArms(pose);
+            playerController->actionPhase,playerController->actionBlend,static_cast<f32>(nowSec),camTransform.pitchDeg,
+            playerController->holdStyle,&playerController->swing);
+        const auto arms=firstPersonArms(
+            pose,
+            playerController->holdStyle,
+            &playerController->swing,
+            playerController->walkPhase,
+            playerController->walkBlend);
         const auto& nodes=animationRig(AnimationTarget::PlayerIdle);
         const glm::mat4 projection=camera.projectionMatrix(static_cast<f32>(safeWidth)/static_cast<f32>(safeHeight));
         glUseProgram(entityProgram_.id());
@@ -2608,30 +3488,63 @@ RenderStats Renderer::renderFrame(
         glProgramUniform1f(entityProgram_.id(),locEntitySkyLight_,1);
         glDepthRange(0,.01);
         glBindVertexArray(cubeVao_.id());
-        for (std::size_t i=5;i<=8;++i) {
-            setSkinNode(static_cast<i32>(i));
-            const glm::mat4 model=glm::scale(glm::translate(arms[i],nodes[i].boxOffset),nodes[i].boxSize);
-            glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
-            glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(nodes[i].color));
-            glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
-            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
-        }
-        setSkinNode(-1);
-        for (const auto& detail : playerDetails()) {
-            if (detail.node<5 || detail.node>8) continue;
-            const glm::mat4 model=playerDetailModel(arms[detail.node],detail);
-            glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
-            glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(detail.color));
-            glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
-            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
+        if (playerController->carriedLogCount == 0) {
+            for (std::size_t i=5;i<=8;++i) {
+                setSkinNode(static_cast<i32>(i));
+                const glm::mat4 model=glm::scale(glm::translate(arms[i],nodes[i].boxOffset),nodes[i].boxSize);
+                glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
+                glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(nodes[i].color));
+                glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
+            }
+            setSkinNode(-1);
+            for (const auto& detail : playerDetails()) {
+                if (detail.node<5 || detail.node>8) continue;
+                const glm::mat4 model=playerDetailModel(arms[detail.node],detail);
+                glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(model));
+                glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(detail.color));
+                glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
+            }
         }
         const ToolType tool=toolForHotbarSlot(playerController->hotbarIndex);
-        if (tool>=ToolType::Axe && tool<=ToolType::Chisel) {
+        auto drawHeldCube = [&](const glm::mat4& m, const glm::vec3& col) {
+            glBindVertexArray(cubeVao_.id());
+            glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(m));
+            glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(col));
+            glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(kUnitCubeVerts.size()));
+            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size()/3U);
+        };
+        if (playerController->carriedLogCount > 0) {
+            // Hide held tools while carrying logs!
+        } else if (tool == ToolType::Chisel) {
+            // Dual-wield: Chisel in Left hand + Hammer in Right hand!
+            const glm::mat4 leftGrip = leftToolGrip(arms);
+            const auto& chiselParts = toolMeshes_[static_cast<std::size_t>(ToolType::Chisel) - 1U];
+            constexpr std::array<glm::vec3, 5> colors{{{.44f,.25f,.12f},{.20f,.12f,.07f},{.39f,.45f,.49f},{.69f,.75f,.78f},{.55f,.37f,.18f}}};
+            for (std::size_t i = 0; i < chiselParts.size(); ++i) {
+                if (!chiselParts[i].vertexCount) continue;
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(leftGrip));
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(colors[i]));
+                glBindVertexArray(chiselParts[i].vao.id());
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(chiselParts[i].vertexCount));
+                stats.trianglesDrawn += chiselParts[i].vertexCount / 3U;
+            }
+            // Right-hand 3D Hammer seated firmly inside the palm (kUnitCubeVerts is [0..1] in Y!)
+            const glm::mat4 rightGrip = toolGrip(arms);
+            drawHeldCube(glm::scale(glm::translate(rightGrip, glm::vec3{0.0f, -0.06f, 0.0f}), glm::vec3{0.055f, 0.36f, 0.055f}),
+                         glm::vec3{0.46f, 0.28f, 0.14f});
+            drawHeldCube(glm::scale(glm::translate(rightGrip, glm::vec3{0.0f, 0.24f, 0.0f}), glm::vec3{0.22f, 0.10f, 0.10f}),
+                         glm::vec3{0.42f, 0.46f, 0.52f});
+            drawHeldCube(glm::scale(glm::translate(rightGrip, glm::vec3{0.10f, 0.235f, 0.0f}), glm::vec3{0.04f, 0.11f, 0.11f}),
+                         glm::vec3{0.68f, 0.72f, 0.78f});
+        } else if (tool >= ToolType::Axe && tool <= ToolType::Shovel) {
             const auto profile=assetCatalog_ ? assetCatalog_->profileFor(tool) :
                 static_cast<AssetProfile>(static_cast<u8>(tool));
             const auto target=profileTarget(profile);
             glm::mat4 grip=toolGrip(arms);
-            if (target != AnimationTarget::Count && animations_ && animations_->get(target)) {
+            if (playerController->holdStyle == HoldStyle::Empty &&
+                target != AnimationTarget::Count && animations_ && animations_->get(target)) {
                 const auto& clip=*animations_->get(target);
                 const f32 f=playerController->actionBlend>.01f ?
                     playerController->actionPhase/6.2831853f*static_cast<f32>(clip.frames) : 0;
@@ -2645,17 +3558,64 @@ RenderStats Renderer::renderFrame(
                 glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(mesh->vertexCount));
                 stats.trianglesDrawn+=mesh->vertexCount/3U;
             } else {
-            constexpr std::array<glm::vec3,5> colors{{{.44f,.25f,.12f},{.20f,.12f,.07f},{.39f,.45f,.49f},{.69f,.75f,.78f},{.55f,.37f,.18f}}};
-            const auto& parts=toolMeshes_[static_cast<std::size_t>(tool)-1U];
-            for (std::size_t i=0;i<parts.size();++i) {
-                if (!parts[i].vertexCount) continue;
-                glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(grip));
-                glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(colors[i]));
-                glBindVertexArray(parts[i].vao.id());
-                glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(parts[i].vertexCount));
-                stats.trianglesDrawn += parts[i].vertexCount/3U;
+                constexpr std::array<glm::vec3,5> colors{{{.44f,.25f,.12f},{.20f,.12f,.07f},{.39f,.45f,.49f},{.69f,.75f,.78f},{.55f,.37f,.18f}}};
+                const auto& parts=toolMeshes_[static_cast<std::size_t>(tool)-1U];
+                for (std::size_t i=0;i<parts.size();++i) {
+                    if (!parts[i].vertexCount) continue;
+                    glProgramUniformMatrix4fv(entityProgram_.id(),locEntityModel_,1,GL_FALSE,glm::value_ptr(grip));
+                    glProgramUniform3fv(entityProgram_.id(),locEntityColor_,1,glm::value_ptr(colors[i]));
+                    glBindVertexArray(parts[i].vao.id());
+                    glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(parts[i].vertexCount));
+                    stats.trianglesDrawn += parts[i].vertexCount/3U;
+                }
             }
+        } else if (tool == ToolType::Torch) {
+            // One-handed Torch seated solidly inside the right hand with flickering flame
+            const glm::mat4 grip = toolGrip(arms);
+            const f32 flick = 0.88f + 0.16f * std::sin(static_cast<f32>(nowSec) * 11.5f);
+            drawHeldCube(glm::scale(glm::translate(grip, glm::vec3{0.0f, -0.06f, 0.0f}), glm::vec3{0.06f, 0.38f, 0.06f}),
+                         glm::vec3{0.48f, 0.29f, 0.14f});
+            glProgramUniform3f(entityProgram_.id(), locEntityBlockLight_, 1.0f, 0.72f, 0.30f);
+            drawHeldCube(glm::scale(glm::translate(grip, glm::vec3{0.0f, 0.30f, 0.0f}), glm::vec3{0.11f * flick, 0.15f * flick, 0.11f * flick}),
+                         glm::vec3{1.00f, 0.76f, 0.24f});
+            glProgramUniform3f(entityProgram_.id(), locEntityBlockLight_, 0.0f, 0.0f, 0.0f);
+        } else if (tool == ToolType::CratePlacer || tool == ToolType::Waterwheel || tool == ToolType::MineShaft) {
+            // One-handed compact item seated in right hand
+            const glm::mat4 grip = toolGrip(arms);
+            const glm::vec3 col = (tool == ToolType::CratePlacer)
+                ? glm::vec3{0.64f, 0.46f, 0.25f}
+                : ((tool == ToolType::Waterwheel) ? glm::vec3{0.56f, 0.38f, 0.20f} : glm::vec3{0.48f, 0.52f, 0.58f});
+            drawHeldCube(glm::scale(glm::translate(grip, glm::vec3{0.0f, 0.0f, 0.0f}), glm::vec3{0.20f, 0.20f, 0.20f}), col);
+        }
+        // First-person carried log resting firmly on the left shoulder with supporting forearm & flush end caps!
+        // Note: kUnitCubeVerts spans Y in [0, 1], so rotating -85 deg around X sends +Y forward downrange (-Z).
+        if (playerController->carriedLogCount > 0) {
+            const f32 bobY = std::sin(playerController->walkPhase * 2.0f) * 0.014f * playerController->walkBlend;
+            const f32 bobX = std::cos(playerController->walkPhase) * 0.008f * playerController->walkBlend;
+            const auto& slot = playerController->carriedLogs[0];
+            const glm::vec3 bark = treePaletteFor(slot.species, slot.treeSeed).barkColor;
+            const glm::vec3 endCol = glm::mix(bark, glm::vec3{0.82f, 0.68f, 0.46f}, 0.58f);
+            constexpr f32 kFpRad = 0.165f;
+            constexpr f32 kFpLen = 1.05f;
+            glm::mat4 mBase = glm::translate(glm::mat4{1.0f}, glm::vec3{-0.40f + bobX, -0.17f + bobY, -0.34f});
+            mBase = glm::rotate(mBase, glm::radians(-85.0f), glm::vec3{1.0f, 0.0f, 0.0f});
+            mBase = glm::rotate(mBase, glm::radians(8.0f), glm::vec3{0.0f, 0.0f, 1.0f});
+            glm::mat4 mFp = glm::scale(mBase, glm::vec3{kFpRad, kFpLen, kFpRad});
+            if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 1);
+            drawHeldCube(mFp, bark);
+            // Flush pixelated growth-ring end caps on BOTH near (camera-facing) and far ends!
+            if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 2);
+            for (const f32 capY : {-0.014f, kFpLen - 0.011f}) {
+                glm::mat4 mCap = glm::scale(glm::translate(mBase, glm::vec3{0.0f, capY, 0.0f}), glm::vec3{kFpRad * 0.94f, 0.025f, kFpRad * 0.94f});
+                drawHeldCube(mCap, endCol);
             }
+            if (locEntitySurfacePattern_ >= 0) glProgramUniform1i(entityProgram_.id(), locEntitySurfacePattern_, 0);
+            // Left forearm + hand cradling the underside/front of the carried log (The Forest style!)
+            glm::mat4 mArm = glm::translate(glm::mat4{1.0f}, glm::vec3{-0.26f + bobX, -0.31f + bobY, -0.52f});
+            mArm = glm::rotate(mArm, glm::radians(-26.0f), glm::vec3{0.0f, 1.0f, 0.0f});
+            mArm = glm::rotate(mArm, glm::radians(24.0f), glm::vec3{0.0f, 0.0f, 1.0f});
+            drawHeldCube(glm::scale(mArm, glm::vec3{0.11f, 0.20f, 0.11f}), glm::vec3{0.18f, 0.36f, 0.30f}); // Sleeve
+            drawHeldCube(glm::scale(glm::translate(mArm, glm::vec3{0.0f, 0.19f, 0.0f}), glm::vec3{0.095f, 0.10f, 0.095f}), glm::vec3{0.82f, 0.67f, 0.54f}); // Hand
         }
         glDepthRange(0,1);
     }
@@ -2666,6 +3626,189 @@ RenderStats Renderer::renderFrame(
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     glDisable(GL_CULL_FACE); // Overlay geometry is double-sided
     glUseProgram(overlayProgram_.id());
+
+    const auto springOutlineView = registry.view<const TerrainChunkTag>();
+    const glm::vec4 springOutlineColor{0.20f, 0.92f, 1.0f, 0.95f};
+
+    // Highlight wireframe around aimed physical DroppedItem ([F] to pick up)
+    {
+        const glm::vec4 dropHiColor{1.0f, 0.92f, 0.42f, 0.98f};
+        glBindVertexArray(boxVao_.id());
+        for (const auto [entity, drop] : registry.view<const DroppedItem>().each()) {
+            if (!drop.highlighted) continue;
+            glm::mat4 m = glm::translate(glm::mat4{1.0f}, drop.position);
+            m = glm::rotate(m, drop.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
+            m = glm::scale(m, drop.scale + glm::vec3{0.08f, 0.08f, 0.08f});
+            m = glm::translate(m, glm::vec3{-0.5f, -0.5f, -0.5f});
+            const glm::mat4 mvp = viewProj * m;
+            glProgramUniformMatrix4fv(overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+            glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(dropHiColor));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kBoxTriVertCount));
+        }
+    }
+
+    // 3D placed Mine Shafts (stone-rimmed pit entrance with wooden timber frame)
+    if (renderWorldScene && daylight.mineShafts != nullptr && !daylight.mineShafts->empty()) {
+        glUseProgram(entityProgram_.id());
+        glProgramUniformMatrix4fv(entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+        glProgramUniform3fv(entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+        glProgramUniform3fv(entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+        glProgramUniform3fv(entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+        glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+        glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+        glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+        glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(glm::vec3{0.0f}));
+        glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+        glProgramUniform1i(entityProgram_.id(), locEntityShadowsEnabled_, 0);
+        if (locUsePlayerSkin_ >= 0) {
+            glProgramUniform1i(entityProgram_.id(), locUsePlayerSkin_, 0);
+        }
+        glBindVertexArray(cubeVao_.id());
+        auto drawShaftBox = [&](const glm::vec3& base, const glm::vec3& offset, const glm::vec3& scale, const glm::vec3& color) {
+            glm::mat4 m = glm::translate(glm::mat4{1.0f}, base + offset);
+            m = glm::scale(m, scale);
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(m));
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(color));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+        };
+        const glm::vec3 stoneRim{0.44f, 0.46f, 0.50f};
+        const glm::vec3 pitDark{0.03f, 0.03f, 0.04f};
+        const glm::vec3 timber{0.42f, 0.27f, 0.14f};
+        for (std::size_t i = 0; i < daylight.mineShafts->size(); ++i) {
+            const glm::vec3& p = (*daylight.mineShafts)[i];
+            if (!frustum.intersectsAabb(p - glm::vec3{1.5f}, p + glm::vec3{1.5f, 4.5f, 1.5f})) continue;
+            if (daylight.isMineLayer) {
+                // Underground Return Shaft Ladder & Glowing Beacon Frame
+                drawShaftBox(p, {0.0f, 0.14f, 0.0f}, {1.8f, 0.28f, 1.8f}, stoneRim);
+                drawShaftBox(p, {-0.46f, 1.90f, 0.0f}, {0.14f, 3.80f, 0.14f}, timber);
+                drawShaftBox(p, { 0.46f, 1.90f, 0.0f}, {0.14f, 3.80f, 0.14f}, timber);
+                for (int r = 0; r < 7; ++r) {
+                    drawShaftBox(p, {0.0f, 0.45f + static_cast<f32>(r) * 0.48f, 0.0f}, {0.86f, 0.10f, 0.10f}, timber * 1.15f);
+                }
+                drawShaftBox(p, {0.0f, 3.85f, 0.0f}, {0.55f, 0.45f, 0.55f}, glm::vec3{0.58f, 0.92f, 1.00f});
+            } else {
+                drawShaftBox(p, {0.0f, 0.04f, 0.0f}, {1.6f, 0.08f, 1.6f}, pitDark);
+                drawShaftBox(p, {0.0f, 0.22f, -0.82f}, {1.9f, 0.44f, 0.28f}, stoneRim);
+                drawShaftBox(p, {0.0f, 0.22f,  0.82f}, {1.9f, 0.44f, 0.28f}, stoneRim);
+                drawShaftBox(p, {-0.82f, 0.22f, 0.0f}, {0.28f, 0.44f, 1.38f}, stoneRim);
+                drawShaftBox(p, { 0.82f, 0.22f, 0.0f}, {0.28f, 0.44f, 1.38f}, stoneRim);
+                drawShaftBox(p, {-0.82f, 1.05f, -0.82f}, {0.22f, 1.90f, 0.22f}, timber);
+                drawShaftBox(p, { 0.82f, 1.05f, -0.82f}, {0.22f, 1.90f, 0.22f}, timber);
+                drawShaftBox(p, {0.0f, 1.96f, -0.82f}, {1.96f, 0.24f, 0.26f}, timber);
+            }
+        }
+        glUseProgram(overlayProgram_.id());
+        if (daylight.targetedMineShaft.has_value() && *daylight.targetedMineShaft < daylight.mineShafts->size()) {
+            const glm::vec3& tp = (*daylight.mineShafts)[*daylight.targetedMineShaft];
+            glBindVertexArray(boxVao_.id());
+            glm::mat4 m = glm::translate(glm::mat4{1.0f}, tp + glm::vec3{0.0f, daylight.isMineLayer ? 1.85f : 0.95f, 0.0f});
+            m = glm::scale(m, glm::vec3{2.1f, daylight.isMineLayer ? 3.8f : 2.2f, 2.1f});
+            m = glm::translate(m, glm::vec3{-0.5f, -0.5f, -0.5f});
+            const glm::mat4 mvp = viewProj * m;
+            const glm::vec4 hi{1.0f, 0.92f, 0.42f, 0.95f};
+            glProgramUniformMatrix4fv(overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+            glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(hi));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kBoxTriVertCount));
+        }
+    }
+
+    // 3D placed Torches (wooden handle + flickering warm flame)
+    if (renderWorldScene && daylight.mineTorches != nullptr && !daylight.mineTorches->empty()) {
+        glUseProgram(entityProgram_.id());
+        glProgramUniformMatrix4fv(entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+        glProgramUniform3fv(entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+        glProgramUniform3fv(entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+        glProgramUniform3fv(entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+        glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, 1.0f);
+        glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+        glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+        glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(glm::vec3{1.0f, 0.72f, 0.35f}));
+        glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+        glProgramUniform1i(entityProgram_.id(), locEntityShadowsEnabled_, 0);
+        if (locUsePlayerSkin_ >= 0) {
+            glProgramUniform1i(entityProgram_.id(), locUsePlayerSkin_, 0);
+        }
+        glBindVertexArray(cubeVao_.id());
+        for (const glm::vec3& tp : *daylight.mineTorches) {
+            if (!frustum.intersectsAabb(tp - glm::vec3{0.5f}, tp + glm::vec3{0.5f, 1.5f, 0.5f})) continue;
+            const f32 flick = 0.88f + 0.16f * std::sin(static_cast<f32>(nowSec) * 11.0f + tp.x * 2.3f + tp.z * 3.7f);
+            glm::mat4 mStick = glm::translate(glm::mat4{1.0f}, tp + glm::vec3{0.0f, 0.45f, 0.0f});
+            mStick = glm::scale(mStick, glm::vec3{0.10f, 0.90f, 0.10f});
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mStick));
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(glm::vec3{0.46f, 0.28f, 0.14f}));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+
+            glm::mat4 mFlame = glm::translate(glm::mat4{1.0f}, tp + glm::vec3{0.0f, 0.96f, 0.0f});
+            mFlame = glm::scale(mFlame, glm::vec3{0.18f * flick, 0.26f * flick, 0.18f * flick});
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mFlame));
+            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(glm::vec3{1.00f, 0.72f, 0.22f}));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+        }
+    }
+
+    // 3D Rain / Storm streak particles wrapped smoothly in a box around the camera
+    if (renderWorldScene && daylight.rainIntensity > 0.05f && daylight.showSky) {
+        const f32 intensity = std::clamp(daylight.rainIntensity, 0.0f, 1.0f);
+        const i32 dropCount = static_cast<i32>(60.0f + intensity * 240.0f);
+        const f32 fallSpeed = 14.0f + intensity * 12.0f;
+        const f32 windTilt = 0.06f + intensity * 0.16f;
+        const f32 streakLen = 0.55f + intensity * 0.85f;
+        const f32 streakThick = 0.016f + intensity * 0.010f;
+        constexpr f32 kBoxXZ = 36.0f;
+        constexpr f32 kBoxY = 22.0f;
+        const f32 t = static_cast<f32>(nowSec);
+
+        const glm::vec4 rainColor{0.78f, 0.88f, 0.98f, 0.24f + intensity * 0.28f};
+        glDepthMask(GL_FALSE);
+        glBindVertexArray(cubeVao_.id());
+        glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(rainColor));
+
+        for (i32 i = 0; i < dropCount; ++i) {
+            const u32 h1 = static_cast<u32>(i) * 747796405U + 2891336453U;
+            const u32 h2 = h1 * 277803737U + 1013904223U;
+            const u32 h3 = h2 * 1664525U + 1013904223U;
+            const f32 fx = static_cast<f32>(h1 & 0xFFFFU) / 65535.0f;
+            const f32 fz = static_cast<f32>(h2 & 0xFFFFU) / 65535.0f;
+            const f32 fy = static_cast<f32>(h3 & 0xFFFFU) / 65535.0f;
+
+            // Anchor wrapping grid in world space so streaks don't swim with camera rotation
+            const f32 baseX = std::floor(camTransform.position.x / kBoxXZ) * kBoxXZ + fx * kBoxXZ;
+            const f32 baseZ = std::floor(camTransform.position.z / kBoxXZ) * kBoxXZ + fz * kBoxXZ;
+            f32 wx = baseX - camTransform.position.x;
+            f32 wz = baseZ - camTransform.position.z;
+            wx = wx - kBoxXZ * std::floor((wx + kBoxXZ * 0.5f) / kBoxXZ);
+            wz = wz - kBoxXZ * std::floor((wz + kBoxXZ * 0.5f) / kBoxXZ);
+
+            const f32 fall = std::fmod(fy * kBoxY + t * fallSpeed * (0.85f + 0.30f * fx), kBoxY);
+            const glm::vec3 pos{
+                camTransform.position.x + wx + std::sin(t * 0.7f + fz * 6.0f) * 0.25f,
+                camTransform.position.y + (kBoxY * 0.5f) - fall,
+                camTransform.position.z + wz,
+            };
+            glm::mat4 m = glm::translate(glm::mat4{1.0f}, pos);
+            m = glm::rotate(m, windTilt, glm::vec3{0.0f, 0.0f, 1.0f});
+            m = glm::scale(m, glm::vec3{streakThick, streakLen, streakThick});
+            const glm::mat4 mvp = viewProj * m;
+            glProgramUniformMatrix4fv(overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+        }
+        glDepthMask(GL_TRUE);
+    }
+    for (const auto [entity, tag] : springOutlineView.each()) {
+        (void)entity;
+        for (const auto& head : tag.springHeads) {
+            if (!head.active || !frustum.intersectsAabb(
+                    head.position - glm::vec3{0.5f}, head.position + glm::vec3{0.6f})) continue;
+            const auto model = glm::scale(
+                glm::translate(glm::mat4{1.0f}, head.position + glm::vec3{-0.4f, -0.3f, -0.4f}),
+                glm::vec3{0.8f});
+            const auto mvp = viewProj * model;
+            glProgramUniformMatrix4fv(overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+            glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(springOutlineColor));
+            glBindVertexArray(boxVao_.id());
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kBoxTriVertCount));
+        }
+    }
 
     if (brushRing.has_value() && brushRingVertCount_ > 0U) {
         glm::mat4 model = glm::translate(glm::mat4{1.0f}, brushRing->center);
@@ -2679,15 +3822,70 @@ RenderStats Renderer::renderFrame(
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(brushRingVertCount_));
     }
 
+    // Render placed Blueprint ghosts (The Forest style — fill alpha increases as logs are placed!)
+    for (const auto [be, bp] : registry.view<const BuildBlueprintEntity>().each()) {
+        (void)be;
+        const auto typeIdx = static_cast<std::size_t>(bp.key.type);
+        if (typeIdx >= buildMeshes_.size() || buildMeshes_[typeIdx].vertexCount == 0U) {
+            continue;
+        }
+        glm::mat4 model = glm::translate(glm::mat4{1.0f}, bp.worldCenter);
+        model = glm::rotate(model, bp.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
+        const glm::mat4 mvp = viewProj * model;
+        const f32 pct = (bp.requiredCount > 0) ? (static_cast<f32>(bp.filledCount) / static_cast<f32>(bp.requiredCount)) : 0.0f;
+        glm::vec3 baseTint = bp.highlighted
+            ? glm::vec3{0.92f, 0.98f, 1.00f}
+            : glm::vec3{0.32f, 0.78f, 1.00f};
+        if (bp.material == BuildMaterial::Wood && bp.hasWoodSpecies) {
+            const glm::vec3 bark = treePaletteFor(bp.woodSpecies, bp.woodTreeSeed).barkColor;
+            baseTint = glm::mix(baseTint, bark, 0.45f + pct * 0.45f);
+        }
+        const glm::vec4 col{baseTint, (bp.highlighted ? 0.42f : 0.24f) + pct * 0.28f};
+        glDepthMask(GL_FALSE);
+        glProgramUniformMatrix4fv(overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+        glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(col));
+        glBindVertexArray(buildMeshes_[typeIdx].vao.id());
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(buildMeshes_[typeIdx].vertexCount));
+        glDepthMask(GL_TRUE);
+
+        if (bp.highlighted) {
+            char bpTitle[64]{};
+            char bpSub[48]{};
+            if (bp.material == BuildMaterial::Wood && bp.hasWoodSpecies) {
+                std::snprintf(bpTitle, sizeof(bpTitle), "%s %s %d/%d",
+                              treeSpeciesName(bp.woodSpecies), buildPieceName(bp.key.type, bp.material),
+                              bp.filledCount, bp.requiredCount);
+            } else {
+                std::snprintf(bpTitle, sizeof(bpTitle), "%s %d/%d",
+                              buildPieceName(bp.key.type, bp.material), bp.filledCount, bp.requiredCount);
+            }
+            std::snprintf(bpSub, sizeof(bpSub), "[E] Add %s  |  [X] Cancel",
+                          (bp.material == BuildMaterial::Wood) ? "Log" : buildMaterialName(bp.material));
+            projectLabel(bp.worldCenter + glm::vec3{0.0f, 1.8f, 0.0f}, 24.0f, bpTitle, bpSub, true);
+        }
+    }
+
     if (buildGhost.has_value()) {
         const auto typeIdx = static_cast<std::size_t>(buildGhost->piece.key.type);
         if (typeIdx < buildMeshes_.size() && buildMeshes_[typeIdx].vertexCount > 0U) {
             glm::mat4 model = glm::translate(glm::mat4{1.0f}, buildGhost->piece.worldCenter);
             model = glm::rotate(model, buildGhost->piece.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
             const glm::mat4 mvp = viewProj * model;
-            const glm::vec4 ghostColor = buildGhost->valid
-                ? glm::vec4{0.20f, 0.72f, 1.00f, 0.45f}
-                : glm::vec4{0.96f, 0.24f, 0.22f, 0.48f};
+            // Valheim stability color tint on ghost preview:
+            //   Grounded/strong (blue/green) -> Mid (yellow) -> Weak (orange) -> Invalid (red)
+            glm::vec4 ghostColor{0.96f, 0.24f, 0.22f, 0.50f};
+            if (buildGhost->valid) {
+                const f32 st = buildGhost->piece.stability;
+                if (st >= 0.85f) {
+                    ghostColor = glm::vec4{0.22f, 0.78f, 1.00f, 0.45f};
+                } else if (st >= 0.55f) {
+                    ghostColor = glm::vec4{0.32f, 0.88f, 0.46f, 0.45f};
+                } else if (st >= 0.30f) {
+                    ghostColor = glm::vec4{0.98f, 0.84f, 0.24f, 0.46f};
+                } else {
+                    ghostColor = glm::vec4{0.98f, 0.48f, 0.18f, 0.48f};
+                }
+            }
             glDepthMask(GL_FALSE);
             glProgramUniformMatrix4fv(
                 overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
@@ -2696,6 +3894,90 @@ RenderStats Renderer::renderFrame(
             glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(buildMeshes_[typeIdx].vertexCount));
             glDepthMask(GL_TRUE);
         }
+
+        // Sons of the Forest style 3D white dashed directional arrow when snapping a horizontal Beam off a Pillar corner!
+        if (buildGhost->hasArrowGuide) {
+            const glm::vec3 start = buildGhost->arrowStart + glm::vec3{0.0f, 0.06f, 0.0f};
+            const glm::vec3 end = buildGhost->arrowEnd + glm::vec3{0.0f, 0.06f, 0.0f};
+            const glm::vec3 delta = end - start;
+            const f32 len = glm::length(delta);
+            if (len > 0.25f) {
+                const glm::vec3 dir = delta / len;
+                const glm::vec3 up{0.0f, 1.0f, 0.0f};
+                glm::vec3 side = glm::cross(dir, up);
+                if (glm::length(side) < 1e-4f) {
+                    side = glm::vec3{1.0f, 0.0f, 0.0f};
+                } else {
+                    side = glm::normalize(side);
+                }
+                const glm::vec4 arrowCol{1.0f, 1.0f, 1.0f, 0.94f};
+                glDisable(GL_DEPTH_TEST);
+                glDepthMask(GL_FALSE);
+                glBindVertexArray(cubeVao_.id());
+                glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(arrowCol));
+
+                auto drawSegment = [&](const glm::vec3& a, const glm::vec3& b, f32 thickness) {
+                    const glm::vec3 mid = 0.5f * (a + b);
+                    const glm::vec3 d = b - a;
+                    const f32 segLen = glm::length(d);
+                    if (segLen < 1e-3f) return;
+                    const f32 yaw = std::atan2(d.x, d.z);
+                    glm::mat4 m = glm::translate(glm::mat4{1.0f}, mid);
+                    m = glm::rotate(m, yaw, glm::vec3{0.0f, 1.0f, 0.0f});
+                    m = glm::scale(m, glm::vec3{thickness, thickness, segLen});
+                    const glm::mat4 mvp = viewProj * m;
+                    glProgramUniformMatrix4fv(overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                };
+
+                // Dashed shaft
+                constexpr i32 kDashes = 6;
+                for (i32 i = 0; i < kDashes; ++i) {
+                    const f32 t0 = (static_cast<f32>(i) + 0.08f) / static_cast<f32>(kDashes);
+                    const f32 t1 = (static_cast<f32>(i) + 0.62f) / static_cast<f32>(kDashes);
+                    drawSegment(start + delta * t0, start + delta * t1, 0.055f);
+                }
+                // Crisp chevron arrowhead '>' near the end pointing along dir
+                const glm::vec3 tip = end - dir * 0.25f;
+                const glm::vec3 wingL = tip - dir * 0.48f - side * 0.34f;
+                const glm::vec3 wingR = tip - dir * 0.48f + side * 0.34f;
+                drawSegment(tip, wingL, 0.065f);
+                drawSegment(tip, wingR, 0.065f);
+
+                glDepthMask(GL_TRUE);
+                glEnable(GL_DEPTH_TEST);
+            }
+        }
+    }
+
+    if (waterwheelGhost.has_value()) {
+        const WaterwheelState& wh = *waterwheelGhost;
+        const glm::vec3 hubPos = wh.worldPos + glm::vec3{0.0f, wh.radius * 0.92f, 0.0f};
+        const glm::mat4 baseFrame = glm::rotate(
+            glm::translate(glm::mat4{1.0f}, hubPos),
+            wh.yawRad,
+            glm::vec3{0.0f, 1.0f, 0.0f});
+        const glm::vec4 ghostCol{0.28f, 0.85f, 1.00f, 0.48f};
+        const glm::vec4 dirCol{1.0f, 1.0f, 1.0f, 0.85f};
+        glDepthMask(GL_FALSE);
+        glBindVertexArray(cubeVao_.id());
+        // Wheel bounding ghost
+        const glm::mat4 mWheel = baseFrame * glm::scale(
+            glm::translate(glm::mat4{1.0f}, glm::vec3{0.0f, -wh.radius * 0.9f, 0.0f}),
+            glm::vec3{wh.width, wh.radius * 1.85f, wh.radius * 1.85f});
+        const glm::mat4 mvpWheel = viewProj * mWheel;
+        glProgramUniformMatrix4fv(overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvpWheel));
+        glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(ghostCol));
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+        // Flow intake direction arrow (+Z in local frame)
+        const glm::mat4 mArrow = baseFrame * glm::scale(
+            glm::translate(glm::mat4{1.0f}, glm::vec3{0.0f, -wh.radius * 0.9f, wh.radius + 0.7f}),
+            glm::vec3{0.26f, 0.14f, 1.25f});
+        const glm::mat4 mvpArrow = viewProj * mArrow;
+        glProgramUniformMatrix4fv(overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvpArrow));
+        glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(dirCol));
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+        glDepthMask(GL_TRUE);
     }
 
     if (selectedBlock.has_value()) {
@@ -2879,6 +4161,76 @@ RenderStats Renderer::renderFrame(
     // 1. Bottom-Center 10-Slot Hotbar (hidden while full map, main menu, or loading is open)
     if (renderWorldScene && !drawMap && !menuOpen && !loadingOpen) {
         if (const auto* ctrl = registry.try_get<PlayerController>(cameraEntity)) {
+            const auto& v = ctrl->vitals;
+            constexpr f32 kBarW = 196.0f;
+            constexpr f32 kBarH = 14.0f;
+            constexpr f32 kBarGap = 6.0f;
+            constexpr f32 kPad = 10.0f;
+            constexpr f32 kPanelW = kBarW + kPad * 2.0f;
+            constexpr f32 kPanelH = kBarH * 3.0f + kBarGap * 2.0f + kPad * 2.0f;
+            const f32 px = 16.0f;
+            const f32 py = vh - kPanelH - 16.0f;
+            const glm::vec4 borderCol = (v.hurtFlash > 0.01f)
+                ? glm::mix(glm::vec4{1.0f, 1.0f, 1.0f, 0.24f}, glm::vec4{0.96f, 0.22f, 0.20f, 0.90f}, std::clamp(v.hurtFlash * 2.2f, 0.0f, 1.0f))
+                : glm::vec4{1.0f, 1.0f, 1.0f, 0.24f};
+            appendTextQuad(uiVerts, px - 1.0f, py - 1.0f, kPanelW + 2.0f, kPanelH + 2.0f, kFontSolidGlyph, borderCol);
+            appendTextQuad(uiVerts, px, py, kPanelW, kPanelH, kFontSolidGlyph, glm::vec4{0.02f, 0.02f, 0.03f, 0.78f});
+
+            auto drawVitalBar = [&](i32 row, const char* label, f32 val, f32 maxVal, const glm::vec4& fillCol) {
+                const f32 ratio = (maxVal > 0.01f) ? std::clamp(val / maxVal, 0.0f, 1.0f) : 0.0f;
+                const f32 bx = px + kPad;
+                const f32 by = py + kPad + static_cast<f32>(row) * (kBarH + kBarGap);
+                appendTextQuad(uiVerts, bx, by, kBarW, kBarH, kFontSolidGlyph, glm::vec4{0.09f, 0.09f, 0.11f, 0.88f});
+                if (ratio > 0.001f) {
+                    appendTextQuad(uiVerts, bx + 1.0f, by + 1.0f, (kBarW - 2.0f) * ratio, kBarH - 2.0f, kFontSolidGlyph, fillCol);
+                }
+                char vBuf[32]{};
+                std::snprintf(vBuf, sizeof(vBuf), "%s %d", label, static_cast<int>(std::lround(val)));
+                appendTextString(uiFont_, uiVerts, bx + 6.0f, by + 2.5f, 0.90f, vBuf, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
+            };
+            drawVitalBar(0, "HP",   v.health,  v.maxHealth,  glm::vec4{0.84f, 0.24f, 0.24f, 0.94f});
+            drawVitalBar(1, "FOOD", v.hunger,  v.maxHunger,  glm::vec4{0.86f, 0.58f, 0.20f, 0.94f});
+            drawVitalBar(2, "STAM", v.stamina, v.maxStamina, v.exhausted
+                ? glm::vec4{0.72f, 0.36f, 0.28f, 0.94f}
+                : glm::vec4{0.26f, 0.78f, 0.54f, 0.94f});
+        }
+    }
+
+    if (renderWorldScene && drawMap && daylight.isMineLayer && !menuOpen && !loadingOpen) {
+        constexpr glm::vec4 kCaveMapBg{0.02f, 0.02f, 0.03f, 0.78f};
+        constexpr glm::vec4 kCaveMapBorder{1.0f, 1.0f, 1.0f, 0.24f};
+        constexpr glm::vec4 kCaveMapText{1.0f, 1.0f, 1.0f, 0.96f};
+        constexpr glm::vec4 kCaveMapTextDim{0.76f, 0.76f, 0.78f, 0.88f};
+
+        const f32 minDim = std::min(vw, vh);
+        const f32 mapPx = minDim * 0.78f;
+        const f32 mapTop = std::floor((vh - mapPx) * 0.5f);
+        const f32 mapBot = std::floor((vh + mapPx) * 0.5f);
+
+        char hdrBuf[96]{};
+        std::snprintf(hdrBuf, sizeof(hdrBuf), "CAVE MAP  -  LAYER %d: %s",
+                      std::max(daylight.mineFloor, 1),
+                      daylight.mineBiomeLabel ? daylight.mineBiomeLabel : "Underground");
+        const f32 hw = uiFont_.textWidth(hdrBuf, 1.1f) + 28.0f;
+        const f32 hh = 30.0f;
+        const f32 hx = std::floor((vw - hw) * 0.5f);
+        const f32 hy = std::max(8.0f, mapTop - hh - 10.0f);
+        appendTextQuad(uiVerts, hx - 1.0f, hy - 1.0f, hw + 2.0f, hh + 2.0f, kFontSolidGlyph, kCaveMapBorder);
+        appendTextQuad(uiVerts, hx, hy, hw, hh, kFontSolidGlyph, kCaveMapBg);
+        appendTextString(uiFont_, uiVerts, hx + 14.0f, hy + 7.0f, 1.1f, hdrBuf, kCaveMapText);
+
+        const char* leg = "Exit (Cyan)   |   Torch (Orange)   |   Ore (Amber/Blue)   |   [Scroll] Zoom   |   [M] Close";
+        const f32 lw = uiFont_.textWidth(leg, 0.9f) + 24.0f;
+        const f32 lh = 26.0f;
+        const f32 lx = std::floor((vw - lw) * 0.5f);
+        const f32 ly = std::min(vh - lh - 8.0f, mapBot + 10.0f);
+        appendTextQuad(uiVerts, lx - 1.0f, ly - 1.0f, lw + 2.0f, lh + 2.0f, kFontSolidGlyph, kCaveMapBorder);
+        appendTextQuad(uiVerts, lx, ly, lw, lh, kFontSolidGlyph, kCaveMapBg);
+        appendTextString(uiFont_, uiVerts, lx + 12.0f, ly + 6.0f, 0.9f, leg, kCaveMapTextDim);
+    }
+
+    if (renderWorldScene && !drawMap && !menuOpen && !loadingOpen) {
+        if (const auto* ctrl = registry.try_get<PlayerController>(cameraEntity)) {
             constexpr u32 kSlotCount = static_cast<u32>(kHotbarBlocks.size());
             constexpr f32 kSlotSize = 44.0f;
             constexpr f32 kSlotGap = 4.0f;
@@ -2931,67 +4283,40 @@ RenderStats Renderer::renderFrame(
                         ? glm::vec4{0.18f, 0.21f, 0.28f, 0.95f}
                         : glm::vec4{0.09f, 0.11f, 0.16f, 0.90f});
 
-                // Tool hotbar (1:Axe, 2:Pickaxe, 3:Shovel, 4:Chisel, 5:Box) in Heightmap Overworld
+                // Tool hotbar (1:Axe, 2:Pickaxe, 3:Shovel, 4:Chisel, 5:Box, 6:Waterwheel, 7:Mine Shaft) in Heightmap Overworld
+                // 3D models are rendered cleanly in the post-UI 3D Hotbar Model Pass below.
                 const bool showHmHotbar = (hotbarHud != nullptr && hotbarHud->isHeightmap);
-                if (showHmHotbar && i < 5U) {
+                if (showHmHotbar && i < 8U) {
                     const ToolType tool = toolForHotbarSlot(i);
-                    glm::vec4 badgeCol{0.18f, 0.18f, 0.20f, 0.88f};
-                    if (tool == ToolType::Axe) {
-                        badgeCol = glm::vec4{0.34f, 0.24f, 0.14f, 0.92f};
-                    } else if (tool == ToolType::Pickaxe) {
-                        badgeCol = glm::vec4{0.26f, 0.30f, 0.36f, 0.92f};
-                    } else if (tool == ToolType::Shovel) {
-                        badgeCol = glm::vec4{0.30f, 0.24f, 0.18f, 0.92f};
-                    } else if (tool == ToolType::CratePlacer) {
-                        badgeCol = glm::vec4{0.38f, 0.28f, 0.16f, 0.92f};
-                    }
-                    appendTextQuad(
-                        uiVerts, sx + 7.0f, sy + 12.0f, kSlotSize - 14.0f, 18.0f,
-                        kFontSolidGlyph, badgeCol);
-                    appendTextString(uiFont_,
-                        uiVerts, sx + 10.0f, sy + 17.0f, 1.0f,
-                        toolShortName(tool), glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
-                    if (tool == ToolType::Chisel) {
+                    if (playerController->carriedLogCount > 0) {
+            // Hide held tools while carrying logs!
+        } else if (tool == ToolType::Chisel) {
                         char szBuf[8]{};
                         std::snprintf(szBuf, sizeof(szBuf), "%dx", hotbarHud->chiselSizeIndex + 1);
                         appendTextString(uiFont_,
-                            uiVerts, sx + kSlotSize - 19.0f, sy + kSlotSize - 11.0f, 1.0f,
+                            uiVerts, sx + kSlotSize - 21.0f, sy + kSlotSize - 13.0f, 0.72f,
                             szBuf, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
                     } else if (tool == ToolType::Shovel) {
                         appendTextString(uiFont_,
-                            uiVerts, sx + kSlotSize - 24.0f, sy + kSlotSize - 11.0f, 0.95f,
+                            uiVerts, sx + kSlotSize - 26.0f, sy + kSlotSize - 13.0f, 0.68f,
                             hotbarHud->shovelFlattenMode ? "FLT" : "DIG",
                             glm::vec4{1.0f, 1.0f, 1.0f, 0.92f});
-                    }
-                } else {
-                    const BlockId bid = kHotbarBlocks[i];
-                    if (bid != BlockId::Air) {
-                        const glm::vec3 col = hotbarSwatchColor(bid);
-                        constexpr f32 kIconSize = 24.0f;
-                        const f32 ix = sx + (kSlotSize - kIconSize) * 0.5f;
-                        const f32 iy = sy + (kSlotSize - kIconSize) * 0.5f + 2.0f;
-
-                        if (bid == BlockId::Grass) {
-                            appendTextQuad(
-                                uiVerts, ix, iy, kIconSize, kIconSize, kFontSolidGlyph,
-                                glm::vec4{0.49f, 0.35f, 0.22f, 1.0f});
-                            appendTextQuad(
-                                uiVerts, ix, iy, kIconSize, 8.0f, kFontSolidGlyph,
-                                glm::vec4{col, 1.0f});
-                        } else {
-                            appendTextQuad(
-                                uiVerts, ix, iy, kIconSize, kIconSize, kFontSolidGlyph,
-                                glm::vec4{col, 1.0f});
-                            if (isLightEmitter(bid)) {
-                                appendTextQuad(
-                                    uiVerts, ix + 6.0f, iy + 6.0f, 12.0f, 12.0f, kFontSolidGlyph,
-                                    glm::vec4{1.0f, 0.98f, 0.92f, 0.85f});
-                            } else {
-                                appendTextQuad(
-                                    uiVerts, ix, iy + kIconSize - 6.0f, kIconSize, 6.0f, kFontSolidGlyph,
-                                    glm::vec4{col * 0.72f, 1.0f});
-                            }
-                        }
+                    } else if (tool == ToolType::MineShaft) {
+                        char shBuf[8]{};
+                        std::snprintf(shBuf, sizeof(shBuf), "%d", hotbarHud->mineShaftCount);
+                        appendTextString(uiFont_,
+                            uiVerts, sx + kSlotSize - 15.0f, sy + kSlotSize - 13.0f, 0.72f,
+                            shBuf, hotbarHud->mineShaftCount > 0
+                                ? glm::vec4{1.0f, 1.0f, 1.0f, 0.96f}
+                                : glm::vec4{0.92f, 0.52f, 0.45f, 0.92f});
+                    } else if (tool == ToolType::Torch) {
+                        char trBuf[8]{};
+                        std::snprintf(trBuf, sizeof(trBuf), "%d", hotbarHud->torchCount);
+                        appendTextString(uiFont_,
+                            uiVerts, sx + kSlotSize - 17.0f, sy + kSlotSize - 13.0f, 0.72f,
+                            trBuf, hotbarHud->torchCount > 0
+                                ? glm::vec4{1.0f, 0.88f, 0.52f, 0.98f}
+                                : glm::vec4{0.92f, 0.52f, 0.45f, 0.92f});
                     }
                 }
 
@@ -3001,8 +4326,8 @@ RenderStats Renderer::renderFrame(
                 appendTextString(uiFont_,
                     uiVerts,
                     sx + 3.0f,
-                    sy + 3.0f,
-                    1.0f,
+                    sy + 2.0f,
+                    0.72f,
                     keyLabel,
                     isSelected
                         ? glm::vec4{1.0f, 1.0f, 1.0f, 1.0f}
@@ -3054,6 +4379,8 @@ RenderStats Renderer::renderFrame(
                             hotbarHud->chiselSizeIndex + 1);
                     } else if (activeTool == ToolType::CratePlacer) {
                         std::snprintf(hint, sizeof(hint), "Storage Crate (9 Slots) | LMB: Place | [E]: Open");
+                    } else if (activeTool == ToolType::Waterwheel) {
+                        std::snprintf(hint, sizeof(hint), "Waterwheel (6 Wood) | LMB: Place | [R]: Rot | [E]: Inspect");
                     } else {
                         std::snprintf(hint, sizeof(hint), "Hold [B] for Build Wheel");
                     }
@@ -3118,6 +4445,81 @@ RenderStats Renderer::renderFrame(
         appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f, kFontSolidGlyph, kUiBorder);
         appendTextQuad(uiVerts, bx, by, boxW, boxH, kFontSolidGlyph, kUiBg);
         appendTextString(uiFont_, uiVerts, bx + 10.0f, by + 7.0f, kClkScale, clockText, kUiText);
+    }
+
+    // 1D. Soil Moisture Debug Overlay (toggled with [F9])
+    if (renderWorldScene && daylight.moistureDebug && !drawMap && !menuOpen && !loadingOpen) {
+        char mBuf[96]{};
+        if (daylight.probedMoisture >= 0.0f) {
+            std::snprintf(mBuf, sizeof(mBuf), "MOISTURE DEBUG [F9]  |  Soil: %.0f%%",
+                static_cast<f64>(std::clamp(daylight.probedMoisture, 0.0f, 1.0f) * 100.0f));
+        } else {
+            std::snprintf(mBuf, sizeof(mBuf), "MOISTURE DEBUG [F9]");
+        }
+        constexpr f32 kMScale = 1.05f;
+        const f32 textW = uiFont_.textWidth(mBuf, kMScale);
+        const f32 boxW = std::max(textW + 24.0f, 260.0f);
+        const f32 boxH = 44.0f;
+        const f32 bx = 14.0f;
+        const f32 by = 14.0f;
+        appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, bx, by, boxW, boxH, kFontSolidGlyph, kUiBg);
+        appendTextString(uiFont_, uiVerts, bx + 10.0f, by + 6.0f, kMScale, mBuf, kUiText);
+
+        // Dry (amber) -> Moist (emerald) -> Saturated (blue) legend bar
+        const f32 barX = bx + 10.0f;
+        const f32 barY = by + 28.0f;
+        const f32 barW = boxW - 20.0f;
+        constexpr i32 kSteps = 16;
+        const f32 segW = barW / static_cast<f32>(kSteps);
+        for (i32 s = 0; s < kSteps; ++s) {
+            const f32 t = static_cast<f32>(s) / static_cast<f32>(kSteps - 1);
+            const glm::vec3 c = (t < 0.5f)
+                ? glm::mix(glm::vec3{0.72f, 0.48f, 0.22f}, glm::vec3{0.18f, 0.76f, 0.44f}, t * 2.0f)
+                : glm::mix(glm::vec3{0.18f, 0.76f, 0.44f}, glm::vec3{0.10f, 0.46f, 1.00f}, (t - 0.5f) * 2.0f);
+            appendTextQuad(uiVerts, barX + static_cast<f32>(s) * segW, barY, segW + 0.5f, 8.0f,
+                kFontSolidGlyph, glm::vec4{c, 0.95f});
+        }
+        if (daylight.probedMoisture >= 0.0f) {
+            const f32 mx = barX + std::clamp(daylight.probedMoisture, 0.0f, 1.0f) * barW - 1.5f;
+            appendTextQuad(uiVerts, mx, barY - 2.0f, 3.0f, 12.0f, kFontSolidGlyph, kUiText);
+        }
+    }
+
+    // 1E. Targeted DroppedItem pickup prompt ([F] Pick up) near crosshair
+    if (renderWorldScene && !drawMap && !menuOpen && !loadingOpen) {
+        for (const auto [entity, drop] : registry.view<const DroppedItem>().each()) {
+            if (!drop.highlighted) continue;
+            const char* itemName = (drop.block == BlockId::Wood) ? "Wood" : "Item";
+            char pBuf[64]{};
+            std::snprintf(pBuf, sizeof(pBuf), "[F] Pick up %s x%d", itemName, drop.amount);
+            constexpr f32 kPScale = 1.05f;
+            const f32 tw = uiFont_.textWidth(pBuf, kPScale);
+            const f32 boxW = tw + 20.0f;
+            const f32 boxH = 26.0f;
+            const f32 bx = std::floor((vw - boxW) * 0.5f);
+            const f32 by = std::floor(vh * 0.5f + 26.0f);
+            appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f, kFontSolidGlyph, kUiBorder);
+            appendTextQuad(uiVerts, bx, by, boxW, boxH, kFontSolidGlyph, kUiBg);
+            appendTextString(uiFont_, uiVerts, bx + 10.0f, by + 6.0f, kPScale, pBuf, kUiText);
+            break;
+        }
+    }
+
+    // 1F. Targeted Mine Shaft prompt ([E] Enter Mine / Return to Overworld) near crosshair
+    if (renderWorldScene && daylight.targetedMineShaft.has_value() && !drawMap && !menuOpen && !loadingOpen) {
+        const char* pBuf = daylight.isMineLayer
+            ? "[E] Return to Overworld"
+            : "[E] Enter Mine  |  [Shift+X] Pick up";
+        constexpr f32 kPScale = 1.0f;
+        const f32 tw = uiFont_.textWidth(pBuf, kPScale);
+        const f32 boxW = tw + 20.0f;
+        const f32 boxH = 26.0f;
+        const f32 bx = std::floor((vw - boxW) * 0.5f);
+        const f32 by = std::floor(vh * 0.5f + 56.0f);
+        appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, bx, by, boxW, boxH, kFontSolidGlyph, kUiBg);
+        appendTextString(uiFont_, uiVerts, bx + 10.0f, by + 6.0f, kPScale, pBuf, kUiText);
     }
 
     // 2. Chat & Command Console Overlay (bottom-left, above hotbar clearance)
@@ -3355,37 +4757,268 @@ RenderStats Renderer::renderFrame(
             6.0f, 14.0f, kFontSolidGlyph, kUiText);
     }
 
-    // 4. Player Materials Bag Panel (repurposed from CraftUi, toggled via [C])
-    if (renderWorldScene && craftUi != nullptr && craftUi->isOpen() && hotbarHud != nullptr && !menuOpen && !loadingOpen) {
-        constexpr f32 kPanelW = 340.0f;
-        constexpr f32 kPanelH = 266.0f;
-        const f32 px = std::floor((vw - kPanelW) * 0.5f);
-        const f32 py = std::floor((vh - kPanelH) * 0.5f);
-        const UiRect closeRect = CraftUi::computeResourcesCloseRect(safeWidth, safeHeight);
+    // 3.5. Waterwheel Inspector Panel (monochrome theme, opened with [E])
+    if (renderWorldScene && waterwheelUi != nullptr && waterwheelUi->isOpen() &&
+        waterwheels != nullptr && !menuOpen && !loadingOpen) {
+        const WaterwheelState* activeWheel = nullptr;
+        for (const WaterwheelState& wh : *waterwheels) {
+            if (wh.wheelId == waterwheelUi->wheelId()) {
+                activeWheel = &wh;
+                break;
+            }
+        }
+        if (activeWheel != nullptr) {
+            const WaterwheelUiLayout layout = waterwheelUi->computeLayout(safeWidth, safeHeight);
+            const UiRect& pr = layout.panelRect;
+            appendTextQuad(uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f, kFontSolidGlyph, kUiBorder);
+            appendTextQuad(uiVerts, pr.x, pr.y, pr.w, pr.h, kFontSolidGlyph, kUiBg);
 
-        appendTextQuad(uiVerts, px - 1.0f, py - 1.0f, kPanelW + 2.0f, kPanelH + 2.0f, kFontSolidGlyph, kUiBorder);
-        appendTextQuad(uiVerts, px, py, kPanelW, kPanelH, kFontSolidGlyph, kUiBg);
-        appendTextString(uiFont_, uiVerts, px + 16.0f, py + 15.0f, 1.75f, "RESOURCES [C]", kUiText);
+            char header[64]{};
+            std::snprintf(header, sizeof(header), "WATERWHEEL #%u", activeWheel->wheelId);
+            appendTextString(uiFont_, uiVerts, pr.x + 16.0f, pr.y + 14.0f, 1.55f, header, kUiText);
 
+            const bool hoverClose = (waterwheelUi->hoveredButton() == 4);
+            appendTextQuad(uiVerts, layout.closeButtonRect.x, layout.closeButtonRect.y,
+                layout.closeButtonRect.w, layout.closeButtonRect.h, kFontSolidGlyph,
+                hoverClose ? kUiBtnHover : kUiBtn);
+            appendTextString(uiFont_, uiVerts, layout.closeButtonRect.x + 7.0f, layout.closeButtonRect.y + 5.0f, 1.3f, "X", kUiText);
+
+            appendTextQuad(uiVerts, pr.x + 14.0f, pr.y + 40.0f, pr.w - 28.0f, 1.0f, kFontSolidGlyph, kUiBorder);
+
+            const char* simState = activeWheel->offloaded
+                ? "OFFLOADED (COLD SIM)"
+                : (activeWheel->warmupTicksRemaining > 0 ? "WARM-UP" : "LIVE 20 Hz");
+            char lineBuf[96]{};
+            f32 rowY = pr.y + 52.0f;
+            std::snprintf(lineBuf, sizeof(lineBuf), "State: %s  |  %s", simState, wheelSubmergedName(activeWheel->submerged));
+            appendTextString(uiFont_, uiVerts, pr.x + 16.0f, rowY, 1.25f, lineBuf, kUiTextDim);
+            rowY += 22.0f;
+            std::snprintf(lineBuf, sizeof(lineBuf), "RPM: %.1f  (omega: %.2f rad/s)",
+                static_cast<f64>(activeWheel->rpm()), static_cast<f64>(activeWheel->omega));
+            appendTextString(uiFont_, uiVerts, pr.x + 16.0f, rowY, 1.30f, lineBuf, kUiText);
+            rowY += 22.0f;
+            std::snprintf(lineBuf, sizeof(lineBuf), "Torque: %.1f / Load: %.1f",
+                static_cast<f64>(activeWheel->rawTorque), static_cast<f64>(activeWheel->loadTorque));
+            appendTextString(uiFont_, uiVerts, pr.x + 16.0f, rowY, 1.30f, lineBuf, kUiText);
+            rowY += 22.0f;
+            std::snprintf(lineBuf, sizeof(lineBuf), "Flow Q: %.3f m3/s  |  Head dH: %.2f m",
+                static_cast<f64>(activeWheel->qSmooth), static_cast<f64>(activeWheel->headDrop));
+            appendTextString(uiFont_, uiVerts, pr.x + 16.0f, rowY, 1.25f, lineBuf, kUiTextDim);
+            rowY += 22.0f;
+            std::snprintf(lineBuf, sizeof(lineBuf), "Depth h: %.2f m  |  Power: %.1f",
+                static_cast<f64>(activeWheel->depth), static_cast<f64>(activeWheel->smoothedPower));
+            appendTextString(uiFont_, uiVerts, pr.x + 16.0f, rowY, 1.25f, lineBuf, kUiTextDim);
+
+            appendTextString(uiFont_, uiVerts, pr.x + 16.0f, layout.loadButtons[0].y - 18.0f, 1.15f,
+                "Test Machine Load (tau_load):", kUiTextDim);
+
+            constexpr std::array<const char*, 4> kLabels = {{"Idle 0", "Flume 15", "Saw 40", "Mill 75"}};
+            for (std::size_t i = 0; i < 4U; ++i) {
+                const UiRect& br = layout.loadButtons[i];
+                const bool isSel = std::abs(activeWheel->loadTorque - WaterwheelUi::kLoadPresets[i]) < 0.5f;
+                const bool isHov = (waterwheelUi->hoveredButton() == static_cast<int>(i));
+                appendTextQuad(uiVerts, br.x - 1.0f, br.y - 1.0f, br.w + 2.0f, br.h + 2.0f,
+                    kFontSolidGlyph, isSel ? kUiText : kUiBorder);
+                appendTextQuad(uiVerts, br.x, br.y, br.w, br.h,
+                    kFontSolidGlyph, (isHov || isSel) ? kUiBtnHover : kUiBtn);
+                const f32 tw = uiFont_.textWidth(kLabels[i], 1.1f);
+                appendTextString(uiFont_, uiVerts, std::floor(br.x + (br.w - tw) * 0.5f), br.y + 9.0f,
+                    1.1f, kLabels[i], kUiText);
+            }
+        }
+    }
+
+    // 4. Unified 8x4 Grid Inventory + Terraria-Style Crafting List (toggled via [C])
+    if (renderWorldScene && craftUi != nullptr && craftUi->isOpen() &&
+        hotbarHud != nullptr && hotbarHud->inventory != nullptr && !menuOpen && !loadingOpen) {
+        const PlayerInventory& inv = *hotbarHud->inventory;
+        const InventoryCraftLayout layout = craftUi->computeInventoryLayout(safeWidth, safeHeight, inv);
+        const UiRect& pr = layout.panelRect;
+        const UiRect& closeRect = layout.closeButtonRect;
+
+        // Outer monochrome backdrop + border
+        appendTextQuad(uiVerts, pr.x - 1.0f, pr.y - 1.0f, pr.w + 2.0f, pr.h + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, pr.x, pr.y, pr.w, pr.h, kFontSolidGlyph, kUiBg);
+        appendTextString(uiFont_, uiVerts, pr.x + 16.0f, pr.y + 14.0f, 1.25f, "INVENTORY & CRAFTING [C]", kUiText);
+
+        // Close [X] button
+        appendTextQuad(uiVerts, closeRect.x - 1.0f, closeRect.y - 1.0f, closeRect.w + 2.0f, closeRect.h + 2.0f,
+                       kFontSolidGlyph, kUiBorder);
         appendTextQuad(uiVerts, closeRect.x, closeRect.y, closeRect.w, closeRect.h,
                        kFontSolidGlyph, craftUi->hoveredClose() ? kUiBtnHover : kUiBtn);
-        appendTextString(uiFont_, uiVerts, closeRect.x + 7.0f, closeRect.y + 5.0f, 1.5f, "X", kUiText);
+        appendTextString(uiFont_, uiVerts, closeRect.x + 8.0f, closeRect.y + 4.0f, 1.0f, "X", kUiText);
 
-        constexpr std::array<ResourceId, 6> kList = {{
-            ResourceId::Wood,
-            ResourceId::Stone,
-            ResourceId::Dirt,
-            ResourceId::CopperOre,
-            ResourceId::IronOre,
-            ResourceId::Food,
-        }};
-        for (std::size_t i = 0; i < kList.size(); ++i) {
-            const f32 ry = py + 54.0f + static_cast<f32>(i) * 32.0f;
-            appendTextQuad(uiVerts, px + 16.0f, ry, kPanelW - 32.0f, 26.0f, kFontSolidGlyph, kUiBtn);
-            char rBuf[64]{};
-            std::snprintf(rBuf, sizeof(rBuf), "%-14s  x%d",
-                          resourceName(kList[i]), hotbarHud->materials.get(kList[i]));
-            appendTextString(uiFont_, uiVerts, px + 26.0f, ry + 8.0f, 1.35f, rBuf, kUiText);
+        // Top section: 8x4 (32-slot) Inventory Grid
+        for (std::size_t i = 0U; i < PlayerInventory::kSlotCount; ++i) {
+            const UiRect& sr = layout.gridSlotRects[i];
+            const InventorySlot& slot = inv.slot(i);
+            const bool hovered = (craftUi->hoveredGridSlot() == static_cast<int>(i));
+
+            appendTextQuad(uiVerts, sr.x - 1.0f, sr.y - 1.0f, sr.w + 2.0f, sr.h + 2.0f,
+                           kFontSolidGlyph, hovered ? kUiText : kUiBorder);
+            appendTextQuad(uiVerts, sr.x, sr.y, sr.w, sr.h,
+                           kFontSolidGlyph, hovered ? kUiBtnHover : kUiBtn);
+
+            if (!slot.empty()) {
+                const glm::vec3 sw = inventoryItemSwatchColor(slot.item);
+                const f32 swSize = 18.0f;
+                appendTextQuad(uiVerts,
+                               std::floor(sr.x + (sr.w - swSize) * 0.5f),
+                               sr.y + 7.0f,
+                               swSize, swSize,
+                               kFontSolidGlyph, glm::vec4{sw.r, sw.g, sw.b, 0.96f});
+                const char* code = inventoryItemShortCode(slot.item);
+                const f32 codeW = uiFont_.textWidth(code, 0.78f);
+                appendTextString(uiFont_, uiVerts,
+                                 std::floor(sr.x + (sr.w - codeW) * 0.5f),
+                                 sr.y + 28.0f,
+                                 0.78f, code, kUiText);
+                char cntBuf[16]{};
+                std::snprintf(cntBuf, sizeof(cntBuf), "%d", slot.count);
+                const f32 cw = uiFont_.textWidth(cntBuf, 0.80f);
+                appendTextString(uiFont_, uiVerts,
+                                 std::floor(sr.x + sr.w - cw - 5.0f),
+                                 sr.y + sr.h - 15.0f,
+                                 0.80f, cntBuf, kUiTextDim);
+            }
+        }
+
+        // Bottom-Left: Terraria-Style Scrollable Crafting List
+        const UiRect& lp = layout.listPanelRect;
+        appendTextQuad(uiVerts, lp.x - 1.0f, lp.y - 1.0f, lp.w + 2.0f, lp.h + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, lp.x, lp.y, lp.w, lp.h, kFontSolidGlyph, glm::vec4{0.03f, 0.03f, 0.04f, 0.84f});
+        appendTextString(uiFont_, uiVerts, lp.x + 10.0f, lp.y + 11.0f, 1.05f, "CRAFTING", kUiText);
+
+        // Filter buttons: ALL / ABLE
+        const auto drawFilterBtn = [&](const UiRect& r, const char* txt, bool active, bool hov) {
+            appendTextQuad(uiVerts, r.x - 1.0f, r.y - 1.0f, r.w + 2.0f, r.h + 2.0f,
+                           kFontSolidGlyph, active ? kUiText : kUiBorder);
+            appendTextQuad(uiVerts, r.x, r.y, r.w, r.h,
+                           kFontSolidGlyph, (hov || active) ? kUiBtnHover : kUiBtn);
+            const f32 tw = uiFont_.textWidth(txt, 0.82f);
+            appendTextString(uiFont_, uiVerts, std::floor(r.x + (r.w - tw) * 0.5f), r.y + 5.0f,
+                             0.82f, txt, active ? kUiText : kUiTextDim);
+        };
+        drawFilterBtn(layout.filterAllRect, "ALL", !craftUi->craftableOnly(), craftUi->hoveredFilterAll());
+        drawFilterBtn(layout.filterCraftableRect, "ABLE", craftUi->craftableOnly(), craftUi->hoveredFilterCraftable());
+
+        const auto& recipes = defaultCraftRecipes();
+        if (layout.visibleRows.empty()) {
+            appendTextString(uiFont_, uiVerts, lp.x + 12.0f, lp.y + 52.0f, 0.92f,
+                             "No craftable items.", kUiTextDim);
+        } else {
+            for (std::size_t i = 0U; i < layout.visibleRows.size(); ++i) {
+                const VisibleCraftRow& row = layout.visibleRows[i];
+                const CraftRecipe& rec = recipes[row.recipeIndex];
+                const bool hov = (craftUi->hoveredListRow() == static_cast<int>(i));
+                appendTextQuad(uiVerts, row.rect.x - 1.0f, row.rect.y - 1.0f, row.rect.w + 2.0f, row.rect.h + 2.0f,
+                               kFontSolidGlyph, row.selected ? kUiText : kUiBorder);
+                appendTextQuad(uiVerts, row.rect.x, row.rect.y, row.rect.w, row.rect.h,
+                               kFontSolidGlyph, (row.selected || hov) ? kUiBtnHover : kUiBtn);
+
+                const glm::vec3 sw = inventoryItemSwatchColor(rec.outputItem);
+                appendTextQuad(uiVerts, row.rect.x + 8.0f, row.rect.y + 10.0f, 14.0f, 14.0f,
+                               kFontSolidGlyph, glm::vec4{sw.r, sw.g, sw.b, row.craftable ? 0.98f : 0.45f});
+
+                char rowBuf[64]{};
+                std::snprintf(rowBuf, sizeof(rowBuf), "%s  x%d", rec.name, rec.outputCount);
+                appendTextString(uiFont_, uiVerts, row.rect.x + 28.0f, row.rect.y + 10.0f, 0.95f,
+                                 rowBuf, row.craftable ? kUiText : kUiTextDim);
+
+                if (row.craftable) {
+                    const char* ok = "OK";
+                    const f32 ow = uiFont_.textWidth(ok, 0.80f);
+                    appendTextString(uiFont_, uiVerts, row.rect.x + row.rect.w - ow - 8.0f, row.rect.y + 11.0f,
+                                     0.80f, ok, glm::vec4{0.62f, 0.96f, 0.72f, 0.95f});
+                }
+            }
+        }
+
+        // Bottom-Right: Selected Recipe Detail & CRAFT buttons
+        const UiRect& dp = layout.detailPanelRect;
+        appendTextQuad(uiVerts, dp.x - 1.0f, dp.y - 1.0f, dp.w + 2.0f, dp.h + 2.0f, kFontSolidGlyph, kUiBorder);
+        appendTextQuad(uiVerts, dp.x, dp.y, dp.w, dp.h, kFontSolidGlyph, glm::vec4{0.03f, 0.03f, 0.04f, 0.84f});
+
+        if (layout.selectedRecipeIndex.has_value() && *layout.selectedRecipeIndex < recipes.size()) {
+            const CraftRecipe& rec = recipes[*layout.selectedRecipeIndex];
+            const glm::vec3 sw = inventoryItemSwatchColor(rec.outputItem);
+            appendTextQuad(uiVerts, dp.x + 12.0f, dp.y + 12.0f, 18.0f, 18.0f,
+                           kFontSolidGlyph, glm::vec4{sw.r, sw.g, sw.b, 0.98f});
+            char titleBuf[64]{};
+            std::snprintf(titleBuf, sizeof(titleBuf), "%s (x%d)", rec.name, rec.outputCount);
+            appendTextString(uiFont_, uiVerts, dp.x + 38.0f, dp.y + 13.0f, 1.12f, titleBuf, kUiText);
+
+            if (rec.hint != nullptr && rec.hint[0] != '\0') {
+                appendTextString(uiFont_, uiVerts, dp.x + 12.0f, dp.y + 38.0f, 0.82f, rec.hint, kUiTextDim);
+            }
+
+            appendTextString(uiFont_, uiVerts, dp.x + 12.0f, dp.y + 62.0f, 0.88f, "INGREDIENTS:", kUiTextDim);
+            for (u8 k = 0U; k < rec.ingredientCount && k < rec.ingredients.size(); ++k) {
+                const CraftIngredient& ing = rec.ingredients[k];
+                const i32 owned = inv.countOf(ing.item);
+                const bool enough = (owned >= ing.count);
+                char ingBuf[64]{};
+                std::snprintf(ingBuf, sizeof(ingBuf), "%-14s  %d / %d",
+                              inventoryItemName(ing.item), owned, ing.count);
+                appendTextString(uiFont_, uiVerts, dp.x + 16.0f, dp.y + 84.0f + static_cast<f32>(k) * 22.0f,
+                                 0.94f, ingBuf,
+                                 enough ? kUiText : glm::vec4{0.96f, 0.50f, 0.45f, 0.95f});
+            }
+
+            char ownedBuf[48]{};
+            std::snprintf(ownedBuf, sizeof(ownedBuf), "In Bag: %d", inv.countOf(rec.outputItem));
+            appendTextString(uiFont_, uiVerts, dp.x + 12.0f, layout.craftOneRect.y - 22.0f, 0.88f, ownedBuf, kUiTextDim);
+
+            // CRAFT (1x) and x5 buttons
+            const auto drawCraftBtn = [&](const UiRect& br, const char* label, bool hov) {
+                appendTextQuad(uiVerts, br.x - 1.0f, br.y - 1.0f, br.w + 2.0f, br.h + 2.0f,
+                               kFontSolidGlyph, layout.canCraftSelected ? kUiText : kUiBorder);
+                appendTextQuad(uiVerts, br.x, br.y, br.w, br.h,
+                               kFontSolidGlyph, (hov && layout.canCraftSelected) ? kUiBtnHover : kUiBtn);
+                const f32 bw = uiFont_.textWidth(label, 0.96f);
+                appendTextString(uiFont_, uiVerts, std::floor(br.x + (br.w - bw) * 0.5f), br.y + 9.0f,
+                                 0.96f, label, layout.canCraftSelected ? kUiText : kUiTextDim);
+            };
+            drawCraftBtn(layout.craftOneRect, "CRAFT", craftUi->hoveredCraftOne());
+            drawCraftBtn(layout.craftFiveRect, "x5", craftUi->hoveredCraftFive());
+        } else {
+            appendTextString(uiFont_, uiVerts, dp.x + 14.0f, dp.y + 20.0f, 0.95f,
+                             "Select a recipe from the list.", kUiTextDim);
+        }
+
+        // Hover Tooltip for Grid Slots (when not dragging)
+        if (hotbarHud->cursorHeld.empty() && craftUi->hoveredGridSlot() >= 0 &&
+            craftUi->hoveredGridSlot() < static_cast<int>(PlayerInventory::kSlotCount)) {
+            const InventorySlot& hs = inv.slot(static_cast<std::size_t>(craftUi->hoveredGridSlot()));
+            if (!hs.empty()) {
+                char tipBuf[64]{};
+                std::snprintf(tipBuf, sizeof(tipBuf), "%s  x%d", inventoryItemName(hs.item), hs.count);
+                const f32 tw = uiFont_.textWidth(tipBuf, 0.92f) + 18.0f;
+                const f32 th = 24.0f;
+                const f32 tx = std::clamp(craftUi->mouseX() + 14.0f, 6.0f, vw - tw - 6.0f);
+                const f32 ty = std::clamp(craftUi->mouseY() - 28.0f, 6.0f, vh - th - 6.0f);
+                appendTextQuad(uiVerts, tx - 1.0f, ty - 1.0f, tw + 2.0f, th + 2.0f, kFontSolidGlyph, kUiBorder);
+                appendTextQuad(uiVerts, tx, ty, tw, th, kFontSolidGlyph, kUiBg);
+                appendTextString(uiFont_, uiVerts, tx + 9.0f, ty + 5.0f, 0.92f, tipBuf, kUiText);
+            }
+        }
+
+        // Floating Held Item following cursor during click-to-move/swap
+        if (!hotbarHud->cursorHeld.empty()) {
+            const InventorySlot& ch = hotbarHud->cursorHeld;
+            const f32 cx = craftUi->mouseX() + 10.0f;
+            const f32 cy = craftUi->mouseY() + 10.0f;
+            const f32 cw = 68.0f;
+            const f32 chH = 38.0f;
+            const glm::vec3 sw = inventoryItemSwatchColor(ch.item);
+            appendTextQuad(uiVerts, cx - 1.0f, cy - 1.0f, cw + 2.0f, chH + 2.0f, kFontSolidGlyph, kUiText);
+            appendTextQuad(uiVerts, cx, cy, cw, chH, kFontSolidGlyph, kUiBg);
+            appendTextQuad(uiVerts, cx + 6.0f, cy + 7.0f, 10.0f, 10.0f,
+                           kFontSolidGlyph, glm::vec4{sw.r, sw.g, sw.b, 0.98f});
+            appendTextString(uiFont_, uiVerts, cx + 20.0f, cy + 6.0f, 0.88f, inventoryItemShortCode(ch.item), kUiText);
+            char hBuf[16]{};
+            std::snprintf(hBuf, sizeof(hBuf), "%d", ch.count);
+            appendTextString(uiFont_, uiVerts, cx + 20.0f, cy + 21.0f, 0.82f, hBuf, kUiTextDim);
         }
     }
 
@@ -3416,8 +5049,8 @@ RenderStats Renderer::renderFrame(
         appendTextString(uiFont_, uiVerts, std::floor(wl.centerX - cbw * 0.5f), wl.centerY + 8.0f, 1.0f,
                          costBuf, (have >= cost) ? kUiTextDim : glm::vec4{1.0f, 0.55f, 0.45f, 0.95f});
 
-        constexpr std::array<const char*, 4> kPieceLabels = {{"FLOOR", "WALL", "RAMP", "ROOF"}};
-        for (std::size_t i = 0; i < 4U; ++i) {
+        constexpr std::array<const char*, 7> kPieceLabels = {{"FLOOR", "WALL", "RAMP", "ROOF", "PILLAR", "DOOR", "WINDOW"}};
+        for (std::size_t i = 0; i < 7U; ++i) {
             const UiRect& r = wl.pieceRects[i];
             const bool active = (static_cast<std::size_t>(selType) == i);
             appendTextQuad(uiVerts, r.x - 1.0f, r.y - 1.0f, r.w + 2.0f, r.h + 2.0f,
@@ -3759,6 +5392,185 @@ RenderStats Renderer::renderFrame(
         glEnable(GL_DEPTH_TEST);
     }
 
+    // 3D Hotbar Item Models (renders real tool / imported .obj / crate / waterwheel / voxel block meshes)
+    if (renderWorldScene && !drawMap && !menuOpen && !loadingOpen) {
+        if (const auto* ctrl = registry.try_get<PlayerController>(cameraEntity)) {
+            constexpr u32 kSlotCount = static_cast<u32>(kHotbarBlocks.size());
+            constexpr f32 kSlotSize = 44.0f;
+            constexpr f32 kSlotGap = 4.0f;
+            constexpr f32 kPad = 6.0f;
+            constexpr f32 kTotalW =
+                static_cast<f32>(kSlotCount) * kSlotSize +
+                static_cast<f32>(kSlotCount - 1U) * kSlotGap +
+                kPad * 2.0f;
+            constexpr f32 kTotalH = kSlotSize + kPad * 2.0f;
+            const f32 barX = std::floor((vw - kTotalW) * 0.5f);
+            const f32 barY = vh - kTotalH - 14.0f;
+            const u32 selectedIdx = ctrl->hotbarIndex % kSlotCount;
+            const bool showHmHotbar = (hotbarHud != nullptr && hotbarHud->isHeightmap);
+
+            glEnable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
+            glEnable(GL_SCISSOR_TEST);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glUseProgram(entityProgram_.id());
+            const glm::mat4 proj = glm::ortho(-1.0f, 1.0f, -1.0f, 1.0f, -4.0f, 4.0f);
+            const glm::mat4 view = glm::mat4{1.0f};
+            const glm::mat4 vp = proj * view;
+            const glm::vec3 camOrigin{0.0f, 0.0f, 2.5f};
+            const glm::vec3 studioSun = glm::normalize(glm::vec3{0.45f, 0.78f, 0.62f});
+            const glm::vec3 studioSky{0.82f, 0.86f, 0.92f};
+            const glm::vec3 zeroLight{0.0f};
+            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(vp));
+            glProgramUniform3fv(entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camOrigin));
+            glProgramUniform3fv(entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(studioSky));
+            glProgramUniform3fv(entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(studioSun));
+            glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, 1.25f);
+            glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, 100.0f);
+            glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, 200.0f);
+            glProgramUniform3fv(entityProgram_.id(), locEntityBlockLight_, 1, glm::value_ptr(zeroLight));
+            glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+            glProgramUniform1i(entityProgram_.id(), locEntityShadowsEnabled_, 0);
+            if (locUsePlayerSkin_ >= 0) {
+                glProgramUniform1i(entityProgram_.id(), locUsePlayerSkin_, 0);
+            }
+
+            auto drawCubePart = [&](const glm::mat4& m, const glm::vec3& color) {
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(m));
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(color));
+                glBindVertexArray(cubeVao_.id());
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+            };
+
+            constexpr std::array<glm::vec3, 5> kToolPartColors{{
+                {0.44f, 0.25f, 0.12f},
+                {0.20f, 0.12f, 0.07f},
+                {0.39f, 0.45f, 0.49f},
+                {0.69f, 0.75f, 0.78f},
+                {0.55f, 0.37f, 0.18f},
+            }};
+
+            for (u32 i = 0; i < kSlotCount; ++i) {
+                const bool isToolSlot = (showHmHotbar && i < 8U);
+                const BlockId bid = kHotbarBlocks[i];
+                if (!isToolSlot && bid == BlockId::Air) {
+                    continue;
+                }
+                const bool isSelected = (i == selectedIdx);
+                const f32 sx = barX + kPad + static_cast<f32>(i) * (kSlotSize + kSlotGap);
+                const f32 sy = barY + kPad;
+                const i32 vx = static_cast<i32>(std::floor(sx + 2.0f));
+                const i32 vy = static_cast<i32>(std::floor(vh - (sy + kSlotSize - 2.0f)));
+                const i32 vs = static_cast<i32>(std::floor(kSlotSize - 4.0f));
+                glViewport(vx, vy, vs, vs);
+                glScissor(vx, vy, vs, vs);
+                glClear(GL_DEPTH_BUFFER_BIT);
+
+                const f32 spin = isSelected ? static_cast<f32>(nowSec * 1.15) : 0.0f;
+
+                if (isToolSlot) {
+                    const ToolType tool = toolForHotbarSlot(i);
+                    if (tool >= ToolType::Axe && tool <= ToolType::Chisel) {
+                        glm::mat4 model = glm::mat4{1.0f};
+                        model = glm::translate(model, glm::vec3{0.05f, -0.58f, 0.0f});
+                        model = glm::rotate(model, glm::radians(-34.0f), glm::vec3{0.0f, 0.0f, 1.0f});
+                        model = glm::rotate(model, glm::radians(24.0f) + spin, glm::vec3{0.0f, 1.0f, 0.0f});
+                        const f32 scale = (tool == ToolType::Chisel) ? 1.85f : 1.65f;
+                        model = glm::scale(model, glm::vec3{scale});
+
+                        if (const auto* mesh = importedTool(tool)) {
+                            const glm::vec3 color{0.62f, 0.66f, 0.72f};
+                            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
+                            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(color));
+                            glBindVertexArray(mesh->vao.id());
+                            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mesh->vertexCount));
+                        } else {
+                            const auto& parts = toolMeshes_[static_cast<std::size_t>(tool) - 1U];
+                            for (std::size_t p = 0; p < parts.size(); ++p) {
+                                if (!parts[p].vertexCount) continue;
+                                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(model));
+                                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(kToolPartColors[p]));
+                                glBindVertexArray(parts[p].vao.id());
+                                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(parts[p].vertexCount));
+                            }
+                        }
+                    } else if (tool == ToolType::CratePlacer) {
+                        glm::mat4 base = glm::mat4{1.0f};
+                        base = glm::rotate(base, glm::radians(24.0f), glm::vec3{1.0f, 0.0f, 0.0f});
+                        base = glm::rotate(base, glm::radians(38.0f) + spin, glm::vec3{0.0f, 1.0f, 0.0f});
+                        base = glm::scale(base, glm::vec3{0.88f});
+                        drawCubePart(base, glm::vec3{0.58f, 0.39f, 0.21f});
+                        drawCubePart(glm::scale(base, glm::vec3{1.06f, 0.16f, 1.06f}), glm::vec3{0.34f, 0.22f, 0.11f});
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{1.08f, 0.12f, 1.08f}), glm::vec3{0.0f, 3.0f, 0.0f}),
+                                     glm::vec3{0.28f, 0.18f, 0.09f});
+                    } else if (tool == ToolType::Waterwheel) {
+                        glm::mat4 base = glm::mat4{1.0f};
+                        base = glm::rotate(base, glm::radians(20.0f), glm::vec3{1.0f, 0.0f, 0.0f});
+                        base = glm::rotate(base, glm::radians(-34.0f) + spin * 0.4f, glm::vec3{0.0f, 1.0f, 0.0f});
+                        base = glm::rotate(base, static_cast<f32>(nowSec * (isSelected ? 1.8 : 0.7)), glm::vec3{0.0f, 0.0f, 1.0f});
+                        const glm::vec3 woodDark{0.38f, 0.24f, 0.12f};
+                        const glm::vec3 woodLight{0.58f, 0.38f, 0.20f};
+                        const glm::vec3 iron{0.28f, 0.30f, 0.34f};
+                        // Hub & axle
+                        drawCubePart(glm::scale(base, glm::vec3{0.26f, 0.26f, 0.56f}), iron);
+                        // 8 spokes + paddles
+                        for (int k = 0; k < 8; ++k) {
+                            const f32 ang = static_cast<f32>(k) * 0.78539816f;
+                            const glm::mat4 spoke = glm::rotate(base, ang, glm::vec3{0.0f, 0.0f, 1.0f});
+                            drawCubePart(glm::scale(spoke, glm::vec3{0.10f, 1.24f, 0.16f}), woodDark);
+                            const glm::mat4 paddle = glm::translate(spoke, glm::vec3{0.0f, 0.62f, 0.0f});
+                            drawCubePart(glm::scale(paddle, glm::vec3{0.32f, 0.10f, 0.44f}), woodLight);
+                        }
+                    } else if (tool == ToolType::MineShaft) {
+                        glm::mat4 base = glm::mat4{1.0f};
+                        base = glm::rotate(base, glm::radians(26.0f), glm::vec3{1.0f, 0.0f, 0.0f});
+                        base = glm::rotate(base, glm::radians(38.0f) + spin, glm::vec3{0.0f, 1.0f, 0.0f});
+                        base = glm::scale(base, glm::vec3{0.58f});
+                        const glm::vec3 stone{0.46f, 0.48f, 0.52f};
+                        const glm::vec3 dark{0.05f, 0.05f, 0.07f};
+                        const glm::vec3 timber{0.44f, 0.28f, 0.15f};
+                        drawCubePart(glm::scale(base, glm::vec3{1.3f, 0.16f, 1.3f}), dark);
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{1.5f, 0.38f, 0.26f}), glm::vec3{0.0f, 0.25f, -2.5f}), stone);
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{1.5f, 0.38f, 0.26f}), glm::vec3{0.0f, 0.25f,  2.5f}), stone);
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{0.26f, 0.38f, 1.0f}), glm::vec3{-2.5f, 0.25f, 0.0f}), stone);
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{0.26f, 0.38f, 1.0f}), glm::vec3{ 2.5f, 0.25f, 0.0f}), stone);
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{0.18f, 1.15f, 0.18f}), glm::vec3{-3.4f, 0.42f, -3.4f}), timber);
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{0.18f, 1.15f, 0.18f}), glm::vec3{ 3.4f, 0.42f, -3.4f}), timber);
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{1.45f, 0.18f, 0.22f}), glm::vec3{0.0f, 5.2f, -2.8f}), timber);
+                    } else if (tool == ToolType::Torch) {
+                        glm::mat4 base = glm::mat4{1.0f};
+                        base = glm::rotate(base, glm::radians(18.0f), glm::vec3{1.0f, 0.0f, 0.0f});
+                        base = glm::rotate(base, glm::radians(-22.0f), glm::vec3{0.0f, 0.0f, 1.0f});
+                        base = glm::rotate(base, spin, glm::vec3{0.0f, 1.0f, 0.0f});
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{0.18f, 1.05f, 0.18f}), glm::vec3{0.0f, -0.10f, 0.0f}),
+                                     glm::vec3{0.48f, 0.29f, 0.14f});
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{0.30f, 0.34f, 0.30f}), glm::vec3{0.0f, 1.75f, 0.0f}),
+                                     glm::vec3{1.00f, 0.72f, 0.20f});
+                    }
+                } else {
+                    const glm::vec3 col = hotbarSwatchColor(bid);
+                    glm::mat4 base = glm::mat4{1.0f};
+                    base = glm::rotate(base, glm::radians(26.0f), glm::vec3{1.0f, 0.0f, 0.0f});
+                    base = glm::rotate(base, glm::radians(40.0f) + spin, glm::vec3{0.0f, 1.0f, 0.0f});
+                    base = glm::scale(base, glm::vec3{0.84f});
+                    if (bid == BlockId::Grass) {
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{1.0f, 0.72f, 1.0f}), glm::vec3{0.0f, -0.19f, 0.0f}),
+                                     glm::vec3{0.49f, 0.35f, 0.22f});
+                        drawCubePart(glm::translate(glm::scale(base, glm::vec3{1.0f, 0.28f, 1.0f}), glm::vec3{0.0f, 1.28f, 0.0f}),
+                                     col);
+                    } else if (isLightEmitter(bid)) {
+                        drawCubePart(base, col * 1.15f);
+                        drawCubePart(glm::scale(base, glm::vec3{0.55f}), glm::vec3{1.0f, 0.98f, 0.92f});
+                    } else {
+                        drawCubePart(base, col);
+                    }
+                }
+            }
+            glDisable(GL_SCISSOR_TEST);
+            glViewport(0, 0, safeWidth, safeHeight);
+        }
+    }
+
     glEnable(GL_CULL_FACE);
     glBindVertexArray(0);
     return stats;
@@ -3865,49 +5677,64 @@ void Renderer::renderAnimationEditor(const AnimationEditor& editor, i32 width, i
     glDisable(GL_SCISSOR_TEST); glViewport(0,0,w,h); glDisable(GL_CULL_FACE);
     std::vector<TextVertex> verts;
     const auto rect=[&](UiRect r, glm::vec4 col){ appendTextQuad(verts,r.x,r.y,r.w,r.h,kFontSolidGlyph,col); };
+    constexpr f32 kAnimTextScale = 1.15f;
+    constexpr f32 kAnimHeaderScale = 1.25f;
+    constexpr f32 kAnimBtnScale = 1.05f;
+    constexpr glm::vec4 kAnimTextDim{0.76f, 0.76f, 0.78f, 0.88f};
+    const auto labelScaledCol=[&](f32 x,f32 y,f32 sc,const std::string& s,glm::vec4 col) {
+        appendTextString(uiFont_,verts,std::floor(x),std::floor(y),sc,s.c_str(),col);
+    };
+    const auto labelScaled=[&](f32 x,f32 y,f32 sc,const std::string& s) {
+        labelScaledCol(x,y,sc,s,kUiText);
+    };
     const auto label=[&](f32 x,f32 y,const std::string& s) {
-        appendTextString(uiFont_,verts,x,y,1.0f,s.c_str(),kUiText);
+        labelScaled(x,y,kAnimTextScale,s);
+    };
+    const auto labelCentered=[&](UiRect r,f32 sc,const std::string& s) {
+        const f32 tw = uiFont_.textWidth(s, sc);
+        const f32 textH = kUiFontLogicalSize * sc;
+        labelScaled(r.x + (r.w - tw) * 0.5f, r.y + (r.h - textH) * 0.5f - 1.0f, sc, s);
     };
     rect(l.hierarchy,kUiBg); rect(l.properties,kUiBg); rect(l.timeline,kUiBg);
     for (i32 i=0;i<static_cast<i32>(kAnimationTargetCount);++i) {
         auto r=l.target(i); rect(r,static_cast<i32>(editor.target())==i ? kUiBtnHover : kUiBtn);
-        label(r.x+5,r.y+8,animationName(static_cast<AnimationTarget>(i)));
+        labelCentered(r,kAnimBtnScale,animationName(static_cast<AnimationTarget>(i)));
     }
-    rect(l.control(11),kUiBtn); label(l.control(11).x+12,16,"Menu");
-    rect(l.control(12),kUiBtnHover); label(l.control(12).x+8,16,editor.firstPerson() ? "FPS" : "TPS");
-    label(10,l.hierarchy.y+10,"HIERARCHY");
+    rect(l.control(11),kUiBtn); labelCentered(l.control(11),kAnimBtnScale,"Menu");
+    rect(l.control(12),kUiBtnHover); labelCentered(l.control(12),kAnimBtnScale,editor.firstPerson() ? "FPS" : "TPS");
+    labelScaled(12,l.hierarchy.y+12,kAnimHeaderScale,"HIERARCHY");
     const auto& nodesForUi=animationRig(editor.target());
     for (i32 row=0;row<editor.jointCount();++row) {
         const auto i=static_cast<std::size_t>(editor.jointIndex(row));
         auto r=l.joint(row);
         if (static_cast<i32>(i)==editor.joint()) rect(r,kUiBtnHover);
-        label(r.x+6+static_cast<f32>(nodesForUi[i].parent>=0 ? 10 : 0),r.y+2,nodesForUi[i].name);
+        labelScaled(r.x+6+static_cast<f32>(nodesForUi[i].parent>=0 ? 12 : 0),r.y+4,kAnimTextScale,nodesForUi[i].name);
     }
-    label(l.properties.x+12,l.properties.y+12,editor.moving() ? "MOVE / LOCAL OFFSET" : "ROTATE / DEGREES");
+    labelScaled(l.properties.x+14,l.properties.y+14,kAnimHeaderScale,editor.moving() ? "MOVE / LOCAL OFFSET" : "ROTATE / DEGREES");
     const auto pose=editor.pose();
     if (!pose.empty()) for (i32 i=0;i<3;++i) {
         auto r=l.field(i); rect(r,editor.activeField()==i ? kUiBtnHover : kUiBtn);
         char buf[64]{};
         const auto& v=editor.moving() ? pose[static_cast<std::size_t>(editor.joint())].translation : pose[static_cast<std::size_t>(editor.joint())].rotation;
         std::snprintf(buf,sizeof(buf),"%c  %.3f",static_cast<int>('X'+i),static_cast<double>(v[i]));
-        label(r.x+8,r.y+5,editor.activeField()==i ? number : buf);
+        labelScaled(r.x+10,r.y+9,kAnimTextScale,editor.activeField()==i ? number : buf);
     }
-    label(l.properties.x+12,l.properties.y+180,"F: FPS / TPS");
-    label(l.properties.x+12,l.properties.y+202,editor.firstPerson() ? "Camera locked to eyes" : "RMB: orbit");
-    label(l.properties.x+12,l.properties.y+224,editor.firstPerson() ? "Shared player rig" : "MMB: pan / wheel: zoom");
-    label(l.properties.x+12,l.properties.y+246,"Drag axis to edit");
-    label(l.properties.x+12,l.properties.y+278,editor.status());
+    labelScaledCol(l.properties.x+14,l.properties.y+204,kAnimBtnScale,"F: FPS / TPS",kAnimTextDim);
+    labelScaledCol(l.properties.x+14,l.properties.y+230,kAnimBtnScale,editor.firstPerson() ? "Camera locked to eyes" : "RMB: orbit",kAnimTextDim);
+    labelScaledCol(l.properties.x+14,l.properties.y+256,kAnimBtnScale,editor.firstPerson() ? "Shared player rig" : "MMB: pan / wheel: zoom",kAnimTextDim);
+    labelScaledCol(l.properties.x+14,l.properties.y+282,kAnimBtnScale,"Drag axis to edit",kAnimTextDim);
+    label(l.properties.x+14,l.properties.y+318,editor.status());
     constexpr std::array<const char*,11> labels{{"Play/Pause","Key","Delete","Move","Rotate","Save","Load","Speed","- Frame","+ Frame","Loop"}};
     for (i32 i=0;i<11;++i) {
         auto r=l.control(i);
         const bool active=(i==0 && editor.playing()) || (i==3 && editor.moving()) ||
             (i==4 && !editor.moving()) || (i==10 && editor.looping());
-        rect(r,active ? kUiBtnHover : kUiBtn); label(r.x+4,r.y+5,labels[static_cast<std::size_t>(i)]);
+        rect(r,active ? kUiBtnHover : kUiBtn); labelCentered(r,kAnimBtnScale,labels[static_cast<std::size_t>(i)]);
     }
     char info[100]{};
     std::snprintf(info,sizeof(info),"Frame %.0f / %d   24 FPS   %.1fx",static_cast<double>(editor.frame()),editor.clip().frames,static_cast<double>(editor.speed()));
-    label(12,l.timeline.y+42,info);
-    const f32 y=l.timeline.y+94;
+    label(14,l.timeline.y+54,info);
+    const f32 y=l.timeline.y+106;
     rect({18,y,l.timeline.w-36,2},kUiBorder);
     for (const auto& key:editor.clip().keys) rect({l.frameX(static_cast<f32>(key.frame),editor.clip().frames)-4,y-5,8,12},kUiText);
     rect({l.frameX(editor.frame(),editor.clip().frames)-1,y-16,2,36},glm::vec4{1,.72f,.22f,1});
@@ -4171,6 +5998,220 @@ void Renderer::renderAssetBrowser(const AssetBrowser& browser,i32 width,i32 heig
         glDrawArrays(GL_TRIANGLES,0,static_cast<GLsizei>(verts.size()));
     }
     glEnable(GL_DEPTH_TEST); glEnable(GL_CULL_FACE); glBindVertexArray(0);
+}
+
+void Renderer::renderIsoMapPreview(const IsoMapView& view, i32 width, i32 height) const {
+    if (view.tiles == nullptr) {
+        return;
+    }
+    const i32 w = std::max(width, 1);
+    const i32 h = std::max(height, 1);
+    const f32 fw = static_cast<f32>(w);
+    const f32 fh = static_cast<f32>(h);
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    std::vector<TextVertex> verts;
+    verts.reserve(kMaxTextVerts);
+    auto flushVerts = [&]() {
+        if (verts.empty()) {
+            return;
+        }
+        glNamedBufferSubData(
+            textVbo_.id(), 0,
+            static_cast<GLsizeiptr>(verts.size() * sizeof(TextVertex)),
+            verts.data());
+        glUseProgram(textProgram_.id());
+        glProgramUniform2f(textProgram_.id(), locTextViewport_, fw, fh);
+        glBindTextureUnit(0, fontTexture_.id());
+        glBindVertexArray(textVao_.id());
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(verts.size()));
+        verts.clear();
+    };
+
+    const i32 gxSolid = (kUiFontSolidCell % kUiFontAtlasColumns) * kUiFontCellWidth;
+    const i32 gySolid = (kUiFontSolidCell / kUiFontAtlasColumns) * kUiFontCellHeight;
+    const glm::vec2 solidUv{
+        static_cast<f32>(gxSolid + 4) / static_cast<f32>(kUiFontAtlasWidth),
+        static_cast<f32>(gySolid + 4) / static_cast<f32>(kUiFontAtlasHeight),
+    };
+    auto pushTri = [&](glm::vec2 a, glm::vec2 b, glm::vec2 c, const glm::vec4& col) {
+        if (verts.size() + 3 > kMaxTextVerts) {
+            flushVerts();
+        }
+        verts.push_back(TextVertex{a, solidUv, col});
+        verts.push_back(TextVertex{b, solidUv, col});
+        verts.push_back(TextVertex{c, solidUv, col});
+    };
+    auto pushRect = [&](f32 x, f32 y, f32 rw, f32 rh, const glm::vec4& col) {
+        if (verts.size() + 6 > kMaxTextVerts) {
+            flushVerts();
+        }
+        appendTextQuad(verts, x, y, rw, rh, kFontSolidGlyph, col);
+    };
+
+    // Unified monochrome frame (AGENTS.md standard)
+    const f32 pad = 28.0f;
+    const f32 px = pad;
+    const f32 py = pad;
+    const f32 pw = fw - pad * 2.0f;
+    const f32 ph = fh - pad * 2.0f;
+    const glm::vec4 bg{0.02f, 0.02f, 0.03f, 0.88f};
+    const glm::vec4 border{1.0f, 1.0f, 1.0f, 0.24f};
+    pushRect(px, py, pw, ph, bg);
+    pushRect(px, py, pw, 1.5f, border);
+    pushRect(px, py + ph - 1.5f, pw, 1.5f, border);
+    pushRect(px, py, 1.5f, ph, border);
+    pushRect(px + pw - 1.5f, py, 1.5f, ph, border);
+
+    // Clip to inner preview frame using scissor
+    const f32 headerH = 42.0f;
+    const f32 footerH = 30.0f;
+    const i32 scX = static_cast<i32>(px + 2.0f);
+    const i32 scY = static_cast<i32>(fh - (py + ph - footerH));
+    const i32 scW = std::max(1, static_cast<i32>(pw - 4.0f));
+    const i32 scH = std::max(1, static_cast<i32>(ph - headerH - footerH));
+    flushVerts();
+
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(scX, scY, scW, scH);
+
+    const f32 cx = fw * 0.5f;
+    const f32 cy = fh * 0.54f;
+    const f32 span = static_cast<f32>(std::max(8, view.gridRadius * 2 + 1));
+    const f32 tileW = std::clamp((pw * 0.78f) / span, 6.0f, 28.0f);
+    const f32 tileH = tileW * 0.50f;
+    const f32 elevScale = tileW * 0.14f;
+
+    auto isoColor = [&](const IsoMapTile& t) noexcept -> glm::vec3 {
+        const f32 rel = t.height - view.seaLevel;
+        glm::vec3 col{};
+        if (rel < -3.5f) {
+            col = {0.09f, 0.28f, 0.50f}; // Deep ocean
+        } else if (rel < 0.0f) {
+            col = {0.16f, 0.48f, 0.68f}; // Shallow water
+        } else if (rel < 1.3f) {
+            col = {0.76f, 0.70f, 0.50f}; // Beach sand
+        } else if (rel > 22.0f) {
+            col = {0.88f, 0.90f, 0.93f}; // Snow peak
+        } else if (rel > 14.5f) {
+            col = {0.44f, 0.46f, 0.48f}; // Mountain rock
+        } else {
+            switch (t.biome) {
+                case BiomeId::Ocean:         col = {0.14f, 0.42f, 0.64f}; break;
+                case BiomeId::Beach:         col = {0.76f, 0.70f, 0.50f}; break;
+                case BiomeId::Desert:        col = {0.82f, 0.70f, 0.44f}; break;
+                case BiomeId::Savanna:       col = {0.68f, 0.62f, 0.28f}; break;
+                case BiomeId::Swamp:         col = {0.22f, 0.36f, 0.20f}; break;
+                case BiomeId::SnowyTundra:   col = {0.74f, 0.80f, 0.84f}; break;
+                case BiomeId::Taiga:         col = {0.20f, 0.40f, 0.32f}; break;
+                case BiomeId::BirchGrove:    col = {0.38f, 0.64f, 0.28f}; break;
+                case BiomeId::AutumnForest:  col = {0.64f, 0.48f, 0.20f}; break;
+                case BiomeId::RedwoodForest: col = {0.14f, 0.36f, 0.20f}; break;
+                case BiomeId::Alpine:        col = {0.56f, 0.59f, 0.62f}; break;
+                case BiomeId::Forest:        col = {0.18f, 0.48f, 0.22f}; break;
+                case BiomeId::Plains:        col = {0.34f, 0.64f, 0.26f}; break;
+            }
+            const f32 elevBoost = std::clamp(rel / 22.0f, 0.0f, 1.0f);
+            col = glm::mix(col, glm::vec3{0.58f, 0.62f, 0.50f}, elevBoost * 0.22f);
+        }
+        return glm::clamp(col * t.shade, glm::vec3{0.0f}, glm::vec3{1.0f});
+    };
+
+    // Build fast grid lookup so neighboring samples stitch into a smooth continuous terrain mesh
+    const i32 rMax = view.gridRadius;
+    const i32 side = rMax * 2 + 1;
+    std::vector<i32> gridIndex(static_cast<std::size_t>(side * side), -1);
+    for (std::size_t i = 0; i < view.tiles->size(); ++i) {
+        const IsoMapTile& t = (*view.tiles)[i];
+        const i32 ix = t.gx + rMax;
+        const i32 iz = t.gz + rMax;
+        if (ix >= 0 && ix < side && iz >= 0 && iz < side) {
+            gridIndex[static_cast<std::size_t>(ix + iz * side)] = static_cast<i32>(i);
+        }
+    }
+    auto vertexAt = [&](i32 ix, i32 iz) noexcept -> const IsoMapTile* {
+        if (ix < 0 || ix >= side || iz < 0 || iz >= side) {
+            return nullptr;
+        }
+        const i32 idx = gridIndex[static_cast<std::size_t>(ix + iz * side)];
+        return (idx >= 0) ? &(*view.tiles)[static_cast<std::size_t>(idx)] : nullptr;
+    };
+    auto projectPt = [&](const IsoMapTile& t) noexcept -> glm::vec2 {
+        const f32 fx = static_cast<f32>(t.gx);
+        const f32 fz = static_cast<f32>(t.gz);
+        const f32 sx = cx + (fx - fz) * (tileW * 0.5f);
+        const f32 relH = std::max(-4.5f, t.height - view.seaLevel);
+        const f32 sy = cy + (fx + fz) * (tileH * 0.5f) - relH * elevScale;
+        return glm::vec2{sx, sy};
+    };
+
+    // Draw smooth continuous isometric terrain surface back-to-front (painter's order by ix + iz)
+    for (i32 sum = 0; sum <= (side - 2) * 2; ++sum) {
+        for (i32 ix = 0; ix < side - 1; ++ix) {
+            const i32 iz = sum - ix;
+            if (iz < 0 || iz >= side - 1) {
+                continue;
+            }
+            const IsoMapTile* t00 = vertexAt(ix, iz);
+            const IsoMapTile* t10 = vertexAt(ix + 1, iz);
+            const IsoMapTile* t11 = vertexAt(ix + 1, iz + 1);
+            const IsoMapTile* t01 = vertexAt(ix, iz + 1);
+            if (!t00 || !t10 || !t11 || !t01) {
+                continue;
+            }
+            const glm::vec2 p00 = projectPt(*t00);
+            const glm::vec2 p10 = projectPt(*t10);
+            const glm::vec2 p11 = projectPt(*t11);
+            const glm::vec2 p01 = projectPt(*t01);
+
+            const glm::vec3 c00 = isoColor(*t00);
+            const glm::vec3 c10 = isoColor(*t10);
+            const glm::vec3 c11 = isoColor(*t11);
+            const glm::vec3 c01 = isoColor(*t01);
+            const glm::vec4 qColA{(c00 + c10 + c11) / 3.0f, 1.0f};
+            const glm::vec4 qColB{(c00 + c11 + c01) / 3.0f, 1.0f};
+
+            pushTri(p00, p10, p11, qColA);
+            pushTri(p00, p11, p01, qColB);
+        }
+    }
+
+    // Player marker (crisp white diamond over center/player coordinate)
+    {
+        const f32 pgx = (view.playerX - view.centerX) / std::max(1.0f, view.cellStepMeters);
+        const f32 pgz = (view.playerZ - view.centerZ) / std::max(1.0f, view.cellStepMeters);
+        const f32 psx = cx + (pgx - pgz) * (tileW * 0.5f);
+        const f32 psy = cy + (pgx + pgz) * (tileH * 0.5f) - 18.0f;
+        const f32 mr = 7.0f;
+        pushTri({psx, psy - mr}, {psx + mr, psy}, {psx, psy + mr}, {1.0f, 1.0f, 1.0f, 0.98f});
+        pushTri({psx, psy - mr}, {psx, psy + mr}, {psx - mr, psy}, {1.0f, 1.0f, 1.0f, 0.98f});
+        pushRect(psx - 1.0f, psy + mr - 1.0f, 2.0f, 14.0f, {1.0f, 1.0f, 1.0f, 0.75f});
+    }
+
+    flushVerts();
+    glDisable(GL_SCISSOR_TEST);
+
+    // Header & footer text
+    const i32 pct = (view.totalTiles > 0)
+        ? std::clamp(static_cast<i32>(100.0f * static_cast<f32>(view.loadedTiles) / static_cast<f32>(view.totalTiles)), 0, 100)
+        : 100;
+    char title[128]{};
+    std::snprintf(title, sizeof(title),
+                  "ISOMETRIC HEIGHTMAP PREVIEW  |  Center (%.0f, %.0f)  |  Scale %.0fm/tile  |  Loaded %d/%d (%d%%)",
+                  view.centerX, view.centerZ, view.cellStepMeters, view.loadedTiles, view.totalTiles, pct);
+    appendTextString(uiFont_, verts, px + 14.0f, py + 13.0f, 1.0f, title, {1.0f, 1.0f, 1.0f, 0.96f});
+    appendTextString(uiFont_, verts, px + 14.0f, py + ph - 21.0f, 0.88f,
+                     "WASD / Arrows: Pan   |   Wheel: Zoom   |   [<] / [,]: Close   |   ESC: Close",
+                     {0.76f, 0.76f, 0.78f, 0.88f});
+    flushVerts();
+
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
+    glBindVertexArray(0);
 }
 
 void Renderer::updatePlayerSkin(const PlayerSkin& skin) {

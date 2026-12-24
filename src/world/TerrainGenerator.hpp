@@ -2,6 +2,7 @@
 
 #include "core/Types.hpp"
 #include "world/Chunk.hpp"
+#include "world/StorageSystem.hpp"
 
 #include <FastNoiseLite.h>
 
@@ -18,6 +19,19 @@ enum class BiomeId : u8 {
     Desert = 4,
     Taiga = 5,
     Alpine = 6,
+    Swamp = 7,
+    SnowyTundra = 8,
+    BirchGrove = 9,
+    AutumnForest = 10,
+    RedwoodForest = 11,
+    Savanna = 12,
+};
+
+[[nodiscard]] const char* biomeName(BiomeId id) noexcept;
+
+struct OreSample {
+    ResourceId ore = ResourceId::None;
+    f32 richness = 0.0f; // [0..1] vein core intensity
 };
 
 struct SurfaceSample {
@@ -25,6 +39,7 @@ struct SurfaceSample {
     f32 erosion = 0.0f;
     f32 overhangStrength = 0.0f;
     f32 temperature = 0.0f;
+    f32 moisture = 0.5f;
     BiomeId biome = BiomeId::Plains;
 };
 
@@ -36,6 +51,7 @@ struct ColumnMeta {
     std::array<f32, static_cast<std::size_t>(kChunkArea)> slope{};
     std::array<f32, static_cast<std::size_t>(kChunkArea)> overhangStrength{};
     std::array<f32, static_cast<std::size_t>(kChunkArea)> temperature{};
+    std::array<f32, static_cast<std::size_t>(kChunkArea)> moisture{};
     std::array<BiomeId, static_cast<std::size_t>(kChunkArea)> biome{};
     std::array<u8, static_cast<std::size_t>(kChunkArea)> halfStep{};
     i16 minSurfaceHeight = 0;
@@ -65,6 +81,10 @@ struct ColumnMeta {
         return temperature[index(lx, lz)];
     }
 
+    [[nodiscard]] f32 moistureAt(i32 lx, i32 lz) const noexcept {
+        return moisture[index(lx, lz)];
+    }
+
     [[nodiscard]] BiomeId biomeAt(i32 lx, i32 lz) const noexcept {
         return biome[index(lx, lz)];
     }
@@ -88,14 +108,18 @@ struct TerrainConfig {
     i32 meshCellSize = 1; // Runtime/debug surface mesh spacing in meters; does not affect generation.
     f32 lowPolyAmount = 0.0f; // Blend smooth normals toward per-triangle flat shading [0..1].
     f32 flatHeight = 15.0f;
-    f32 continentFreq = 0.0014f; // Wider continents & RimWorld colony basins
-    f32 ridgeFreq = 0.0042f;
-    f32 warpAmp = 44.0f;
-    f32 mountainScale = 0.70f;
+    f32 continentFreq = 0.00068f; // Continental-scale landmasses (1,500m - 3,000m)
+    f32 ridgeFreq = 0.0036f;
+    f32 warpAmp = 52.0f;
+    f32 mountainScale = 0.78f;
     f32 overhangScale = 0.85f;
     f32 caveDensity = 0.028f; // Used by Mine Layer (Overworld is heightmap)
     i32 riverCount = 3;       // Mountain rivers per 512x512 region (0..8)
     f32 riverWidthScale = 1.0f; // Channel width multiplier (0.50..2.20)
+    f32 biomeScale = 1.0f;      // [0.5 .. 2.5] climate zone size multiplier
+    f32 temperatureBias = 0.0f; // [-0.5 .. +0.5] global temperature shift
+    f32 moistureBias = 0.0f;    // [-0.5 .. +0.5] global moisture shift
+    f32 oreRichness = 1.0f;     // [0.3 .. 2.2] geological ore vein abundance
 };
 
 /// Immutable, thread-safe 3D voxel terrain generator powered by FastNoiseLite.
@@ -109,6 +133,17 @@ public:
 
     /// Samples macro surface height & biome at world (wx, wz). Thread-safe.
     [[nodiscard]] SurfaceSample sampleSurface(f32 wx, f32 wz) const noexcept;
+
+    /// Evaluates deterministic 3D geological dipping ore vein at world (wx, wy, wz). Thread-safe.
+    [[nodiscard]] OreSample sampleOreVein(
+        f32 wx,
+        f32 wy,
+        f32 wz,
+        f32 surfaceY,
+        BiomeId biome) const noexcept;
+
+    /// Searches spirally around (0, 0) for a warm, flat, build-friendly starter spawn point.
+    void findStarterSpawnXZ(i32& outX, i32& outZ) const noexcept;
 
     /// Samples macro surface height, finite-diff slope, and top block ID at world (wx, wz).
     [[nodiscard]] BlockId sampleSurfaceBlock(
@@ -139,11 +174,17 @@ private:
     FastNoiseLite peaksValleysNoise_{};
     FastNoiseLite riverNoise_{};
     FastNoiseLite temperatureNoise_{};
+    FastNoiseLite moistureNoise_{};
+    FastNoiseLite foothillNoise_{};
+    FastNoiseLite duneNoise_{};
     FastNoiseLite detailNoise_{};
     FastNoiseLite overhangNoise_{};
     FastNoiseLite caveCheeseNoise_{};
     FastNoiseLite caveSpaghettiA_{};
     FastNoiseLite caveSpaghettiB_{};
+    FastNoiseLite oreProvinceNoise_{};
+    FastNoiseLite oreVeinANoise_{};
+    FastNoiseLite oreVeinBNoise_{};
     FastNoiseLite oreCopperNoise_{};
     FastNoiseLite oreIronNoise_{};
 };

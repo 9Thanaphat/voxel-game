@@ -187,6 +187,8 @@ void ChatSystem::executeLine(
         addMessage("/grow [amount]          - Accelerate tree growth (0.05..1)", kColorInfo, nowSec);
         addMessage("/spring                - Spawn a water spring at aimed terrain", kColorInfo, nowSec);
         addMessage("/reload_textures        - Hot-reload foliage PNGs (or press F5)", kColorInfo, nowSec);
+        addMessage("/spring                 - Spawn water spring", kColorInfo, nowSec);
+        addMessage("/weather <clear|light|storm|auto> - Set rain/weather", kColorInfo, nowSec);
         addMessage("/clear                  - Clear chat log", kColorInfo, nowSec);
         return;
     }
@@ -326,6 +328,20 @@ void ChatSystem::executeLine(
         }
         addMessage(
             "Accelerated forest growth by " + std::to_string(amount), kColorSuccess, nowSec);
+        return;
+    }
+
+    if (cmd == "weather") {
+        if (tokens.size() != 2U) {
+            addMessage("Usage: /weather <clear|light|storm|auto>", kColorError, nowSec);
+            return;
+        }
+        const std::string mode = toLowerAscii(tokens[1]);
+        if (!callbacks.setWeather || !callbacks.setWeather(mode)) {
+            addMessage("Unknown weather '" + mode + "'. Use: clear, light, storm, auto", kColorError, nowSec);
+            return;
+        }
+        addMessage("Weather set to " + mode, kColorSuccess, nowSec);
         return;
     }
 

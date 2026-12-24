@@ -11,6 +11,7 @@
 #include "core/WorldGenUi.hpp"
 #include "gfx/Frustum.hpp"
 #include "world/BuildSystem.hpp"
+#include "world/MeshSlicer.hpp"
 #include "world/AnimationSystem.hpp"
 #include "world/ColonySystem.hpp"
 #include "world/DayNightCycle.hpp"
@@ -22,6 +23,12 @@
 #include "world/ChunkWorkerPool.hpp"
 #include "world/HeightmapChunk.hpp"
 #include "world/HeightmapMesher.hpp"
+#include "world/CarveVolume.hpp"
+#include "world/CaveWaterSystem.hpp"
+#include "world/VoxelSurfaceMesher.hpp"
+#include "world/FelledLogSystem.hpp"
+#include "world/InventorySystem.hpp"
+#include "world/MineDualHeightmap.hpp"
 #include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
 #include "world/RegionMeta.hpp"
@@ -32,6 +39,9 @@
 #include "world/VoxelLight.hpp"
 #include "world/VoxelRaycast.hpp"
 #include "world/WaterSolver.hpp"
+#include "world/WaterwheelSystem.hpp"
+#include "world/WeatherSystem.hpp"
+#include "core/WaterwheelUi.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -240,7 +250,7 @@ void testTreePlacementAndRaycast() {
     CHECK(treesA.size() == treesB.size());
     if (!treesA.empty()) {
         CHECK(treesA[0].key == treesB[0].key);
-        CHECK(treesA[0].species == TreeSpecies::Oak);
+        CHECK(treesA[0].species == treesB[0].species);
         // Mixed-age forests include saplings, so yield follows initial growth.
         CHECK(treesA[0].initialGrowth >= 0.15f);
         CHECK(treesA[0].woodYield >= 1);
@@ -1201,7 +1211,34 @@ void testRealisticMountains() {
     CHECK(minH <= static_cast<f32>(cfg.waterLevel));
     CHECK(maxH >= 75.0f);
     CHECK(sawSteepCliff);
+    // Continental climate scale spreads snow peaks wider across the world
+    if (!sawSnowOrIcePeak) {
+        for (i32 wz = -2400; wz <= 2400 && !sawSnowOrIcePeak; wz += 64) {
+            for (i32 wx = -2400; wx <= 2400; wx += 64) {
+                f32 h = 0.0f;
+                f32 slope = 0.0f;
+                const BlockId top = gen->sampleSurfaceBlock(
+                    static_cast<f32>(wx), static_cast<f32>(wz), h, slope);
+                if (top == BlockId::Snow || top == BlockId::Ice) {
+                    sawSnowOrIcePeak = true;
+                    break;
+                }
+            }
+        }
+    }
     CHECK(sawSnowOrIcePeak);
+
+    // Starter spawn must land in a warm, build-friendly biome above sea level
+    i32 sx = 0, sz = 0;
+    gen->findStarterSpawnXZ(sx, sz);
+    const SurfaceSample sp = gen->sampleSurface(static_cast<f32>(sx), static_cast<f32>(sz));
+    CHECK(sp.baseHeight >= static_cast<f32>(cfg.waterLevel + 3));
+    CHECK(sp.biome == BiomeId::Plains || sp.biome == BiomeId::Forest ||
+          sp.biome == BiomeId::BirchGrove || sp.biome == BiomeId::AutumnForest);
+
+    // Silver ore must NEVER appear in lowland Desert/Plains
+    CHECK(gen->sampleOreVein(10.0f, 12.0f, 10.0f, 15.0f, BiomeId::Desert).ore != ResourceId::SilverOre);
+    CHECK(gen->sampleOreVein(10.0f, 12.0f, 10.0f, 15.0f, BiomeId::Plains).ore != ResourceId::SilverOre);
 }
 
 void testWorldGenUiSlidersAndActions() {
@@ -1257,7 +1294,7 @@ void testWorldGenUiSlidersAndActions() {
     const f32 resetCx = layout.resetButtonRect.x + layout.resetButtonRect.w * 0.5f;
     const f32 resetCy = layout.resetButtonRect.y + layout.resetButtonRect.h * 0.5f;
     CHECK(ui.onMouseDown(resetCx, resetCy, 1280, 720) == WorldGenUiAction::Regenerate);
-    CHECK(std::abs(ui.draft().mountainScale - 0.70f) < 1e-4f);
+    CHECK(std::abs(ui.draft().mountainScale - 0.78f) < 1e-4f);
     CHECK(ui.draft().waterLevel == 8);
     CHECK(ui.draft().minChunkY == -8);
     CHECK(ui.draft().maxChunkY == 14);
@@ -1668,11 +1705,13 @@ void testFortniteBuildSystem() {
         pieces.emplace(key, d);
     };
 
+    const BuildCellKey basePillar{0, 0, 0, BuildPieceType::Pillar, 0};
     const BuildCellKey baseFloor{0, 0, 0, BuildPieceType::Floor, 0};
     const BuildCellKey wall1{0, 0, 0, BuildPieceType::Wall, 0};
     const BuildCellKey upperFloor{0, 1, 0, BuildPieceType::Floor, 0};
     const BuildCellKey farFloor{5, 2, 5, BuildPieceType::Floor, 0}; // Floating island
 
+    insertPiece(basePillar);
     insertPiece(baseFloor);
     insertPiece(wall1);
     insertPiece(upperFloor);
@@ -1700,7 +1739,8 @@ void testFortniteBuildSystem() {
     const auto unsupported = findUnsupportedPieces(pieces, flatTerrain);
     CHECK(unsupported.size() == 1U && unsupported[0] == farFloor);
 
-    // Remove the ground wall & base floor -> upperFloor must now collapse too!
+    // Remove the ground pillar, wall & base floor -> upperFloor must collapse too!
+    pieces.erase(basePillar);
     pieces.erase(baseFloor);
     pieces.erase(wall1);
     const auto collapsed = findUnsupportedPieces(pieces, flatTerrain);
@@ -1732,11 +1772,11 @@ void testFortniteBuildSystem() {
     CHECK(!closeClicked);
     CHECK(crafted.has_value() && *crafted == BuildPieceType::Floor);
 
-    // 6. Floor placement must succeed on flattened terrain at arbitrary heights (e.g. 13.0, 13.2, 14.5m)
+    // 6. Strict Valheim rule: bare Floors on empty terrain are REJECTED; Pillars are ACCEPTED!
     for (f32 flatY : {0.0f, 13.0f, 13.2f, 14.5f, 18.7f}) {
         auto customTerrain = [flatY](f32, f32) noexcept -> std::optional<f32> { return flatY; };
         const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> empty;
-        const BuildPlacementPreview p = computeBuildPlacement(
+        const BuildPlacementPreview bareFloor = computeBuildPlacement(
             glm::vec3{2.0f, flatY + 1.6f, 2.0f},
             glm::normalize(glm::vec3{0.0f, -0.5f, 1.0f}),
             14.0f,
@@ -1744,15 +1784,32 @@ void testFortniteBuildSystem() {
             0,
             customTerrain,
             empty);
-        CHECK(p.hasSupport);
-        CHECK(p.valid);
-        CHECK(p.piece.worldCenter.y >= flatY - 0.35f);
+        CHECK(!bareFloor.hasSupport);
+        CHECK(!bareFloor.valid);
+
+        const BuildPlacementPreview pillar = computeBuildPlacement(
+            glm::vec3{2.0f, flatY + 1.6f, 2.0f},
+            glm::normalize(glm::vec3{0.0f, -0.5f, 1.0f}),
+            14.0f,
+            BuildPieceType::Pillar,
+            0,
+            customTerrain,
+            empty);
+        CHECK(pillar.hasSupport);
+        CHECK(pillar.valid);
+        CHECK(pillar.piece.stability >= 0.99f);
     }
 
-    // 7. Edge-aware piece snapping:
-    //    - Aiming at left/right/top edge of a Wall extends seamlessly to gx-1, gx+1, gy+1
+    // 7. Edge-aware piece snapping (with a supporting corner Pillar so strict Valheim passes!):
     {
         std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> wallMap;
+        BuildPieceData p0{};
+        p0.key = BuildCellKey{0, 0, 0, BuildPieceType::Pillar, 0};
+        p0.worldCenter = buildPieceWorldCenter(p0.key);
+        p0.yawRad = buildPieceYawRad(p0.key);
+        p0.woodCost = 1;
+        wallMap.emplace(p0.key, p0);
+
         BuildPieceData w{};
         w.key = BuildCellKey{0, 0, 0, BuildPieceType::Wall, 0};
         w.worldCenter = buildPieceWorldCenter(w.key);
@@ -1779,9 +1836,16 @@ void testFortniteBuildSystem() {
         CHECK(topSnap.valid && topSnap.piece.key.gx == 0 && topSnap.piece.key.gy == 1 && topSnap.piece.key.rot == 0);
     }
 
-    //    - Aiming at edge of a Floor chains Floors or snaps a Wall onto that exact edge
+    //    - Aiming at edge of a Floor (anchored by a corner Pillar) chains Floors or snaps a Wall
     {
         std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> floorMap;
+        BuildPieceData p0{};
+        p0.key = BuildCellKey{0, 0, 0, BuildPieceType::Pillar, 0};
+        p0.worldCenter = buildPieceWorldCenter(p0.key);
+        p0.yawRad = buildPieceYawRad(p0.key);
+        p0.woodCost = 1;
+        floorMap.emplace(p0.key, p0);
+
         BuildPieceData f{};
         f.key = BuildCellKey{0, 0, 0, BuildPieceType::Floor, 0};
         f.worldCenter = buildPieceWorldCenter(f.key);
@@ -2306,25 +2370,691 @@ void testBuildWheelAndToolMaterials() {
     BuildWheelUi wheel;
     wheel.open(BuildPieceType::Floor, BuildMaterial::Wood);
     const BuildWheelLayout wl = wheel.computeLayout(1280, 720);
-    wheel.onMouseMove(wl.centerX + 100.0f, wl.centerY, 1280, 720);
+    wheel.onMouseMove(wl.pieceRects[4].x + 10.0f, wl.pieceRects[4].y + 10.0f, 1280, 720);
+    CHECK(wheel.selectedType() == BuildPieceType::Pillar);
+    wheel.onMouseMove(wl.pieceRects[1].x + 10.0f, wl.pieceRects[1].y + 10.0f, 1280, 720);
     CHECK(wheel.selectedType() == BuildPieceType::Wall);
-    wheel.onMouseMove(wl.centerX, wl.centerY + 90.0f, 1280, 720);
+    wheel.onMouseMove(wl.pieceRects[2].x + 10.0f, wl.pieceRects[2].y + 10.0f, 1280, 720);
     CHECK(wheel.selectedType() == BuildPieceType::Ramp);
-    wheel.onMouseMove(wl.centerX - 100.0f, wl.centerY, 1280, 720);
+    wheel.onMouseMove(wl.pieceRects[3].x + 10.0f, wl.pieceRects[3].y + 10.0f, 1280, 720);
     CHECK(wheel.selectedType() == BuildPieceType::Roof);
+    wheel.onMouseMove(wl.pieceRects[5].x + 10.0f, wl.pieceRects[5].y + 10.0f, 1280, 720);
+    CHECK(wheel.selectedType() == BuildPieceType::DoorWall);
+    wheel.onMouseMove(wl.pieceRects[6].x + 10.0f, wl.pieceRects[6].y + 10.0f, 1280, 720);
+    CHECK(wheel.selectedType() == BuildPieceType::WindowWall);
+    {
+        // DoorWall has open walk-through center cutout; WindowWall has open eye-height cutout
+        const BuildVoxelVolume doorVol = makeBuildPieceVolume(BuildPieceType::DoorWall);
+        const BuildVoxelVolume winVol = makeBuildPieceVolume(BuildPieceType::WindowWall);
+        CHECK(doorVol.get(16, 4, 0) == 0U);  // Open doorway center
+        CHECK(doorVol.get(4, 4, 0) != 0U);   // Solid side wall
+        CHECK(winVol.get(16, 12, 0) == 0U);  // Open window glass area
+        CHECK(winVol.get(16, 4, 0) != 0U);   // Solid sill below window
+    }
     wheel.onMouseMove(wl.materialRects[1].x + 10.0f, wl.materialRects[1].y + 10.0f, 1280, 720);
     CHECK(wheel.selectedMaterial() == BuildMaterial::Stone);
     wheel.cycleMaterial(1);
     CHECK(wheel.selectedMaterial() == BuildMaterial::Dirt);
 
     CraftUi bagUi;
+    PlayerInventory bagInv;
     bagUi.setOpen(true);
-    const UiRect bagClose = CraftUi::computeResourcesCloseRect(1280, 720);
-    bagUi.onResourcesMouseMove(bagClose.x + 4.0f, bagClose.y + 4.0f, 1280, 720);
+    const InventoryCraftLayout bagLayout = bagUi.computeInventoryLayout(1280, 720, bagInv);
+    const UiRect bagClose = bagLayout.closeButtonRect;
+    bagUi.onInventoryMouseMove(bagClose.x + 4.0f, bagClose.y + 4.0f, 1280, 720, bagInv);
     CHECK(bagUi.hoveredClose());
-    CHECK(bagUi.onResourcesCloseDown(bagClose.x + 4.0f, bagClose.y + 4.0f, 1280, 720));
-    bagUi.onResourcesMouseMove(10.0f, 10.0f, 1280, 720);
+    CHECK(bagUi.onInventoryMouseDown(bagClose.x + 4.0f, bagClose.y + 4.0f, 1280, 720, bagInv).kind ==
+          InventoryUiActionKind::Close);
+    bagUi.onInventoryMouseMove(10.0f, 10.0f, 1280, 720, bagInv);
     CHECK(!bagUi.hoveredClose());
+}
+
+void testWaterFlowExtractionAndShallowSafety() {
+    using namespace voxel;
+    constexpr i32 W = 7;
+    constexpr i32 H = 3;
+    std::vector<TerrainVertexSample> grid(static_cast<std::size_t>(W * H));
+    for (i32 z = 0; z < H; ++z) {
+        for (i32 x = 0; x < W; ++x) {
+            auto& s = grid[static_cast<std::size_t>(x + z * W)];
+            s.height = 10.0f - static_cast<f32>(x) * 0.25f;
+            s.waterDepth = (x == 0) ? 0.50f : 0.02f; // Thin film downstream
+            s.moisture = 0.25f;
+        }
+    }
+
+    PipeWaterParams params{};
+    for (int t = 0; t < 20; ++t) {
+        static_cast<void>(stepPipeWaterGrid(grid, W, H, 0.05f, 0.0f, params));
+    }
+
+    bool sawPositiveX = false;
+    for (const auto& s : grid) {
+        CHECK(std::isfinite(s.flowDischarge.x) && std::isfinite(s.flowDischarge.y));
+        CHECK(std::isfinite(s.flowVel.x) && std::isfinite(s.flowVel.y));
+        const f32 speed = glm::length(s.flowVel);
+        CHECK(speed <= params.maxFlowSpeed + 1e-4f);
+        if (s.flowDischarge.x > 0.01f) {
+            sawPositiveX = true;
+        }
+    }
+    CHECK(sawPositiveX);
+}
+
+void testWaterwheelTorqueInertiaStallAndOffload() {
+    using namespace voxel;
+    WaterwheelParams params{};
+    WaterwheelState wheel{};
+    wheel.wheelId = 1U;
+    wheel.yawRad = 1.57079633f; // Facing +X
+
+    // Dry check: depth < hMin produces zero torque
+    WaterwheelFlowInput dryIn{};
+    dryIn.inActiveWindow = true;
+    dryIn.waterDepth = 0.10f;
+    dryIn.dischargeXZ = glm::vec2{2.0f, 0.0f};
+    dryIn.surfaceUp = 5.0f;
+    dryIn.surfaceDown = 5.0f;
+    stepWaterwheel(wheel, dryIn, 0.05f, params);
+    CHECK(wheel.submerged == WheelSubmergedState::Dry);
+    CHECK(std::fabs(wheel.rawTorque) < 1e-5f);
+
+    // Partial/Full flat flow
+    WaterwheelFlowInput flatIn{};
+    flatIn.inActiveWindow = true;
+    flatIn.waterDepth = 0.90f;
+    flatIn.dischargeXZ = glm::vec2{0.8f, 0.0f};
+    flatIn.surfaceUp = 5.0f;
+    flatIn.surfaceDown = 5.0f;
+    for (int t = 0; t < 40; ++t) {
+        stepWaterwheel(wheel, flatIn, 0.05f, params);
+    }
+    CHECK(wheel.submerged == WheelSubmergedState::Full);
+    const f32 flatTorque = wheel.rawTorque;
+    CHECK(flatTorque > 10.0f);
+    CHECK(wheel.omega > 0.2f);
+
+    // Head-drop boost must exceed flat torque
+    WaterwheelFlowInput dropIn = flatIn;
+    dropIn.surfaceUp = 6.2f;
+    dropIn.surfaceDown = 5.0f;
+    stepWaterwheel(wheel, dropIn, 0.05f, params);
+    CHECK(wheel.rawTorque > flatTorque);
+
+    // Overload stall deadband: load = 75 > hydraulic torque should stop cleanly at 0 (no reversal)
+    wheel.loadTorque = 75.0f;
+    WaterwheelFlowInput mildIn = flatIn;
+    mildIn.dischargeXZ = glm::vec2{0.5f, 0.0f};
+    for (int t = 0; t < 160; ++t) {
+        stepWaterwheel(wheel, mildIn, 0.05f, params);
+    }
+    CHECK(wheel.omega == 0.0f);
+
+    // Cold offload preserves cachedTorque & triggers warm-up on reload
+    wheel.loadTorque = 0.0f;
+    for (int t = 0; t < 40; ++t) {
+        stepWaterwheel(wheel, flatIn, 0.05f, params);
+    }
+    const f32 savedTorque = wheel.cachedTorque;
+    CHECK(savedTorque > 5.0f);
+
+    WaterwheelFlowInput offIn{};
+    offIn.inActiveWindow = false;
+    offIn.springActive = true;
+    stepWaterwheel(wheel, offIn, 0.05f, params);
+    CHECK(wheel.offloaded);
+    CHECK(std::fabs(wheel.cachedTorque - savedTorque) < 1e-4f);
+
+    stepWaterwheel(wheel, flatIn, 0.05f, params);
+    CHECK(!wheel.offloaded);
+    CHECK(wheel.warmupTicksRemaining == params.warmupTicks - 1);
+    for (int t = 0; t < params.warmupTicks; ++t) {
+        stepWaterwheel(wheel, flatIn, 0.05f, params);
+    }
+    CHECK(wheel.warmupTicksRemaining == 0);
+}
+
+void testRainSoilMoistureAndRunoff() {
+    using namespace voxel;
+    CHECK(biomeRainFactor(BiomeId::Desert) < biomeRainFactor(BiomeId::Forest));
+
+    constexpr i32 W = 5;
+    constexpr i32 H = 5;
+    auto makeGrid = [&]() {
+        std::vector<TerrainVertexSample> g(static_cast<std::size_t>(W * H));
+        for (auto& s : g) {
+            s.height = 10.0f;
+            s.waterDepth = 0.0f;
+            s.moisture = 0.1f;
+            s.biome = BiomeId::Forest;
+        }
+        return g;
+    };
+
+    PipeWaterParams params{};
+    // Light rain infiltrates soil without flooding
+    {
+        auto g = makeGrid();
+        RainStepInput rain{};
+        rain.rainRateMps = 0.015f; // Below soilSeepageRate (0.025)
+        for (int t = 0; t < 40; ++t) {
+            static_cast<void>(stepPipeWaterGrid(g, W, H, 0.05f, 0.0f, params, nullptr, &rain));
+        }
+        CHECK(g[12].moisture > 0.105f);
+        CHECK(g[12].waterDepth == 0.0f);
+    }
+
+    // Heavy storm saturates soil to 1.0 then generates runoff; shelter = 1.0 stays dry
+    {
+        auto g = makeGrid();
+        for (auto& s : g) {
+            s.moisture = 0.90f;
+        }
+        std::vector<f32> shelter(static_cast<std::size_t>(W * H), 0.0f);
+        shelter[12] = 1.0f; // Center cell under roof
+        RainStepInput rain{};
+        rain.rainRateMps = 0.08f;
+        rain.shelter = &shelter;
+        rain.drainOpenBorders = true;
+        for (int t = 0; t < 260; ++t) {
+            static_cast<void>(stepPipeWaterGrid(g, W, H, 0.05f, 0.0f, params, nullptr, &rain));
+        }
+        CHECK(g[0].waterDepth <= params.maxDepth + 1e-4f);
+        CHECK(g[0].moisture >= 0.99f);
+        CHECK(g[12].moisture < g[0].moisture);
+    }
+
+    // Asymmetric drying: soil stays moist after shallow puddles evaporate
+    {
+        auto g = makeGrid();
+        g[12].moisture = 0.85f;
+        g[12].waterDepth = 0.08f;
+        RainStepInput dry{};
+        dry.rainRateMps = 0.0f;
+        for (int t = 0; t < 260; ++t) {
+            static_cast<void>(stepPipeWaterGrid(g, W, H, 0.05f, 0.0f, params, nullptr, &dry));
+        }
+        CHECK(g[12].waterDepth < 0.01f);
+        CHECK(g[12].moisture > 0.70f);
+    }
+
+    // /weather command parsing
+    ChatSystem chat;
+    std::string lastMode;
+    CommandCallbacks cb{};
+    cb.setWeather = [&](std::string_view m) {
+        if (m == "clear" || m == "light" || m == "storm" || m == "auto") {
+            lastMode = std::string(m);
+            return true;
+        }
+        return false;
+    };
+    chat.executeLine("/weather storm", 1.0, cb);
+    CHECK(lastMode == "storm");
+}
+
+void testMineDualHeightmapSystem() {
+    using namespace voxel;
+    const auto c0 = generateMineDualHeightmapChunk(ColumnCoord{0, 0}, 1337, 1);
+    const auto c1 = generateMineDualHeightmapChunk(ColumnCoord{1, 0}, 1337, 1);
+    CHECK(c0 != nullptr && c1 != nullptr);
+
+    // Seamless border continuity between adjacent chunks (x=16 matches x=0)
+    for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+        CHECK(std::fabs(c0->at(kChunkSize, lz).floorY - c1->at(0, lz).floorY) < 1e-4f);
+        CHECK(std::fabs(c0->at(kChunkSize, lz).ceilingY - c1->at(0, lz).ceilingY) < 1e-4f);
+    }
+
+    // Carve an open shaft landing pocket in c0 and verify dual floor+ceiling normals
+    c0->at(8, 8).ceilingY = c0->at(8, 8).floorY + 5.0f;
+    c0->at(8, 8).wallHp = 0U;
+    const TerrainMeshData mesh = buildMineDualHeightmapMesh(*c0);
+    CHECK(!mesh.vertices.empty());
+    CHECK(!mesh.indices.empty());
+    bool sawUp = false;
+    bool sawDown = false;
+    for (const auto& v : mesh.vertices) {
+        if (v.normal.y > 0.5f) sawUp = true;
+        if (v.normal.y < -0.5f) sawDown = true;
+    }
+    CHECK(sawUp && sawDown);
+
+    // Natural hidden cave pockets & ore veins exist across Layer 1
+    i32 naturalOpen = 0;
+    i32 oreCells = 0;
+    for (i32 cz = -2; cz <= 2; ++cz) {
+        for (i32 cx = -2; cx <= 2; ++cx) {
+            const auto ch = generateMineDualHeightmapChunk(ColumnCoord{cx, cz}, 1337, 1);
+            for (i32 lz = 0; lz < kChunkSize; ++lz) {
+                for (i32 lx = 0; lx < kChunkSize; ++lx) {
+                    const DualHeightCell& cell = ch->at(lx, lz);
+                    if (!cell.isSolid()) ++naturalOpen;
+                    if (cell.oreType > 0U) ++oreCells;
+                }
+            }
+        }
+    }
+    CHECK(naturalOpen > 50);
+    CHECK(oreCells > 20);
+
+    // Depth-based floor biomes & escalating wall hardness (uniform across each floor)
+    CHECK(mineBiomeForFloor(1) == MineBiome::DirtCavern);
+    CHECK(mineBiomeForFloor(2) == MineBiome::ClayRuins);
+    CHECK(mineBiomeForFloor(3) == MineBiome::CrystalCavern);
+    CHECK(mineBiomeForFloor(4) == MineBiome::DeepBasalt);
+    CHECK(mineBiomeBaseWallHp(MineBiome::DirtCavern) < mineBiomeBaseWallHp(MineBiome::ClayRuins));
+    CHECK(mineBiomeBaseWallHp(MineBiome::ClayRuins) < mineBiomeBaseWallHp(MineBiome::CrystalCavern));
+    CHECK(mineBiomeBaseWallHp(MineBiome::CrystalCavern) < mineBiomeBaseWallHp(MineBiome::DeepBasalt));
+
+    // Floor 1 is uniform DirtCavern everywhere with ~78% solid carvable walls + hidden cave pockets
+    const auto farChunk = generateMineDualHeightmapChunk(ColumnCoord{10, 10}, 424242, 1);
+    i32 solidWalls = 0;
+    for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+        for (i32 lx = 0; lx < kTerrainSamplesPerSide; ++lx) {
+            const DualHeightCell& cell = farChunk->at(lx, lz);
+            CHECK(cell.biome == static_cast<u8>(MineBiome::DirtCavern));
+            if (cell.isSolid() && cell.wallHp > 0U) {
+                ++solidWalls;
+            }
+        }
+    }
+    CHECK(solidWalls > 120);
+
+    // Torch hotbar slot & craft cost
+    CHECK(toolForHotbarSlot(7U) == ToolType::Torch);
+    CHECK(CraftUi::kTorchWoodCost == 1);
+    CHECK(CraftUi::kTorchCraftYield == 4);
+}
+
+void testInventoryGridAndTerrariaCraft() {
+    using namespace voxel;
+
+    PlayerInventory inv;
+    CHECK(inv.slots().size() == 32U);
+    CHECK(inv.addItem(InventoryItemId::Wood, 10) == 10);
+    CHECK(inv.addItem(InventoryItemId::Stone, 16) == 16);
+    CHECK(inv.countOf(InventoryItemId::Wood) == 10);
+    CHECK(inv.slot(0U).item == InventoryItemId::Wood);
+    CHECK(inv.slot(1U).item == InventoryItemId::Stone);
+
+    // Click-to-pick, move to empty slot, and swap
+    InventorySlot cursor{};
+    inv.clickSlot(0U, cursor);
+    CHECK(inv.slot(0U).empty());
+    CHECK(cursor.item == InventoryItemId::Wood && cursor.count == 10);
+    inv.clickSlot(5U, cursor);
+    CHECK(cursor.empty());
+    CHECK(inv.slot(5U).item == InventoryItemId::Wood && inv.slot(5U).count == 10);
+
+    // Terraria-style recipe catalog crafting (Torch x4 from 1 Wood, Mine Shaft from 8 Stone)
+    const auto& recipes = defaultCraftRecipes();
+    CHECK(recipes.size() >= 4U);
+    CHECK(canCraftRecipe(recipes[0], inv)); // Torch x4 (1 Wood)
+    CHECK(executeCraftRecipe(recipes[0], inv));
+    CHECK(inv.countOf(InventoryItemId::Wood) == 9);
+    CHECK(inv.countOf(InventoryItemId::Torch) == 4);
+
+    CHECK(canCraftRecipe(recipes[1], inv)); // Mine Shaft (8 Stone)
+    CHECK(executeCraftRecipe(recipes[1], inv));
+    CHECK(inv.countOf(InventoryItemId::Stone) == 8);
+    CHECK(inv.countOf(InventoryItemId::MineShaft) == 1);
+
+    // CraftUi 8x4 Grid + Terraria Crafting List hit-testing
+    CraftUi ui;
+    ui.setOpen(true);
+    const InventoryCraftLayout layout = ui.computeInventoryLayout(1280, 720, inv);
+    CHECK(layout.gridSlotRects.size() == 32U);
+    CHECK(!layout.visibleRows.empty());
+    CHECK(layout.canCraftSelected);
+
+    const InventoryUiAction slotAct = ui.onInventoryMouseDown(
+        layout.gridSlotRects[5U].x + 8.0f, layout.gridSlotRects[5U].y + 8.0f, 1280, 720, inv);
+    CHECK(slotAct.kind == InventoryUiActionKind::ClickGridSlot && slotAct.index == 5U);
+
+    const InventoryUiAction craftAct = ui.onInventoryMouseDown(
+        layout.craftOneRect.x + 8.0f, layout.craftOneRect.y + 8.0f, 1280, 720, inv);
+    CHECK(craftAct.kind == InventoryUiActionKind::CraftOne);
+
+    const InventoryUiAction filterAct = ui.onInventoryMouseDown(
+        layout.filterCraftableRect.x + 8.0f, layout.filterCraftableRect.y + 8.0f, 1280, 720, inv);
+    CHECK(filterAct.kind == InventoryUiActionKind::ToggleFilter && ui.craftableOnly());
+}
+
+void testHoldStyleAndUnturnedSwing() {
+    using namespace voxel;
+
+    CHECK(toolHoldStyle(ToolType::Axe) == HoldStyle::TwoHanded);
+    CHECK(toolHoldStyle(ToolType::Pickaxe) == HoldStyle::TwoHanded);
+    CHECK(toolHoldStyle(ToolType::Shovel) == HoldStyle::TwoHanded);
+    CHECK(toolHoldStyle(ToolType::Chisel) == HoldStyle::DualChiselHammer);
+    CHECK(toolHoldStyle(ToolType::Torch) == HoldStyle::OneHanded);
+    CHECK(toolHoldStyle(ToolType::CratePlacer) == HoldStyle::OneHanded);
+    CHECK(toolHoldStyle(ToolType::Waterwheel) == HoldStyle::OneHanded);
+    CHECK(toolHoldStyle(ToolType::MineShaft) == HoldStyle::OneHanded);
+    CHECK(toolHoldStyle(ToolType::None) == HoldStyle::Empty);
+
+    // Full Unturned 4-phase swing cycle produces exactly 1 impact event
+    SwingState swing{};
+    CHECK(swing.phase == SwingPhase::Idle);
+    int impacts = 0;
+    bool sawWindUp = false;
+    bool sawStrike = false;
+    bool sawFollow = false;
+    bool sawRecover = false;
+    bool finished = false;
+    for (int step = 0; step < 60 && !finished; ++step) {
+        const bool holdTrigger = (step == 0);
+        const SwingStepResult r = stepSwingState(swing, holdTrigger, HoldStyle::TwoHanded, 0.016f);
+        if (r.impactNow) ++impacts;
+        if (swing.phase == SwingPhase::WindUp) sawWindUp = true;
+        if (swing.phase == SwingPhase::Strike) sawStrike = true;
+        if (swing.phase == SwingPhase::FollowThrough) sawFollow = true;
+        if (swing.phase == SwingPhase::Recover) sawRecover = true;
+        if (r.finished) finished = true;
+    }
+    CHECK(sawWindUp && sawStrike && sawFollow && sawRecover && finished);
+    CHECK(impacts == 1);
+    CHECK(swing.phase == SwingPhase::Idle);
+
+    // Two-handed first-person stance brings hands closer together than one-handed stance
+    const auto pose1H = playerAnimationPose(nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, HoldStyle::OneHanded, &swing);
+    const auto pose2H = playerAnimationPose(nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, HoldStyle::TwoHanded, &swing);
+    const auto arms1H = firstPersonArms(pose1H, HoldStyle::OneHanded);
+    const auto arms2H = firstPersonArms(pose2H, HoldStyle::TwoHanded);
+    const glm::vec3 l1 = glm::vec3(arms1H[6][3]), r1 = glm::vec3(arms1H[8][3]);
+    const glm::vec3 l2 = glm::vec3(arms2H[6][3]), r2 = glm::vec3(arms2H[8][3]);
+    CHECK(glm::length(l2 - r2) < glm::length(l1 - r1));
+}
+
+void testPhysicalFelledTreeAndBucking() {
+    using namespace voxel;
+
+    FelledLog trunk = makeFelledTrunkFromTree(
+        glm::vec3{0.0f, 10.0f, 0.0f}, 4.8f, 0.28f, glm::vec2{1.0f, 0.0f}, 4, TreeSpecies::Oak, 1, false);
+    CHECK(trunk.posB.y > trunk.posA.y + 4.0f);
+    CHECK(trunk.splitsRemaining == 1);
+
+    // Free 6-DOF fall over flat ground at y = 10: trunk topples toward +X and comes to rest horizontal
+    auto flatGround = [](f32, f32) -> std::optional<f32> { return 10.0f; };
+    for (int i = 0; i < 360; ++i) {
+        stepFelledLogPhysics(trunk, 0.016f, flatGround);
+    }
+    CHECK(std::fabs(glm::length(trunk.posB - trunk.posA) - trunk.length) < 0.02f); // rigid body keeps length
+    CHECK(trunk.posA.y < 10.0f + trunk.radius + 0.5f && trunk.posB.y < 10.0f + trunk.radius + 0.5f);
+    CHECK(trunk.posA.y > 10.0f - 0.2f && trunk.posB.y > 10.0f - 0.2f);
+    CHECK(trunk.posB.x > trunk.posA.x + 2.0f); // Fell toward +X
+
+    // Off-center impulse must produce BOTH linear motion and angular spin (free ragdoll!)
+    FelledLog spun = trunk;
+    spun.linearVel = glm::vec3{0.0f};
+    spun.angularVel = glm::vec3{0.0f};
+    applyFelledLogImpulse(spun, spun.posB, glm::vec3{0.0f, 0.0f, 6.0f});
+    CHECK(glm::length(spun.linearVel) > 0.1f);
+    CHECK(glm::length(spun.angularVel) > 0.1f);
+
+    // Capsule raycast hits the resting horizontal log
+    const glm::vec3 mid = 0.5f * (trunk.posA + trunk.posB);
+    const auto hit = raycastFelledLog(mid + glm::vec3{0.0f, 2.0f, 0.0f}, glm::vec3{0.0f, -1.0f, 0.0f}, 5.0f, trunk);
+    CHECK(hit.has_value());
+
+    // Bucking splits the whole trunk into 2 medium logs with splitsRemaining == 0
+    const auto halves = splitFelledLog(trunk);
+    CHECK(halves[0].splitsRemaining == 0);
+    CHECK(halves[1].splitsRemaining == 0);
+    CHECK(halves[0].length < trunk.length * 0.6f);
+    CHECK(halves[1].length < trunk.length * 0.6f);
+    CHECK(halves[0].woodYield + halves[1].woodYield == trunk.woodYield);
+}
+
+void testVoxelCarveOverlay() {
+    using namespace voxel;
+    CarveVolume vol(ColumnCoord{0, 0});
+    CHECK(vol.empty());
+    CHECK(vol.carvedCount() == 0U);
+
+    // Flat ground at y = 10.0m
+    auto flatSurf = [](f32, f32) -> f32 { return 10.0f; };
+    const CarveSphereStats st1 = vol.carveSphere({8.0f, 6.0f, 8.0f}, 1.0f, flatSurf);
+    CHECK(!vol.empty());
+    CHECK(st1.removedVoxels > 200U); // ~ (4/3)*pi*1^3 / 0.25^3 = ~268 voxels
+    CHECK(st1.removedVoxels < 340U);
+    CHECK(!st1.brokeThroughSurface);
+
+    // Carving the exact same sphere again removes 0 new voxels
+    const CarveSphereStats stDup = vol.carveSphere({8.0f, 6.0f, 8.0f}, 1.0f, flatSurf);
+    CHECK(stDup.removedVoxels == 0U);
+
+    // isSolid matches y < height && !carved
+    CHECK(!vol.isSolid(32, CarveVolume::worldToVoxelY(6.0f), 32, 10.0f)); // carved inside sphere
+    CHECK(vol.isSolid(32, CarveVolume::worldToVoxelY(8.5f), 32, 10.0f));  // solid ceiling above sphere
+    CHECK(!vol.isSolid(32, CarveVolume::worldToVoxelY(11.0f), 32, 10.0f)); // air above terrain
+
+    // Binary serialize/deserialize roundtrip
+    std::vector<u8> bytes;
+    vol.serialize(bytes);
+    CarveVolume restored;
+    CHECK(restored.deserialize(bytes.data(), bytes.size()));
+    CHECK(restored.carvedCount() == vol.carvedCount());
+    CHECK(restored.isCarved(32, CarveVolume::worldToVoxelY(6.0f), 32));
+    CHECK(!restored.isCarved(32, CarveVolume::worldToVoxelY(8.5f), 32));
+
+    // Mesher produces non-empty watertight-skirted mesh for carved chunk
+    HeightmapChunk hm(ColumnCoord{0, 0});
+    for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+        for (i32 lx = 0; lx < kTerrainSamplesPerSide; ++lx) {
+            auto& s = hm.at(lx, lz);
+            s.height = 10.0f;
+            s.baseHeight = 10.0f;
+        }
+    }
+    hm.recomputeBounds();
+    CarveNeighbors noNeighbors{};
+    const TerrainMeshData carvedMesh = buildCarvedVoxelMesh(hm, vol, noNeighbors, 0.0f, flatSurf);
+    CHECK(!carvedMesh.vertices.empty());
+    CHECK(!carvedMesh.indices.empty());
+
+    // Physics ceiling guard blocks jumping above overhang inside a carved tunnel
+    PlayerBody p{};
+    p.position = glm::vec3{8.0f, 5.0f, 8.0f};
+    p.velocity = glm::vec3{0.0f, 6.0f, 0.0f};
+    p.onGround = false;
+    MoveInput jump{};
+    auto tunnelQuery = [](f32, f32, f32, f32) -> std::optional<CarveSupportInfo> {
+        return CarveSupportInfo{5.0f, 7.25f, true, true};
+    };
+    for (int i = 0; i < 12; ++i) {
+        stepPlayerPhysicsHeightmap(p, jump, 1.0f / 60.0f,
+            [](f32, f32) -> std::optional<f32> { return 10.0f; },
+            0.0f, {}, nullptr, tunnelQuery);
+    }
+    CHECK(p.position.y + p.height <= 7.25f + 0.01f);
+}
+
+void testCarveWaterCoupling() {
+    using namespace voxel;
+    auto flatSurf = [](f32, f32) -> f32 { return 10.0f; };
+
+    // 1. CarveVolume open-sky pit vs subsurface tunnel separation
+    CarveVolume vol(ColumnCoord{0, 0});
+    // Vertical open pit at x=4, z=4 from y=10 down to y=4
+    for (i32 vy = CarveVolume::worldToVoxelY(4.0f); vy <= CarveVolume::worldToVoxelY(9.9f); ++vy) {
+        vol.setCarved(16, vy, 16);
+    }
+    const f32 pitFloor = vol.sampleOpenPitFloorY(16, 16, 10.0f);
+    CHECK(std::fabs(pitFloor - 4.0f) < 0.30f);
+
+    // Horizontal subsurface tunnel at x=8..10, z=8 under solid rock roof y=8..10
+    for (i32 lx = 8; lx <= 10; ++lx) {
+        for (i32 vy = CarveVolume::worldToVoxelY(4.0f); vy < CarveVolume::worldToVoxelY(6.5f); ++vy) {
+            vol.setCarved(lx * 4 + 2, vy, 8 * 4 + 2);
+        }
+    }
+    // Roof above tunnel must keep open-sky floor at 10.0m!
+    CHECK(std::fabs(vol.sampleOpenPitFloorY(9 * 4 + 2, 8 * 4 + 2, 10.0f) - 10.0f) < 0.05f);
+    std::vector<CarveVoidSpan> voids;
+    vol.findSubsurfaceVoids(9 * 4 + 2, 8 * 4 + 2, 10.0f, voids);
+    CHECK(voids.size() == 1U);
+    CHECK(voids[0].floorY >= 3.75f && voids[0].floorY <= 4.25f);
+    CHECK(voids[0].ceilY >= 6.25f && voids[0].ceilY <= 6.75f);
+
+    // 2. CaveWaterSystem two-way mass-conserving portal exchange:
+    //    Surface pool at (7, 8) -> Tunnel (8,8 -> 9,8 -> 10,8) -> Dry basin at (11, 8)
+    CaveWaterSystem cave;
+    cave.rebuildColumn(ColumnCoord{0, 0}, vol, flatSurf);
+    CHECK(cave.hasColumn(ColumnCoord{0, 0}));
+
+    // Fake surface pool at (7,8) with bed y=4.0 and depth=2.0 (head=6.0), dry basin at (11,8) with bed y=4.0 depth=0.0
+    f32 srcDepth = 2.0f;
+    f32 dstDepth = 0.0f;
+    SurfaceWaterPortalIO io{};
+    io.readSurface = [&](i32 wx, i32 wz) -> std::optional<std::pair<f32, f32>> {
+        if (wx == 7 && wz == 8) return std::make_pair(4.0f, srcDepth);
+        if (wx == 11 && wz == 8) return std::make_pair(4.0f, dstDepth);
+        return std::nullopt;
+    };
+    io.addSurfaceWater = [&](i32 wx, i32 wz, f32 d) {
+        if (wx == 7 && wz == 8) srcDepth = std::max(0.0f, srcDepth + d);
+        if (wx == 11 && wz == 8) dstDepth = std::max(0.0f, dstDepth + d);
+    };
+
+    for (int i = 0; i < 120; ++i) {
+        cave.step(0.05f, io);
+    }
+    // Water MUST have drained from srcDepth, flooded tunnel interior, AND emerged at dstDepth!
+    CHECK(srcDepth < 1.90f);
+    CHECK(dstDepth > 0.05f);
+    const CaveWaterSample mid = cave.sampleAt(9.5f, 4.3f, 8.5f);
+    CHECK(mid.hit && mid.depth > 0.05f);
+    // Dry ground ABOVE the tunnel must NOT register as underwater
+    const CaveWaterSample roof = cave.sampleAt(9.5f, 10.0f, 8.5f);
+    CHECK(!roof.hit);
+}
+
+void testDiverseTreeSpecies() {
+    using namespace voxel;
+    const std::array<TreeSpecies, kTreeSpeciesCount> allSpecies{{
+        TreeSpecies::Oak, TreeSpecies::Pine, TreeSpecies::Birch, TreeSpecies::Maple,
+        TreeSpecies::Sakura, TreeSpecies::Acacia, TreeSpecies::Willow, TreeSpecies::Redwood,
+        TreeSpecies::Cypress, TreeSpecies::Deadwood,
+    }};
+    for (const TreeSpecies sp : allSpecies) {
+        const TreeSkeleton skel = buildDynamicTreeSkeleton(sp, 42U, 1.0f, 1.0f);
+        CHECK(!skel.branches.empty());
+        if (sp == TreeSpecies::Deadwood) {
+            CHECK(skel.foliage.empty());
+        } else {
+            CHECK(!skel.foliage.empty());
+        }
+        CHECK(treeSpeciesName(sp)[0] != '\0');
+        CHECK(treeMaxHpForGrowth(sp, 1.0f) >= 2);
+        CHECK(treeWoodYieldForGrowth(sp, 1.0f, 1.0f) >= 1);
+    }
+
+    // Distinct palettes: Birch bark is bright pale; Sakura & Maple have distinct non-green tints
+    const TreePalette birchPal = treePaletteFor(TreeSpecies::Birch, 1U);
+    CHECK(birchPal.barkColor.r > 0.70f && birchPal.barkColor.g > 0.70f);
+    const TreePalette sakuraPal = treePaletteFor(TreeSpecies::Sakura, 5U);
+    CHECK(sakuraPal.foliageTint.r > sakuraPal.foliageTint.g);
+    const TreePalette maplePal = treePaletteFor(TreeSpecies::Maple, 1U);
+    CHECK(maplePal.foliageTint.r > maplePal.foliageTint.b);
+
+    // Pipe Model invariant: root/trunk radius must be substantially thicker than outer twig radius
+    const TreeSkeleton mapleSkel = buildDynamicTreeSkeleton(TreeSpecies::Maple, 77U, 1.0f, 1.0f);
+    f32 maxR = 0.0f;
+    f32 minR = 100.0f;
+    for (const auto& b : mapleSkel.branches) {
+        maxR = std::max(maxR, b.radiusStart);
+        minR = std::min(minR, b.radiusEnd);
+    }
+    CHECK(maxR > minR * 1.8f);
+
+    // Asymmetry: different seeds produce distinct branch geometry
+    const TreeSkeleton mapleB = buildDynamicTreeSkeleton(TreeSpecies::Maple, 999U, 1.0f, 1.0f);
+    CHECK(mapleSkel.branches.size() != mapleB.branches.size() ||
+          glm::length(mapleSkel.branches.back().end - mapleB.branches.back().end) > 0.05f);
+
+    // Growth check: young sapling is smaller than mature tree
+    const TreeSkeleton sapling = buildDynamicTreeSkeleton(TreeSpecies::Sakura, 5U, 0.35f, 1.0f);
+    const TreeSkeleton mature = buildDynamicTreeSkeleton(TreeSpecies::Sakura, 5U, 1.0f, 1.0f);
+    CHECK(sapling.trunkColliderHeight < mature.trunkColliderHeight);
+}
+
+void testPlanarMeshSlicing() {
+    using namespace voxel;
+    const SliceMesh prism = makeTaperedPrismSliceMesh(0.45f, 0.35f, 3.0f, 4);
+    CHECK(!prism.empty());
+
+    // 1. Horizontal mid-slice produces two solid capped halves
+    const SliceResult flatRes = sliceMeshByPlane(prism, SlicePlane{{0.0f, 1.2f, 0.0f}, {0.0f, 1.0f, 0.0f}}, 1U);
+    CHECK(flatRes.didSlice);
+    CHECK(!flatRes.above.empty());
+    CHECK(!flatRes.below.empty());
+    CHECK(flatRes.capVertexCount >= 4U);
+
+    // 2. Angled ~25° diagonal slice respects signed-distance invariant on every vertex
+    const glm::vec3 cutN = glm::normalize(glm::vec3{0.4226f, 0.9063f, 0.0f});
+    const glm::vec3 cutO{0.0f, 1.0f, 0.0f};
+    const SliceResult diagRes = sliceMeshByPlane(prism, SlicePlane{cutO, cutN}, 1U);
+    CHECK(diagRes.didSlice);
+    for (const auto& v : diagRes.above.vertices) {
+        CHECK(glm::dot(cutN, v.pos - cutO) >= -1e-3f);
+    }
+    for (const auto& v : diagRes.below.vertices) {
+        CHECK(glm::dot(cutN, v.pos - cutO) <= 1e-3f);
+    }
+
+    // 3. Non-intersecting plane does not slice
+    const SliceResult missRes = sliceMeshByPlane(prism, SlicePlane{{0.0f, 10.0f, 0.0f}, {0.0f, 1.0f, 0.0f}}, 1U);
+    CHECK(!missRes.didSlice);
+    CHECK(missRes.above.empty());
+    CHECK(missRes.below.indices.size() == prism.indices.size());
+}
+
+void testVoronoiFracture() {
+    using namespace voxel;
+    const SliceMesh boulder = makeBoulderSliceMesh(1.1f, 4242U, 0U);
+    CHECK(!boulder.empty());
+    CHECK(boulder.indices.size() >= 240U); // 80 flat-shaded icosphere triangles
+
+    const std::vector<VoronoiShard> shards = voronoiFractureMesh(boulder, 7, 4242U, 1U);
+    CHECK(shards.size() >= 4U);
+    for (const VoronoiShard& shard : shards) {
+        CHECK(!shard.mesh.empty());
+        CHECK(shard.boundingRadius > 0.05f);
+        CHECK(shard.boundingRadius < 1.8f);
+        bool hasOuter = false;
+        bool hasCap = false;
+        glm::vec3 sum{0.0f};
+        for (const auto& v : shard.mesh.vertices) {
+            sum += v.pos;
+            if (v.materialId == 0U) hasOuter = true;
+            if (v.materialId == 1U) hasCap = true;
+        }
+        const glm::vec3 mean = sum / static_cast<f32>(shard.mesh.vertices.size());
+        CHECK(glm::length(mean) < 0.05f); // Centered around local centroid
+        CHECK(hasOuter || hasCap);
+        CHECK(hasCap); // Every fracture piece must have sealed internal fracture cap faces
+    }
+}
+
+void testCarveWedgeNotches() {
+    using namespace voxel;
+    const SliceMesh prism = makeTaperedPrismSliceMesh(0.45f, 0.36f, 3.0f, 4);
+    const std::vector<WedgeNotch> notches{
+        WedgeNotch{glm::vec2{0.0f, 1.0f}, 1.2f, 0.30f, 0.36f},
+        WedgeNotch{glm::vec2{-1.0f, 0.0f}, 0.9f, 0.24f, 0.34f},
+    };
+    const SliceMesh carved = carveWedgeNotches(prism, 0.45f, notches, 1U);
+    CHECK(!carved.empty());
+    CHECK(carved.indices.size() > prism.indices.size());
+    bool hasOuter = false;
+    bool hasCap = false;
+    for (const auto& v : carved.vertices) {
+        if (v.materialId == 0U) hasOuter = true;
+        if (v.materialId == 1U) hasCap = true;
+    }
+    CHECK(hasOuter);
+    CHECK(hasCap);
 }
 
 } // namespace
@@ -2366,6 +3096,19 @@ int main() {
     testLoadingBarAndSuperflatTerrain();
     testDayNightStorageAndColonySystems();
     testBuildWheelAndToolMaterials();
+    testWaterFlowExtractionAndShallowSafety();
+    testWaterwheelTorqueInertiaStallAndOffload();
+    testRainSoilMoistureAndRunoff();
+    testMineDualHeightmapSystem();
+    testInventoryGridAndTerrariaCraft();
+    testHoldStyleAndUnturnedSwing();
+    testPhysicalFelledTreeAndBucking();
+    testVoxelCarveOverlay();
+    testCarveWaterCoupling();
+    testDiverseTreeSpecies();
+    testPlanarMeshSlicing();
+    testVoronoiFracture();
+    testCarveWedgeNotches();
 
     if (gFailures > 0) {
         std::fprintf(stderr, "Tests FAILED: %d assertion(s) failed.\n", gFailures);

@@ -13,7 +13,26 @@ namespace voxel {
 enum class TreeSpecies : u8 {
     Oak = 0,
     Pine = 1,
+    Birch = 2,
+    Maple = 3,
+    Sakura = 4,
+    Acacia = 5,
+    Willow = 6,
+    Redwood = 7,
+    Cypress = 8,
+    Deadwood = 9,
 };
+
+constexpr std::size_t kTreeSpeciesCount = 10U;
+
+struct TreePalette {
+    glm::vec3 barkColor{0.40f, 0.27f, 0.16f};
+    glm::vec3 foliageTint{0.92f, 0.98f, 0.82f};
+    f32 foliageLayer = 0.0f; // 0 = broadleaf (oak tex), 1 = needle (pine tex)
+};
+
+[[nodiscard]] const char* treeSpeciesName(TreeSpecies species) noexcept;
+[[nodiscard]] TreePalette treePaletteFor(TreeSpecies species, u32 treeSeed) noexcept;
 
 enum class TreeGrowthStage : u8 {
     Sapling = 0,

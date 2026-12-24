@@ -15,6 +15,7 @@ struct hb_font_t;
 namespace voxel {
 
 constexpr i32 kFontGlyphSize = 8; // Logical UI size used by existing layouts.
+constexpr f32 kUiFontLogicalSize = 14.0f; // Scales IBMPlexSansThai so Latin cap-height stays readable.
 constexpr u8 kFontSolidGlyph = 127;
 constexpr i32 kUiFontCellWidth = 48;
 constexpr i32 kUiFontCellHeight = 56;

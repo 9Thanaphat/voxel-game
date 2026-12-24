@@ -8,21 +8,21 @@
 namespace voxel {
 AnimationEditorLayout animationEditorLayout(i32 w, i32 h) noexcept {
     const f32 fw = static_cast<f32>(std::max(w, 640)), fh = static_cast<f32>(std::max(h, 480));
-    const f32 left = 190, right = 230, bottom = 145, top = 52;
+    const f32 left = 228, right = 276, bottom = 158, top = 56;
     return {{left, top, fw-left-right, fh-top-bottom}, {0, top, left, fh-top-bottom},
             {fw-right, top, right, fh-top-bottom}, {0, fh-bottom, fw, bottom}};
 }
 UiRect AnimationEditorLayout::target(i32 i) const noexcept {
-    const f32 step=std::min(115.0f,(timeline.w-180.0f)/6.0f);
-    return {8.0f+static_cast<f32>(i)*step,8,step-5,34};
+    const f32 step=std::min(148.0f,(timeline.w-196.0f)/6.0f);
+    return {8.0f+static_cast<f32>(i)*step,8,step-6,38};
 }
-UiRect AnimationEditorLayout::joint(i32 i) const noexcept { return {8, hierarchy.y+38+static_cast<f32>(i)*21, 174, 20}; }
-UiRect AnimationEditorLayout::field(i32 i) const noexcept { return {properties.x+12, properties.y+58+static_cast<f32>(i)*34, 204, 28}; }
+UiRect AnimationEditorLayout::joint(i32 i) const noexcept { return {8, hierarchy.y+42+static_cast<f32>(i)*25, 212, 23}; }
+UiRect AnimationEditorLayout::field(i32 i) const noexcept { return {properties.x+14, properties.y+64+static_cast<f32>(i)*40, 248, 34}; }
 UiRect AnimationEditorLayout::control(i32 i) const noexcept {
-    if (i == 11) return {timeline.w-76, 8, 68, 34};
-    if (i == 12) return {timeline.w-156, 8, 72, 34};
-    const f32 step=std::min(86.0f,(timeline.w-16.0f)/11.0f);
-    return {8+static_cast<f32>(i)*step, timeline.y+8, step-5, 28};
+    if (i == 11) return {timeline.w-88, 8, 80, 38};
+    if (i == 12) return {timeline.w-178, 8, 82, 38};
+    const f32 step=std::min(110.0f,(timeline.w-16.0f)/11.0f);
+    return {8+static_cast<f32>(i)*step, timeline.y+10, step-6, 32};
 }
 f32 AnimationEditorLayout::frameX(f32 f, i32 duration) const noexcept {
     return 18+(timeline.w-36)*f/static_cast<f32>(std::max(duration, 1));

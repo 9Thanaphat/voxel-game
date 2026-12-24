@@ -127,6 +127,7 @@ add_library(voxel_world STATIC
     src/core/MainMenuUi.cpp
     src/core/StorageUi.cpp
     src/core/SpringSettingsUi.cpp
+    src/core/WaterwheelUi.cpp
     src/core/WorldGenUi.cpp
     src/world/Chunk.cpp
     src/world/ChunkMesher.cpp
@@ -136,13 +137,22 @@ add_library(voxel_world STATIC
     src/world/ChunkWorkerPool.cpp
     src/world/Physics.cpp
     src/world/StorageSystem.cpp
+    src/world/InventorySystem.cpp
     src/world/VoxelLight.cpp
     src/world/MobSystem.cpp
     src/world/TreeSystem.cpp
+    src/world/FelledLogSystem.cpp
+    src/world/MeshSlicer.cpp
     src/world/HeightmapChunk.cpp
     src/world/HeightmapMesher.cpp
+    src/world/CarveVolume.cpp
+    src/world/CaveWaterSystem.cpp
+    src/world/VoxelSurfaceMesher.cpp
+    src/world/MineDualHeightmap.cpp
     src/world/RiverSystem.cpp
     src/world/BuildSystem.cpp
+    src/world/WaterwheelSystem.cpp
+    src/world/WeatherSystem.cpp
     src/world/PrefabSystem.cpp
     src/world/AnimationSystem.cpp
     src/world/PlayerSkin.cpp

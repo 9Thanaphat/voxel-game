@@ -450,19 +450,40 @@ void stepPlayerPhysicsHeightmap(
     f32 dt,
     const HeightmapQuery& queryHeight,
     f32 waterLevelY,
-    const PhysicsParams& params) {
+    const PhysicsParams& params,
+    const WaterFlowQuery& queryWater,
+    const CarveSupportQuery& queryCarveSupport) {
     if (dt <= 0.0f || !queryHeight) {
         return;
     }
 
-    body.inWater = (body.position.y + 0.55f < waterLevelY);
+    WadingWaterInfo waterInfo{};
+    waterInfo.surfaceY = waterLevelY;
+    if (queryWater) {
+        waterInfo = queryWater(body.position.x, body.position.z);
+    }
+    const f32 activeSurfaceY = (waterInfo.surfaceY > -1e8f) ? waterInfo.surfaceY : waterLevelY;
+    body.inWater = (body.position.y + 0.55f < activeSurfaceY);
 
     f32 targetSpeed = body.inWater ? params.waterSwimSpeed : params.walkSpeed;
     if (input.sprint && !body.inWater) {
         targetSpeed *= params.sprintMultiplier;
     }
 
-    const glm::vec3 targetVel = input.wishHorizontal * targetSpeed;
+    glm::vec3 targetVel = input.wishHorizontal * targetSpeed;
+    // One-way gentle wading current push (only when water depth >= 0.18m to ignore thin film)
+    if (waterInfo.depth >= 0.18f && (body.position.y < activeSurfaceY)) {
+        const f32 t = std::clamp((waterInfo.depth - 0.18f) / (0.70f - 0.18f), 0.0f, 1.0f);
+        const f32 pushWeight = t * t * (3.0f - 2.0f * t);
+        glm::vec2 pushXZ = waterInfo.flowVelXZ * (0.65f * pushWeight);
+        const f32 pushLenSq = pushXZ.x * pushXZ.x + pushXZ.y * pushXZ.y;
+        constexpr f32 kMaxCurrentPush = 3.0f;
+        if (pushLenSq > kMaxCurrentPush * kMaxCurrentPush) {
+            pushXZ *= kMaxCurrentPush / std::sqrt(pushLenSq);
+        }
+        targetVel.x += pushXZ.x;
+        targetVel.z += pushXZ.y;
+    }
     const f32 accel = body.onGround ? 18.0f : (body.inWater ? 8.0f : 6.0f);
     const f32 blend = std::min(1.0f, accel * dt);
     body.velocity.x += (targetVel.x - body.velocity.x) * blend;
@@ -509,26 +530,68 @@ void stepPlayerPhysicsHeightmap(
             }
             glm::vec3 cand = body.position;
             cand[axis] += d;
+            if (queryCarveSupport) {
+                const auto cs = queryCarveSupport(cand.x, body.position.y, cand.z, body.height);
+                if (cs.has_value() && cs->insideCarvedColumn) {
+                    // Block if vertical step exceeds 0.55m or tunnel headroom is too low
+                    if (cs->floorY > body.position.y + 0.55f) {
+                        body.velocity[axis] = 0.0f;
+                        continue;
+                    }
+                    if (cs->hasCeiling && cs->ceilingY < std::max(cs->floorY, body.position.y) + body.height - 0.12f) {
+                        body.velocity[axis] = 0.0f;
+                        continue;
+                    }
+                    body.position[axis] = cand[axis];
+                    continue;
+                }
+            }
             const auto hCand = queryHeight(cand.x, cand.z);
             if (!hCand.has_value()) {
                 body.velocity[axis] = 0.0f;
                 continue;
             }
-            const f32 maxAllowedY = body.position.y + std::abs(d) * kMaxCliffRisePerMeter + 0.14f;
+            const f32 maxAllowedY = body.position.y + std::max(std::abs(d) * kMaxCliffRisePerMeter + 0.14f, 0.55f);
             if (grounded && *hCand > maxAllowedY) {
                 body.velocity[axis] = 0.0f;
                 continue;
             }
-            if (!grounded && body.velocity.y > 0.0f && *hCand > body.position.y + 0.35f) {
+            if (!grounded && body.velocity.y > 0.0f && *hCand > body.position.y + 0.65f) {
                 body.velocity[axis] = 0.0f;
                 continue;
             }
             body.position[axis] = cand[axis];
         }
 
-        // Vertical gravity / continuous terrain snap
+        // Vertical gravity / continuous terrain snap (with carved floor + ceiling overhang)
         const f32 nextY = body.position.y + body.velocity.y * subDt;
-        const auto groundOpt = queryHeight(body.position.x, body.position.z);
+        std::optional<f32> groundOpt;
+        f32 ceilingLimit = 1e9f;
+        bool hasCeilingLimit = false;
+        if (queryCarveSupport) {
+            const auto cs = queryCarveSupport(body.position.x, body.position.y, body.position.z, body.height);
+            if (cs.has_value()) {
+                groundOpt = cs->floorY;
+                if (cs->hasCeiling) {
+                    ceilingLimit = cs->ceilingY;
+                    hasCeilingLimit = true;
+                }
+            }
+        }
+        // Always check queryHeight (includes placed build Floors/Ramps/Roofs!) when not under a low cave ceiling,
+        // so players can stand on Floors even inside carved chunks or bridges over pits.
+        if (!hasCeilingLimit) {
+            if (const auto qh = queryHeight(body.position.x, body.position.z); qh.has_value()) {
+                groundOpt = groundOpt.has_value() ? std::max(*groundOpt, *qh) : qh;
+            }
+        } else if (!groundOpt.has_value()) {
+            groundOpt = queryHeight(body.position.x, body.position.z);
+        }
+        if (hasCeilingLimit && body.velocity.y > 0.0f && nextY + body.height > ceilingLimit) {
+            body.position.y = std::max(groundOpt.value_or(body.position.y), ceilingLimit - body.height);
+            body.velocity.y = 0.0f;
+            continue;
+        }
         if (groundOpt.has_value()) {
             const f32 groundY = *groundOpt;
             if (grounded && body.velocity.y <= 0.0f) {
@@ -552,7 +615,7 @@ void stepPlayerPhysicsHeightmap(
     }
 
     body.onGround = grounded;
-    body.inWater = (body.position.y + 0.55f < waterLevelY);
+    body.inWater = (body.position.y + 0.55f < activeSurfaceY);
 }
 
 } // namespace voxel

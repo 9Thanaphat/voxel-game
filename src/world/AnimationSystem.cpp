@@ -24,7 +24,7 @@ const std::vector<RigNode>& animationRig(AnimationTarget target) {
         {"Torso", 0, {0, .84f, 0}, {0, 0, 0}, {.48f, .57f, .28f}, shirt},
         {"Head", 1, {0, .55f, 0}, {0, 0, 0}, {.38f, .34f, .34f}, skin},
         {"Hair", 2, {0, .29f, 0}, {0, 0, 0}, {.40f, .13f, .37f}, hair},
-        {"Backpack", 1, {0, .07f, -.23f}, {0, 0, 0}, {.36f, .43f, .18f}, boot},
+        {"Backpack", 1, {0, .07f, -.23f}, {0, 0, 0}, {0, 0, 0}, boot},
         {"Left arm", 1, {.34f, .52f, 0}, {0, -.27f, 0}, {.18f, .27f, .23f}, shirt},
         {"Left elbow", 5, {0, -.26f, 0}, {0, -.23f, 0}, {.16f, .23f, .19f}, linen},
         {"Right arm", 1, {-.34f, .52f, 0}, {0, -.27f, 0}, {.18f, .27f, .23f}, shirt},
@@ -60,8 +60,6 @@ const std::vector<RigDetail>& playerDetails() {
         for (const f32 y : {.24f,.34f,.44f}) add(1,{0,y,.151f},{.035f,.035f,.025f},brass);
         add(1,{.26f,.04f,-.02f},{.12f,.19f,.17f},leather);
         add(1,{.26f,.16f,-.02f},{.13f,.045f,.18f},edge);
-        add(4,{0,.30f,-.09f},{.39f,.13f,.20f},edge);
-        add(4,{0,.22f,-.105f},{.055f,.13f,.025f},brass);
         // Face, ears and layered hair.
         add(2,{0,.12f,.185f},{.075f,.09f,.065f},skin);
         add(2,{0,.055f,.175f},{.11f,.025f,.018f},edge);
@@ -165,8 +163,118 @@ std::vector<glm::mat4> evaluateRig(AnimationTarget target, const std::vector<Joi
     return result;
 }
 
+SwingStepResult stepSwingState(
+    SwingState& state,
+    bool triggerHeld,
+    HoldStyle style,
+    f32 dt) noexcept {
+    SwingStepResult res{};
+    if (dt <= 0.0f) {
+        return res;
+    }
+
+    const bool heavy = (style == HoldStyle::TwoHanded);
+    const f32 windUpDur = heavy ? 0.17f : 0.11f;
+    const f32 strikeDur = heavy ? 0.09f : 0.07f;
+    const f32 followDur = heavy ? 0.07f : 0.05f;
+    const f32 recoverDur = heavy ? 0.16f : 0.11f;
+
+    if (state.phase == SwingPhase::Idle) {
+        state.phaseTimer = 0.0f;
+        state.phaseProgress = 0.0f;
+        state.impactTriggered = false;
+        if (triggerHeld && style != HoldStyle::Empty) {
+            state.phase = SwingPhase::WindUp;
+        }
+        return res;
+    }
+
+    state.phaseTimer += dt;
+    switch (state.phase) {
+        case SwingPhase::WindUp:
+            state.phaseProgress = std::clamp(state.phaseTimer / windUpDur, 0.0f, 1.0f);
+            if (state.phaseTimer >= windUpDur) {
+                state.phase = SwingPhase::Strike;
+                state.phaseTimer = 0.0f;
+                state.phaseProgress = 0.0f;
+                state.impactTriggered = false;
+            }
+            break;
+        case SwingPhase::Strike:
+            state.phaseProgress = std::clamp(state.phaseTimer / strikeDur, 0.0f, 1.0f);
+            if (!state.impactTriggered && state.phaseProgress >= 0.72f) {
+                state.impactTriggered = true;
+                res.impactNow = true;
+            }
+            if (state.phaseTimer >= strikeDur) {
+                if (!state.impactTriggered) {
+                    state.impactTriggered = true;
+                    res.impactNow = true;
+                }
+                state.phase = SwingPhase::FollowThrough;
+                state.phaseTimer = 0.0f;
+                state.phaseProgress = 0.0f;
+            }
+            break;
+        case SwingPhase::FollowThrough:
+            state.phaseProgress = std::clamp(state.phaseTimer / followDur, 0.0f, 1.0f);
+            if (state.phaseTimer >= followDur) {
+                state.phase = SwingPhase::Recover;
+                state.phaseTimer = 0.0f;
+                state.phaseProgress = 0.0f;
+            }
+            break;
+        case SwingPhase::Recover:
+            state.phaseProgress = std::clamp(state.phaseTimer / recoverDur, 0.0f, 1.0f);
+            if (state.phaseTimer >= recoverDur) {
+                res.finished = true;
+                state.phaseTimer = 0.0f;
+                state.phaseProgress = 0.0f;
+                state.impactTriggered = false;
+                state.phase = (triggerHeld && style != HoldStyle::Empty)
+                    ? SwingPhase::WindUp
+                    : SwingPhase::Idle;
+            }
+            break;
+        case SwingPhase::Idle:
+            break;
+    }
+    return res;
+}
+
+namespace {
+
+// Maps Unturned 4-phase swing into signed pitch offset:
+// negative = raised back (WindUp), positive = swung forward/down (Strike/FollowThrough)
+[[nodiscard]] f32 evaluateSwingCurve(const SwingState& s) noexcept {
+    const f32 t = std::clamp(s.phaseProgress, 0.0f, 1.0f);
+    const f32 smooth = t * t * (3.0f - 2.0f * t);
+    switch (s.phase) {
+        case SwingPhase::Idle:
+            return 0.0f;
+        case SwingPhase::WindUp:
+            // Ease-out pull back & up (-1.0 at peak windup)
+            return -std::sin(t * 1.5707963f);
+        case SwingPhase::Strike: {
+            // Snappy acceleration from -1.0 -> +1.15 impact peak
+            const f32 snap = t * t * (2.2f - 1.2f * t);
+            return -1.0f + 2.15f * std::clamp(snap, 0.0f, 1.0f);
+        }
+        case SwingPhase::FollowThrough:
+            // Brief heavy impact settle (+1.15 -> +0.92)
+            return 1.15f - 0.23f * smooth;
+        case SwingPhase::Recover:
+            // Smooth return from +0.92 -> 0.0
+            return 0.92f * (1.0f - smooth);
+    }
+    return 0.0f;
+}
+
+} // namespace
+
 std::vector<JointPose> playerAnimationPose(const AnimationLibrary* library,
-    f32 walkPhase, f32 walkBlend, f32 actionPhase, f32 actionBlend, f32 seconds, f32 pitch) {
+    f32 walkPhase, f32 walkBlend, f32 actionPhase, f32 actionBlend, f32 seconds, f32 pitch,
+    HoldStyle holdStyle, const SwingState* swing) {
     const auto count = animationRig(AnimationTarget::PlayerIdle).size();
     std::vector<JointPose> idle(count), walk(count);
     const auto sample = [&](AnimationTarget target, f32 phase, bool loopingPhase, std::vector<JointPose>& out) {
@@ -178,12 +286,29 @@ std::vector<JointPose> playerAnimationPose(const AnimationLibrary* library,
     };
     sample(AnimationTarget::PlayerIdle, seconds, false, idle);
     if (!sample(AnimationTarget::PlayerWalk, walkPhase, true, walk)) {
-        const f32 gait = std::sin(walkPhase);
-        walk[1].rotation = {7, gait*10, 0};
-        walk[5].rotation.x = -gait*49; walk[7].rotation.x = gait*49;
-        walk[9].rotation.x = gait*49; walk[12].rotation.x = -gait*49;
-        walk[10].rotation.x = std::max(0.0f,-gait)*25;
-        walk[13].rotation.x = std::max(0.0f,gait)*25;
+        const f32 s = std::sin(walkPhase);
+        const f32 c = std::cos(walkPhase);
+        const f32 bob = std::abs(s);
+
+        // Smooth human stride: subtle bounce, forward lean, torso counter-twist, and relaxed bends
+        walk[0].translation.y = bob * 0.048f - 0.015f;
+        walk[1].rotation = {5.5f + std::abs(c) * 1.8f, s * 6.5f, -s * 2.4f};
+        walk[2].rotation = {-3.0f, -s * 4.5f, s * 1.2f};
+
+        // Opposite arm swing with natural forward elbow bend
+        walk[5].rotation = {-s * 34.0f, 0.0f, -4.0f};
+        walk[6].rotation.x = -14.0f - std::max(0.0f, s) * 24.0f;
+        walk[7].rotation = { s * 34.0f, 0.0f,  4.0f};
+        walk[8].rotation.x = -14.0f - std::max(0.0f, -s) * 24.0f;
+
+        // Smooth leg stride with knee bend on lift/trailing phase
+        walk[9].rotation.x  =  s * 38.0f;
+        walk[10].rotation.x =  6.0f + std::max(0.0f, -s) * 42.0f;
+        walk[11].rotation.x = -s * 10.0f;
+
+        walk[12].rotation.x = -s * 38.0f;
+        walk[13].rotation.x =  6.0f + std::max(0.0f,  s) * 42.0f;
+        walk[14].rotation.x =  s * 10.0f;
     }
     const f32 blend = std::clamp(walkBlend, 0.0f, 1.0f);
     for (std::size_t i=0; i<count; ++i) {
@@ -191,28 +316,172 @@ std::vector<JointPose> playerAnimationPose(const AnimationLibrary* library,
         const auto q=glm::slerp(glm::quat(glm::radians(idle[i].rotation)), glm::quat(glm::radians(walk[i].rotation)), blend);
         idle[i].rotation=glm::degrees(glm::eulerAngles(q));
     }
-    const f32 attack=actionBlend*(.5f+.5f*std::cos(actionPhase));
-    idle[1].rotation.y += attack*10;
-    idle[7].rotation.x -= attack*95;
-    idle[8].rotation.x -= attack*12;
-    idle[2].rotation.x -= pitch*.65f;
+
+    const bool useSwing = (swing != nullptr && swing->phase != SwingPhase::Idle);
+    const f32 curve = useSwing ? evaluateSwingCurve(*swing) : 0.0f;
+
+    if (holdStyle == HoldStyle::TwoHanded) {
+        // Third-person 2H ready stance: arms angled forward-inward gripping the long handle
+        idle[5].rotation.x = -38.0f;
+        idle[5].rotation.y = -28.0f;
+        idle[5].rotation.z = -18.0f;
+        idle[6].rotation.x = -24.0f;
+
+        idle[7].rotation.x = -46.0f;
+        idle[7].rotation.y = 14.0f;
+        idle[7].rotation.z = 12.0f;
+        idle[8].rotation.x = -22.0f;
+
+        if (useSwing) {
+            const f32 raise = std::max(0.0f, -curve);
+            const f32 chop = std::max(0.0f, curve);
+            idle[1].rotation.y += (chop * 14.0f - raise * 14.0f);
+            idle[5].rotation.x += (-raise * 46.0f + chop * 36.0f);
+            idle[7].rotation.x += (-raise * 50.0f + chop * 40.0f);
+            idle[6].rotation.x += (-raise * 16.0f + chop * 12.0f);
+            idle[8].rotation.x += (-raise * 18.0f + chop * 14.0f);
+        }
+    } else if (holdStyle == HoldStyle::DualChiselHammer) {
+        idle[5].rotation.x = -44.0f;
+        idle[5].rotation.y = -18.0f;
+        idle[6].rotation.x = -20.0f;
+
+        idle[7].rotation.x = -48.0f;
+        idle[7].rotation.y = 16.0f;
+        idle[8].rotation.x = -24.0f;
+
+        if (useSwing) {
+            const f32 raise = std::max(0.0f, -curve);
+            const f32 strike = std::max(0.0f, curve);
+            idle[7].rotation.x += (-raise * 42.0f + strike * 34.0f);
+            idle[8].rotation.x += (-raise * 20.0f + strike * 16.0f);
+            idle[5].rotation.x += strike * 5.0f;
+        }
+    } else if (holdStyle == HoldStyle::OneHanded) {
+        idle[7].rotation.x = -42.0f;
+        idle[8].rotation.x = -16.0f;
+        if (useSwing) {
+            const f32 raise = std::max(0.0f, -curve);
+            const f32 strike = std::max(0.0f, curve);
+            idle[7].rotation.x += (-raise * 24.0f + strike * 28.0f);
+            idle[8].rotation.x += (-raise * 10.0f + strike * 12.0f);
+        }
+    } else {
+        const f32 attack = actionBlend * (.5f + .5f * std::cos(actionPhase));
+        idle[1].rotation.y += attack * 10.0f;
+        idle[7].rotation.x -= attack * 95.0f;
+        idle[8].rotation.x -= attack * 12.0f;
+    }
+
+    idle[2].rotation.x -= pitch * .65f;
     return idle;
 }
 
 glm::mat4 firstPersonRoot() {
-    glm::mat4 root=glm::translate(glm::mat4{1},glm::vec3{.10f,-1.63f,-.65f});
+    glm::mat4 root=glm::translate(glm::mat4{1},glm::vec3{0.0f,-1.62f,-.38f});
     return glm::rotate(root,glm::pi<f32>(),glm::vec3{0,1,0});
 }
 
-std::vector<glm::mat4> firstPersonArms(const std::vector<JointPose>& pose) {
-    auto corrected=pose;
-    if (corrected.size() >= 9U) {
-        corrected[5].rotation.x -= 48;
-        corrected[7].rotation.x -= 48;
-        corrected[6].rotation.x -= 12;
-        corrected[8].rotation.x -= 12;
+std::vector<glm::mat4> firstPersonArms(
+    const std::vector<JointPose>& pose,
+    HoldStyle holdStyle,
+    const SwingState* swing,
+    f32 walkPhase,
+    f32 walkBlend) {
+    // Dedicated camera-space FPS viewmodel rig (never double-stacks 3P shoulder pitch!)
+    const auto count = animationRig(AnimationTarget::PlayerIdle).size();
+    std::vector<JointPose> fp(count);
+
+    const f32 wb = std::clamp(walkBlend, 0.0f, 1.0f);
+    const f32 bobX = std::sin(walkPhase) * 0.018f * wb;
+    const f32 bobY = std::abs(std::cos(walkPhase)) * 0.016f * wb;
+
+    const bool useSwing = (swing != nullptr && swing->phase != SwingPhase::Idle);
+    const f32 curve = useSwing ? evaluateSwingCurve(*swing) : 0.0f;
+    const f32 raise = std::max(0.0f, -curve); // [0..1] WindUp (pull back & up)
+    const f32 chop  = std::max(0.0f,  curve); // [0..1.15] Strike / FollowThrough
+
+    if (holdStyle == HoldStyle::TwoHanded) {
+        // Unturned-style 2-handed diagonal stance (Axe / Pickaxe / Shovel):
+        // Held comfortably in the lower-right third so the center crosshair stays 100% clear!
+        // Note: in local rig space (rotated 180° Y in firstPersonRoot), +X is screen-LEFT, -X is screen-RIGHT.
+        fp[5].translation = glm::vec3{-0.06f + bobX, -0.11f - bobY, 0.08f};
+        fp[5].rotation    = glm::vec3{-52.0f, -38.0f, -26.0f};
+        fp[6].rotation    = glm::vec3{-20.0f, -10.0f, -8.0f};
+
+        fp[7].translation = glm::vec3{-0.16f + bobX, -0.06f - bobY, 0.03f};
+        fp[7].rotation    = glm::vec3{-58.0f, 8.0f, 16.0f};
+        fp[8].rotation    = glm::vec3{-14.0f, 4.0f, 4.0f};
+
+        if (useSwing) {
+            // WindUp: both hands lift & cock back-right TOGETHER (left hand stays glued to shaft!)
+            // Strike: dramatic forward-diagonal Unturned slash LEFTWARD across center screen ABOVE hotbar!
+            fp[5].translation += glm::vec3{-raise * 0.19f + chop * 0.16f, raise * 0.04f + chop * 0.04f, -raise * 0.04f + chop * 0.16f};
+            fp[7].translation += glm::vec3{-raise * 0.12f + chop * 0.14f, raise * 0.06f + chop * 0.04f, -raise * 0.04f + chop * 0.20f};
+
+            fp[5].rotation.x += -raise * 18.0f - chop * 8.0f;
+            fp[5].rotation.y +=  raise * 10.0f + chop * 26.0f;
+            fp[5].rotation.z += -raise * 14.0f - chop * 22.0f;
+            fp[6].rotation.x += -raise * 8.0f  + chop * 16.0f;
+
+            fp[7].rotation.x += -raise * 22.0f - chop * 10.0f;
+            fp[7].rotation.y +=  raise * 16.0f + chop * 30.0f;
+            fp[7].rotation.z += -raise * 16.0f - chop * 34.0f;
+            fp[8].rotation.x += -raise * 10.0f + chop * 24.0f;
+        }
+    } else if (holdStyle == HoldStyle::DualChiselHammer) {
+        // Left hand braces Chisel cleanly to the left of crosshair; Right hand holds Hammer ready on the right!
+        fp[5].translation = glm::vec3{0.15f + bobX * 0.7f, -0.06f - bobY, 0.06f};
+        fp[5].rotation    = glm::vec3{-60.0f, -18.0f, -12.0f};
+        fp[6].rotation    = glm::vec3{-12.0f, -6.0f, -4.0f};
+
+        fp[7].translation = glm::vec3{-0.14f + bobX, -0.05f - bobY, 0.04f};
+        fp[7].rotation    = glm::vec3{-62.0f, 16.0f, 14.0f};
+        fp[8].rotation    = glm::vec3{-16.0f, 6.0f, 4.0f};
+
+        if (useSwing) {
+            // Right hand cocks Hammer up-right then snaps sharply LEFTWARD onto the Chisel in full view!
+            fp[7].translation += glm::vec3{-raise * 0.08f + chop * 0.14f, raise * 0.06f + chop * 0.04f, -raise * 0.03f + chop * 0.10f};
+            fp[7].rotation.x += -raise * 18.0f - chop * 6.0f;
+            fp[7].rotation.y +=  raise * 10.0f + chop * 26.0f;
+            fp[7].rotation.z += -raise * 10.0f - chop * 34.0f;
+            fp[8].rotation.x += -raise * 10.0f + chop * 14.0f;
+
+            fp[5].translation.z += chop * 0.03f;
+            fp[5].rotation.x += chop * 3.0f;
+        }
+    } else if (holdStyle == HoldStyle::OneHanded) {
+        // True 1-handed FPS stance: Right hand holds Torch/Item comfortably; Left arm tucked cleanly out of view
+        fp[5].translation = glm::vec3{0.42f, -0.45f, -0.12f};
+        fp[5].rotation    = glm::vec3{-10.0f, 0.0f, -8.0f};
+
+        fp[7].translation = glm::vec3{-0.12f + bobX, -0.05f - bobY, 0.04f};
+        fp[7].rotation    = glm::vec3{-60.0f, 10.0f, 10.0f};
+        fp[8].rotation    = glm::vec3{-14.0f, 4.0f, 4.0f};
+
+        if (useSwing) {
+            fp[7].translation += glm::vec3{chop * 0.05f, raise * 0.04f - chop * 0.03f, chop * 0.06f};
+            fp[7].rotation.x += -raise * 14.0f + chop * 16.0f;
+            fp[8].rotation.x += -raise * 6.0f + chop * 6.0f;
+        }
+    } else {
+        // Empty-handed symmetrical idle stance (preserves subtle pose motion)
+        if (pose.size() == count) {
+            fp = pose;
+        }
+        fp[5].translation.x += 0.26f;
+        fp[7].translation.x -= 0.26f;
+        fp[5].rotation.x -= 56.0f;
+        fp[7].rotation.x -= 56.0f;
+        fp[5].rotation.z -= 16.0f;
+        fp[7].rotation.z += 16.0f;
+        fp[6].rotation.x -= 14.0f;
+        fp[8].rotation.x -= 14.0f;
+        fp[6].rotation.z -= 6.0f;
+        fp[8].rotation.z += 6.0f;
     }
-    auto rig=evaluateRig(AnimationTarget::PlayerIdle,corrected);
+
+    auto rig=evaluateRig(AnimationTarget::PlayerIdle,fp);
     const auto root=firstPersonRoot();
     for (auto& joint:rig) joint=root*joint;
     return rig;
@@ -220,7 +489,16 @@ std::vector<glm::mat4> firstPersonArms(const std::vector<JointPose>& pose) {
 
 glm::mat4 toolGrip(const std::vector<glm::mat4>& playerRig) {
     glm::mat4 grip=glm::translate(playerRig[8],glm::vec3{0,-.33f,0});
-    return glm::rotate(grip,glm::radians(110.0f),glm::vec3{1,0,0});
+    grip=glm::rotate(grip,glm::radians(110.0f),glm::vec3{1,0,0});
+    // Tool profiles are authored along +X (axe blade) / ±X (pickaxe head);
+    // rotate -90° around Y so the blade/head points forward along player +Z.
+    return glm::rotate(grip,glm::radians(-90.0f),glm::vec3{0,1,0});
+}
+
+glm::mat4 leftToolGrip(const std::vector<glm::mat4>& playerRig) {
+    glm::mat4 grip=glm::translate(playerRig[6],glm::vec3{0,-.33f,0});
+    grip=glm::rotate(grip,glm::radians(102.0f),glm::vec3{1,0,0});
+    return glm::rotate(grip,glm::radians(-90.0f),glm::vec3{0,1,0});
 }
 
 bool saveAnimation(const std::filesystem::path& path, AnimationTarget target, const AnimationClip& clip) {

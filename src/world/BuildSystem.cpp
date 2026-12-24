@@ -16,9 +16,9 @@ constexpr f32 kHalfPi = 1.57079632679489661923f;
 
 [[nodiscard]] BuildCellKey normalizeKey(BuildCellKey k) noexcept {
     k.rot = static_cast<u8>(k.rot & 3U);
-    if (k.type == BuildPieceType::Wall) {
-        // Canonicalize shared edges between adjacent cells so duplicate walls cannot overlap:
-        //   rot 0 = South edge (z == gz * grid), rot 3 = West edge (x == gx * grid)
+    if (isWallLikePiece(k.type) || k.type == BuildPieceType::Beam) {
+        // Canonicalize shared edges between adjacent cells so duplicate walls/beams cannot overlap:
+        //   rot 0 = South edge (z == gz * grid, along X), rot 3 = West edge (x == gx * grid, along Z)
         if (k.rot == 2U) {
             k.gz += 1;
             k.rot = 0U;
@@ -26,7 +26,7 @@ constexpr f32 kHalfPi = 1.57079632679489661923f;
             k.gx += 1;
             k.rot = 3U;
         }
-    } else if (k.type == BuildPieceType::Floor) {
+    } else if (k.type == BuildPieceType::Floor || k.type == BuildPieceType::Pillar) {
         k.rot = 0U;
     }
     return k;
@@ -68,11 +68,20 @@ struct BuildRayHit {
         if (key.type == BuildPieceType::Floor) {
             bMin += glm::vec3{-halfGrid, 0.0f, -halfGrid};
             bMax += glm::vec3{ halfGrid, kBuildThickness + 0.08f,  halfGrid};
-        } else if (key.type == BuildPieceType::Wall) {
+        } else if (isWallLikePiece(key.type)) {
             const f32 ex = (key.rot == 3U) ? (kBuildThickness * 0.55f) : halfGrid;
             const f32 ez = (key.rot == 3U) ? halfGrid : (kBuildThickness * 0.55f);
             bMin += glm::vec3{-ex, 0.0f, -ez};
             bMax += glm::vec3{ ex, kBuildWallHeight, ez};
+        } else if (key.type == BuildPieceType::Pillar) {
+            constexpr f32 kPillarHalf = 0.24f;
+            bMin += glm::vec3{-kPillarHalf, 0.0f, -kPillarHalf};
+            bMax += glm::vec3{ kPillarHalf, kBuildWallHeight, kPillarHalf};
+        } else if (key.type == BuildPieceType::Beam) {
+            const f32 ex = (key.rot == 3U) ? 0.22f : halfGrid;
+            const f32 ez = (key.rot == 3U) ? halfGrid : 0.22f;
+            bMin += glm::vec3{-ex, -0.22f, -ez};
+            bMax += glm::vec3{ ex,  0.22f,  ez};
         } else {
             const f32 h = (key.type == BuildPieceType::Ramp) ? kBuildWallHeight : (kBuildWallHeight * 0.55f);
             bMin += glm::vec3{-halfGrid, 0.0f, -halfGrid};
@@ -154,7 +163,15 @@ glm::vec3 buildPieceWorldCenter(const BuildCellKey& rawKey) noexcept {
     const f32 cy = static_cast<f32>(key.gy) * kBuildWallHeight;
     const f32 cz = (static_cast<f32>(key.gz) + 0.5f) * kBuildGridSize;
 
-    if (key.type == BuildPieceType::Wall) {
+    if (key.type == BuildPieceType::Pillar) {
+        // Corner post at grid intersection (gx * grid, gy * wallH, gz * grid) — Valheim style!
+        return glm::vec3{
+            static_cast<f32>(key.gx) * kBuildGridSize,
+            cy,
+            static_cast<f32>(key.gz) * kBuildGridSize,
+        };
+    }
+    if (isWallLikePiece(key.type) || key.type == BuildPieceType::Beam) {
         if (key.rot == 0U) {
             return glm::vec3{cx, cy, static_cast<f32>(key.gz) * kBuildGridSize};
         }
@@ -165,8 +182,8 @@ glm::vec3 buildPieceWorldCenter(const BuildCellKey& rawKey) noexcept {
 
 f32 buildPieceYawRad(const BuildCellKey& rawKey) noexcept {
     const BuildCellKey key = normalizeKey(rawKey);
-    if (key.type == BuildPieceType::Wall) {
-        return (key.rot == 3U) ? kHalfPi : 0.0f;
+    if (isWallLikePiece(key.type) || key.type == BuildPieceType::Beam || key.type == BuildPieceType::Pillar) {
+        return ((isWallLikePiece(key.type) || key.type == BuildPieceType::Beam) && key.rot == 3U) ? kHalfPi : 0.0f;
     }
     return static_cast<f32>(key.rot) * kHalfPi;
 }
@@ -174,6 +191,11 @@ f32 buildPieceYawRad(const BuildCellKey& rawKey) noexcept {
 bool isBuildPieceGroundedToTerrain(
     const BuildPieceData& piece,
     const std::function<std::optional<f32>(f32, f32)>& sampleTerrainY) noexcept {
+    // Strict Valheim rule: ONLY Pillars can anchor directly to terrain!
+    // Floors, Walls, Ramps, and Roofs MUST receive support from a Pillar chain.
+    if (piece.key.type != BuildPieceType::Pillar) {
+        return false;
+    }
     if (!sampleTerrainY) {
         return piece.key.gy == 0;
     }
@@ -182,28 +204,9 @@ bool isBuildPieceGroundedToTerrain(
     if (!hCenter.has_value()) {
         return false;
     }
-
-    // Check center and corners so pieces sitting on gentle slopes count as anchored
-    const f32 half = kBuildGridSize * 0.45f;
-    f32 maxGround = *hCenter;
-    f32 minGround = *hCenter;
-    for (f32 oz : {-half, half}) {
-        for (f32 ox : {-half, half}) {
-            if (const auto h = sampleTerrainY(c.x + ox, c.z + oz); h.has_value()) {
-                maxGround = std::max(maxGround, *h);
-                minGround = std::min(minGround, *h);
-            }
-        }
-    }
-
     const f32 bottomY = c.y;
-    const f32 topY = c.y + ((piece.key.type == BuildPieceType::Wall || piece.key.type == BuildPieceType::Ramp)
-                                ? kBuildWallHeight
-                                : kBuildThickness + 0.6f);
-    // Grounded if terrain touches the piece or sits within ~1 story (< kBuildWallHeight) below it.
-    // Keeping the upper limit strictly below kBuildWallHeight ensures real 2nd-story floors
-    // (3.2m above ground) still require structural support and collapse when their base breaks.
-    return (bottomY <= maxGround + (kBuildWallHeight - 0.20f)) && (topY >= minGround - 0.75f);
+    const f32 topY = c.y + kBuildWallHeight;
+    return (bottomY <= *hCenter + (kBuildWallHeight - 0.20f)) && (topY >= *hCenter - 0.75f);
 }
 
 bool areBuildPiecesConnected(
@@ -214,10 +217,90 @@ bool areBuildPiecesConnected(
     if (a == b) {
         return false;
     }
+
+    auto beamConnectsTo = [](const BuildCellKey& bm, const BuildCellKey& o) noexcept -> bool {
+        if (o.type == BuildPieceType::Pillar) {
+            const bool yTouch = (o.gy == bm.gy || o.gy + 1 == bm.gy);
+            if (!yTouch) {
+                return false;
+            }
+            if (bm.rot == 0U) {
+                return (o.gz == bm.gz) && (o.gx == bm.gx || o.gx == bm.gx + 1);
+            }
+            return (o.gx == bm.gx) && (o.gz == bm.gz || o.gz == bm.gz + 1);
+        }
+        if (o.type == BuildPieceType::Beam) {
+            if (o.gy != bm.gy) {
+                return false;
+            }
+            // Beams connect if they share a corner endpoint
+            const auto endA = (bm.rot == 0U) ? std::pair{bm.gx, bm.gz} : std::pair{bm.gx, bm.gz};
+            const auto endB = (bm.rot == 0U) ? std::pair{bm.gx + 1, bm.gz} : std::pair{bm.gx, bm.gz + 1};
+            const auto oEndA = std::pair{o.gx, o.gz};
+            const auto oEndB = (o.rot == 0U) ? std::pair{o.gx + 1, o.gz} : std::pair{o.gx, o.gz + 1};
+            return endA == oEndA || endA == oEndB || endB == oEndA || endB == oEndB;
+        }
+        if (isWallLikePiece(o.type)) {
+            return (o.rot == bm.rot && o.gx == bm.gx && o.gz == bm.gz &&
+                    (o.gy == bm.gy || o.gy + 1 == bm.gy));
+        }
+        // Floor / Ramp / Roof sitting on the beam edge
+        const bool yMatch = (o.gy == bm.gy || o.gy + 1 == bm.gy);
+        if (!yMatch) {
+            return false;
+        }
+        if (bm.rot == 0U) {
+            return (o.gx == bm.gx) && (o.gz == bm.gz || o.gz + 1 == bm.gz);
+        }
+        return (o.gz == bm.gz) && (o.gx == bm.gx || o.gx + 1 == bm.gx);
+    };
+
+    auto pillarConnectsTo = [](const BuildCellKey& p, const BuildCellKey& o) noexcept -> bool {
+        if (o.type == BuildPieceType::Pillar) {
+            return (p.gx == o.gx) && (p.gz == o.gz) && (std::abs(p.gy - o.gy) == 1);
+        }
+        if (o.type == BuildPieceType::Beam) {
+            const bool yTouch = (p.gy == o.gy || p.gy + 1 == o.gy);
+            if (!yTouch) {
+                return false;
+            }
+            if (o.rot == 0U) {
+                return (p.gz == o.gz) && (p.gx == o.gx || p.gx == o.gx + 1);
+            }
+            return (p.gx == o.gx) && (p.gz == o.gz || p.gz == o.gz + 1);
+        }
+        if (isWallLikePiece(o.type)) {
+            if (p.gy != o.gy) {
+                return false;
+            }
+            if (o.rot == 0U) {
+                return (p.gz == o.gz) && (p.gx == o.gx || p.gx == o.gx + 1);
+            }
+            return (p.gx == o.gx) && (p.gz == o.gz || p.gz == o.gz + 1);
+        }
+        const bool cornerMatch = (p.gx == o.gx || p.gx == o.gx + 1) && (p.gz == o.gz || p.gz == o.gz + 1);
+        return cornerMatch && (p.gy == o.gy || p.gy + 1 == o.gy);
+    };
+
+    if (a.type == BuildPieceType::Pillar) {
+        return pillarConnectsTo(a, b);
+    }
+    if (b.type == BuildPieceType::Pillar) {
+        return pillarConnectsTo(b, a);
+    }
+    if (a.type == BuildPieceType::Beam) {
+        return beamConnectsTo(a, b);
+    }
+    if (b.type == BuildPieceType::Beam) {
+        return beamConnectsTo(b, a);
+    }
+
     const i32 dx = std::abs(a.gx - b.gx);
     const i32 dy = std::abs(a.gy - b.gy);
     const i32 dz = std::abs(a.gz - b.gz);
-    // Conservative structural adjacency within immediate neighboring grid cell
+    if (a.type == BuildPieceType::Floor && b.type == BuildPieceType::Floor) {
+        return (dy == 0) && ((dx + dz) == 1);
+    }
     return (dx <= 1 && dy <= 1 && dz <= 1) && ((dx + dy + dz) <= 2);
 }
 
@@ -270,7 +353,105 @@ BuildPlacementPreview computeBuildPlacement(
         const f32 dx = hp.x - hc.x;
         const f32 dz = hp.z - hc.z;
 
-        if (hk.type == BuildPieceType::Wall) {
+        if (hk.type == BuildPieceType::Pillar) {
+            key.gx = hk.gx;
+            key.gy = hk.gy;
+            key.gz = hk.gz;
+            if (type == BuildPieceType::Pillar || type == BuildPieceType::Beam) {
+                const bool aimUpper = (hp.y >= hc.y + kBuildWallHeight * 0.50f);
+                const f32 beamY = aimUpper ? (hc.y + kBuildWallHeight) : hc.y;
+                const bool wantVerticalStack = (type == BuildPieceType::Pillar) &&
+                    (hp.y >= hc.y + kBuildWallHeight * 0.88f) && (dir.y > 0.25f);
+                if (wantVerticalStack) {
+                    key.type = BuildPieceType::Pillar;
+                    key.gy = hk.gy + 1;
+                    key.rot = 0U;
+                } else {
+                    // Sons of the Forest style: aiming at the pillar's upper/lower corner
+                    // snaps a horizontal Beam outward along the nearest cardinal direction + rotOffset ([R])!
+                    key.type = BuildPieceType::Beam;
+                    key.gy = aimUpper ? (hk.gy + 1) : hk.gy;
+                    // Cardinal index: 0 = +X, 1 = +Z, 2 = -X, 3 = -Z
+                    u8 dirIdx = 0U;
+                    if (std::abs(dir.x) >= std::abs(dir.z)) {
+                        dirIdx = (dir.x >= 0.0f) ? 0U : 2U;
+                    } else {
+                        dirIdx = (dir.z >= 0.0f) ? 1U : 3U;
+                    }
+                    dirIdx = static_cast<u8>((dirIdx + (rotOffset >> 1U)) & 3U);
+                    glm::vec3 arrowDir{0.0f};
+                    if (dirIdx == 0U) {
+                        key.gx = hk.gx;
+                        key.gz = hk.gz;
+                        key.rot = 0U;
+                        arrowDir = glm::vec3{1.0f, 0.0f, 0.0f};
+                    } else if (dirIdx == 1U) {
+                        key.gx = hk.gx;
+                        key.gz = hk.gz;
+                        key.rot = 3U;
+                        arrowDir = glm::vec3{0.0f, 0.0f, 1.0f};
+                    } else if (dirIdx == 2U) {
+                        key.gx = hk.gx - 1;
+                        key.gz = hk.gz;
+                        key.rot = 0U;
+                        arrowDir = glm::vec3{-1.0f, 0.0f, 0.0f};
+                    } else {
+                        key.gx = hk.gx;
+                        key.gz = hk.gz - 1;
+                        key.rot = 3U;
+                        arrowDir = glm::vec3{0.0f, 0.0f, -1.0f};
+                    }
+                    preview.hasArrowGuide = true;
+                    preview.arrowStart = glm::vec3{hc.x, beamY, hc.z};
+                    preview.arrowEnd = preview.arrowStart + arrowDir * kBuildGridSize;
+                }
+            } else {
+                const bool posX = (dir.x >= 0.0f);
+                const bool posZ = (dir.z >= 0.0f);
+                key.gx = posX ? hk.gx : (hk.gx - 1);
+                key.gz = posZ ? hk.gz : (hk.gz - 1);
+                key.gy = (hp.y >= hc.y + kBuildWallHeight * 0.55f && type == BuildPieceType::Floor)
+                    ? (hk.gy + 1)
+                    : hk.gy;
+                key.rot = static_cast<u8>((baseRot + rotOffset) & 3U);
+            }
+        } else if (hk.type == BuildPieceType::Beam) {
+            key.gx = hk.gx;
+            key.gy = hk.gy;
+            key.gz = hk.gz;
+            if (isWallLikePiece(type)) {
+                key.rot = hk.rot;
+                key.gy = (hp.y < hc.y) ? (hk.gy - 1) : hk.gy;
+            } else if (type == BuildPieceType::Pillar) {
+                key.rot = 0U;
+                const bool nearEndB = (hk.rot == 0U) ? (hp.x > hc.x) : (hp.z > hc.z);
+                if (nearEndB) {
+                    if (hk.rot == 0U) key.gx += 1;
+                    else key.gz += 1;
+                }
+            } else if (type == BuildPieceType::Beam) {
+                key.rot = hk.rot;
+                if (hk.rot == 0U) {
+                    key.gx += (hp.x >= hc.x) ? 1 : -1;
+                } else {
+                    key.gz += (hp.z >= hc.z) ? 1 : -1;
+                }
+                preview.hasArrowGuide = true;
+                const glm::vec3 arrowDir = (hk.rot == 0U)
+                    ? glm::vec3{(hp.x >= hc.x) ? 1.0f : -1.0f, 0.0f, 0.0f}
+                    : glm::vec3{0.0f, 0.0f, (hp.z >= hc.z) ? 1.0f : -1.0f};
+                preview.arrowStart = hc + arrowDir * (kBuildGridSize * 0.5f);
+                preview.arrowEnd = preview.arrowStart + arrowDir * kBuildGridSize;
+            } else {
+                // Floor / Ramp / Roof snapping onto a horizontal Beam
+                if (hk.rot == 0U) {
+                    key.gz = (origin.z < hc.z) ? (hk.gz - 1) : hk.gz;
+                } else {
+                    key.gx = (origin.x < hc.x) ? (hk.gx - 1) : hk.gx;
+                }
+                key.rot = static_cast<u8>((baseRot + rotOffset) & 3U);
+            }
+        } else if (isWallLikePiece(hk.type)) {
             const bool alongX = (hk.rot == 0U);
             const f32 u = (alongX ? dx : dz) / halfGrid;          // [-1, 1] left <-> right along wall
             const f32 v = (hp.y - hc.y) / kBuildWallHeight;       // [0, 1]  bottom <-> top of wall
@@ -281,7 +462,7 @@ BuildPlacementPreview computeBuildPlacement(
             key.gy = hk.gy;
             key.gz = hk.gz;
 
-            if (type == BuildPieceType::Wall) {
+            if (isWallLikePiece(type)) {
                 const bool turnCorner = ((rotOffset & 1U) != 0U);
                 if (edgeDistV < edgeDistH && (v > 0.70f || v < 0.30f)) {
                     // Near top or bottom edge -> stack vertically on the same wall line
@@ -322,8 +503,8 @@ BuildPlacementPreview computeBuildPlacement(
                     key.gz += (dz >= 0.0f) ? 1 : -1;
                 }
                 key.rot = 0U;
-            } else if (type == BuildPieceType::Wall) {
-                // Snap Wall cleanly onto the nearest of the 4 edges of the Floor
+            } else if (isWallLikePiece(type)) {
+                // Snap Wall/Door/Window cleanly onto the nearest of the 4 edges of the Floor
                 if (std::abs(dx) >= std::abs(dz)) {
                     key.rot = (dx >= 0.0f) ? 1U : 3U;
                 } else {
@@ -356,17 +537,24 @@ BuildPlacementPreview computeBuildPlacement(
             key.rot = static_cast<u8>((baseRot + rotOffset) & 3U);
         }
     } else {
-        // Aiming at terrain -> snap to grid cell
-        key.gx = static_cast<i32>(std::floor(target.x / kBuildGridSize));
-        if (type == BuildPieceType::Floor) {
-            // Snap ground-level Floors at or slightly above terrain so they are never buried
-            // under flattened ground at arbitrary heights between multiples of kBuildWallHeight.
-            key.gy = static_cast<i32>(std::ceil((target.y - 0.30f) / kBuildWallHeight));
-        } else {
+        // Aiming at terrain -> snap to grid cell (or nearest grid corner for Pillars!)
+        if (type == BuildPieceType::Pillar) {
+            key.gx = static_cast<i32>(std::lround(target.x / kBuildGridSize));
             key.gy = static_cast<i32>(std::floor((target.y + 0.35f) / kBuildWallHeight));
+            key.gz = static_cast<i32>(std::lround(target.z / kBuildGridSize));
+            key.rot = 0U;
+        } else {
+            key.gx = static_cast<i32>(std::floor(target.x / kBuildGridSize));
+            if (type == BuildPieceType::Floor) {
+                // Snap ground-level Floors at or slightly above terrain so they are never buried
+                // under flattened ground at arbitrary heights between multiples of kBuildWallHeight.
+                key.gy = static_cast<i32>(std::ceil((target.y - 0.30f) / kBuildWallHeight));
+            } else {
+                key.gy = static_cast<i32>(std::floor((target.y + 0.35f) / kBuildWallHeight));
+            }
+            key.gz = static_cast<i32>(std::floor(target.z / kBuildGridSize));
+            key.rot = static_cast<u8>((baseRot + rotOffset) & 3U);
         }
-        key.gz = static_cast<i32>(std::floor(target.z / kBuildGridSize));
-        key.rot = static_cast<u8>((baseRot + rotOffset) & 3U);
     }
     key = normalizeKey(key);
 
@@ -379,56 +567,85 @@ BuildPlacementPreview computeBuildPlacement(
     preview.piece = piece;
     preview.overlapping = existing.contains(key);
 
-    // Check Fortnite-style structural support (either touches terrain or connects to an existing piece)
-    bool supported = isBuildPieceGroundedToTerrain(piece, sampleTerrainY);
-    if (!supported) {
-        for (const auto& [ek, ep] : existing) {
-            (void)ep;
-            if (areBuildPiecesConnected(key, ek)) {
-                supported = true;
-                break;
+    // Strict Valheim structural check:
+    //   - Pillars anchor directly to terrain (or stack on grounded Pillars).
+    //   - Floors, Walls, Ramps, and Roofs MUST trace support back to a grounded Pillar!
+    f32 candStability = 0.0f;
+    if (isBuildPieceGroundedToTerrain(piece, sampleTerrainY)) {
+        candStability = 1.0f;
+    } else if (!existing.empty()) {
+        const auto stabilityMap = computeBuildStability(existing, sampleTerrainY);
+        for (const auto& [ek, st] : stabilityMap) {
+            if (st <= 0.01f || !areBuildPiecesConnected(key, ek)) {
+                continue;
+            }
+            const f32 decay = (key.type == BuildPieceType::Pillar && ek.type == BuildPieceType::Pillar)
+                ? 0.12f
+                : 0.22f;
+            candStability = std::max(candStability, std::max(0.0f, st - decay));
+        }
+    }
+    preview.piece.stability = candStability;
+    preview.piece.grounded = isBuildPieceGroundedToTerrain(piece, sampleTerrainY);
+    preview.hasSupport = (candStability > 0.01f);
+    preview.valid = !preview.overlapping && preview.hasSupport;
+    if (preview.overlapping) {
+        preview.rejectReason = "Occupied";
+    } else if (!preview.hasSupport) {
+        preview.rejectReason = (type == BuildPieceType::Pillar) ? "Must Touch Ground" : "Need Pillar Support";
+    }
+    return preview;
+}
+
+std::unordered_map<BuildCellKey, f32, BuildCellKeyHash> computeBuildStability(
+    const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& pieces,
+    const std::function<std::optional<f32>(f32, f32)>& sampleTerrainY) {
+    std::unordered_map<BuildCellKey, f32, BuildCellKeyHash> stability;
+    std::queue<BuildCellKey> q;
+
+    for (const auto& [key, data] : pieces) {
+        if (isBuildPieceGroundedToTerrain(data, sampleTerrainY)) {
+            stability[key] = 1.0f;
+            q.push(key);
+        }
+    }
+
+    while (!q.empty()) {
+        const BuildCellKey cur = q.front();
+        q.pop();
+        const f32 curSt = stability[cur];
+        if (curSt <= 0.01f) {
+            continue;
+        }
+        for (const auto& [otherKey, otherData] : pieces) {
+            if (!areBuildPiecesConnected(cur, otherKey)) {
+                continue;
+            }
+            const bool verticalPillar = (cur.type == BuildPieceType::Pillar && otherKey.type == BuildPieceType::Pillar);
+            const f32 baseDecay = verticalPillar ? 0.12f : 0.22f;
+            const f32 matMul = (otherData.material == BuildMaterial::Stone) ? 0.72f : 1.0f;
+            const f32 nextSt = curSt - baseDecay * matMul;
+            if (nextSt <= 0.01f) {
+                continue;
+            }
+            const auto it = stability.find(otherKey);
+            if (it == stability.end() || nextSt > it->second + 1e-4f) {
+                stability[otherKey] = nextSt;
+                q.push(otherKey);
             }
         }
     }
-    preview.hasSupport = supported;
-    preview.valid = !preview.overlapping && preview.hasSupport;
-    return preview;
+    return stability;
 }
 
 std::vector<BuildCellKey> findUnsupportedPieces(
     const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& pieces,
     const std::function<std::optional<f32>(f32, f32)>& sampleTerrainY) {
-    std::unordered_set<BuildCellKey, BuildCellKeyHash> visited;
-    std::queue<BuildCellKey> q;
-
-    // Seed BFS from every piece directly grounded to the Heightmap terrain
-    for (const auto& [key, data] : pieces) {
-        if (isBuildPieceGroundedToTerrain(data, sampleTerrainY)) {
-            visited.insert(key);
-            q.push(key);
-        }
-    }
-
-    // Flood-fill structural support across connected build pieces
-    while (!q.empty()) {
-        const BuildCellKey cur = q.front();
-        q.pop();
-        for (const auto& [otherKey, otherData] : pieces) {
-            (void)otherData;
-            if (visited.contains(otherKey)) {
-                continue;
-            }
-            if (areBuildPiecesConnected(cur, otherKey)) {
-                visited.insert(otherKey);
-                q.push(otherKey);
-            }
-        }
-    }
-
+    const auto stability = computeBuildStability(pieces, sampleTerrainY);
     std::vector<BuildCellKey> unsupported;
     for (const auto& [key, data] : pieces) {
         (void)data;
-        if (!visited.contains(key)) {
+        if (!stability.contains(key)) {
             unsupported.push_back(key);
         }
     }
@@ -444,7 +661,7 @@ std::optional<f32> sampleBuildSupportY(
     std::optional<f32> best;
 
     for (const auto& [key, p] : pieces) {
-        if (key.type == BuildPieceType::Wall) {
+        if (isWallLikePiece(key.type) || key.type == BuildPieceType::Pillar) {
             continue;
         }
         const f32 dx = wx - p.worldCenter.x;
@@ -486,7 +703,7 @@ bool collidesWithBuildWalls(
     const f32 halfThick = kBuildThickness * 0.5f;
 
     for (const auto& [key, p] : pieces) {
-        if (key.type != BuildPieceType::Wall) {
+        if (!isWallLikePiece(key.type) && key.type != BuildPieceType::Pillar) {
             continue;
         }
         const f32 wMinY = p.worldCenter.y;
@@ -495,8 +712,12 @@ bool collidesWithBuildWalls(
             continue;
         }
 
-        const f32 ex = (key.rot == 3U) ? halfThick : halfLen;
-        const f32 ez = (key.rot == 3U) ? halfLen : halfThick;
+        const f32 ex = (key.type == BuildPieceType::Pillar)
+            ? 0.20f
+            : ((key.rot == 3U) ? halfThick : halfLen);
+        const f32 ez = (key.type == BuildPieceType::Pillar)
+            ? 0.20f
+            : ((key.rot == 3U) ? halfLen : halfThick);
         if (std::abs(px - p.worldCenter.x) < (ex + halfWidth) &&
             std::abs(pz - p.worldCenter.z) < (ez + halfWidth)) {
             if (p.volume.voxels.empty()) {
@@ -552,7 +773,21 @@ BuildVoxelVolume makeBuildPieceVolume(BuildPieceType type) {
                 }
             }
         }
-    } else if (type == BuildPieceType::Wall) {
+    } else if (type == BuildPieceType::Pillar) {
+        vol.sizeX = 3;  // 0.375m — exact flush match to Beam & cut FelledLog!
+        vol.sizeY = 26; // 3.25m
+        vol.sizeZ = 3;  // 0.375m
+        vol.localMin = glm::vec3{-0.1875f, 0.0f, -0.1875f};
+        vol.voxels.assign(static_cast<std::size_t>(vol.sizeX * vol.sizeY * vol.sizeZ), 1U);
+        vol.solidCount = vol.sizeX * vol.sizeY * vol.sizeZ;
+    } else if (type == BuildPieceType::Beam) {
+        vol.sizeX = 32; // 4.0m
+        vol.sizeY = 3;  // 0.375m
+        vol.sizeZ = 3;  // 0.375m
+        vol.localMin = glm::vec3{-halfGrid, -0.1875f, -0.1875f};
+        vol.voxels.assign(static_cast<std::size_t>(vol.sizeX * vol.sizeY * vol.sizeZ), 1U);
+        vol.solidCount = vol.sizeX * vol.sizeY * vol.sizeZ;
+    } else if (isWallLikePiece(type)) {
         vol.sizeX = 32; // 4.0m
         vol.sizeY = 26; // 3.25m
         vol.sizeZ = 2;  // 0.25m
@@ -561,7 +796,21 @@ BuildVoxelVolume makeBuildPieceVolume(BuildPieceType type) {
         for (i32 z = 0; z < vol.sizeZ; ++z) {
             for (i32 y = 0; y < vol.sizeY; ++y) {
                 for (i32 x = 0; x < vol.sizeX; ++x) {
-                    const bool isFrame = (x <= 1 || x >= vol.sizeX - 2 || y <= 1 || y >= vol.sizeY - 2);
+                    // Cut out clean walk-through doorway (1.5m wide x 2.25m tall)
+                    if (type == BuildPieceType::DoorWall &&
+                        x >= 10 && x < 22 && y >= 0 && y < 18) {
+                        continue;
+                    }
+                    // Cut out eye-height window opening (1.75m wide x 1.125m tall)
+                    if (type == BuildPieceType::WindowWall &&
+                        x >= 9 && x < 23 && y >= 9 && y < 18) {
+                        continue;
+                    }
+                    const bool isDoorTrim = (type == BuildPieceType::DoorWall &&
+                        ((x == 9 || x == 22) && y < 19)) || (type == BuildPieceType::DoorWall && y == 18 && x >= 9 && x <= 22);
+                    const bool isWinTrim = (type == BuildPieceType::WindowWall &&
+                        (((x == 8 || x == 23) && y >= 8 && y <= 18) || ((y == 8 || y == 18) && x >= 8 && x <= 23)));
+                    const bool isFrame = (x <= 1 || x >= vol.sizeX - 2 || y <= 1 || y >= vol.sizeY - 2) || isDoorTrim || isWinTrim;
                     vol.set(x, y, z, isFrame ? 2U : 1U);
                 }
             }
@@ -593,6 +842,205 @@ BuildVoxelVolume makeBuildPieceVolume(BuildPieceType type) {
 
     vol.initialSolidCount = vol.solidCount;
     return vol;
+}
+
+BuildVoxelVolume makeTreeTrunkVoxelVolume(f32 radius, f32 height) {
+    BuildVoxelVolume vol{};
+    const f32 r = std::max(0.20f, radius);
+    const f32 h = std::max(1.25f, height);
+    // Add a small padding border so carved bevels and outer bark align seamlessly
+    const f32 halfW = std::ceil((r + kBuildVoxelSize) / kBuildVoxelSize) * kBuildVoxelSize;
+    const f32 topY = std::ceil(h / kBuildVoxelSize) * kBuildVoxelSize;
+    vol.localMin = glm::vec3{-halfW, 0.0f, -halfW};
+    vol.sizeX = std::max(4, static_cast<i32>(std::lround((halfW * 2.0f) / kBuildVoxelSize)));
+    vol.sizeY = std::max(8, static_cast<i32>(std::lround(topY / kBuildVoxelSize)));
+    vol.sizeZ = vol.sizeX;
+    vol.voxels.assign(static_cast<std::size_t>(vol.sizeX * vol.sizeY * vol.sizeZ), 0U);
+    vol.solidCount = 0;
+
+    const f32 rSq = r * r;
+    for (i32 y = 0; y < vol.sizeY; ++y) {
+        // Gentle root flare near the base
+        const f32 t = static_cast<f32>(y) / static_cast<f32>(std::max(1, vol.sizeY));
+        const f32 flare = (t < 0.25f) ? (1.0f + (0.25f - t) * 0.45f) : 1.0f;
+        const f32 effRSq = rSq * flare * flare;
+        for (i32 z = 0; z < vol.sizeZ; ++z) {
+            const f32 cz = vol.localMin.z + (static_cast<f32>(z) + 0.5f) * kBuildVoxelSize;
+            for (i32 x = 0; x < vol.sizeX; ++x) {
+                const f32 cx = vol.localMin.x + (static_cast<f32>(x) + 0.5f) * kBuildVoxelSize;
+                if (cx * cx + cz * cz <= effRSq) {
+                    vol.set(x, y, z, 1U);
+                }
+            }
+        }
+    }
+    return vol;
+}
+
+BuildPieceMeshData buildSmoothTrunkMesh(const BuildVoxelVolume& vol) {
+    BuildPieceMeshData out{};
+    if (vol.voxels.empty() || vol.solidCount <= 0) {
+        return out;
+    }
+
+    const i32 sx = vol.sizeX;
+    const i32 sy = vol.sizeY;
+    const i32 sz = vol.sizeZ;
+    const i32 nx = sx + 1;
+    const i32 ny = sy + 1;
+    const i32 nz = sz + 1;
+
+    // 1. Sample smooth continuous density at grid corners by averaging 2x2x2 adjacent voxels
+    //    (positive = solid wood, negative = air -> zero blocky voxel stairs!).
+    std::vector<f32> density(static_cast<std::size_t>(nx * ny * nz), -1.0f);
+    const auto dAt = [&](i32 x, i32 y, i32 z) noexcept -> f32& {
+        return density[static_cast<std::size_t>(x + y * nx + z * nx * ny)];
+    };
+    for (i32 z = 0; z < nz; ++z) {
+        for (i32 y = 0; y < ny; ++y) {
+            for (i32 x = 0; x < nx; ++x) {
+                f32 sum = 0.0f;
+                for (i32 dz = -1; dz <= 0; ++dz) {
+                    for (i32 dy = -1; dy <= 0; ++dy) {
+                        for (i32 dx = -1; dx <= 0; ++dx) {
+                            const bool solid = (vol.get(x + dx, y + dy, z + dz) != 0U);
+                            sum += solid ? 1.0f : -1.0f;
+                        }
+                    }
+                }
+                dAt(x, y, z) = sum / 8.0f;
+            }
+        }
+    }
+
+    // 2. Place 1 smooth Surface Nets vertex per sign-changing cell
+    static constexpr std::array<std::array<i32, 3>, 8> kCorners{{
+        {{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}, {{1, 1, 0}},
+        {{0, 0, 1}}, {{1, 0, 1}}, {{0, 1, 1}}, {{1, 1, 1}},
+    }};
+    static constexpr std::array<std::array<i32, 2>, 12> kEdges{{
+        {{0, 1}}, {{2, 3}}, {{4, 5}}, {{6, 7}},
+        {{0, 2}}, {{1, 3}}, {{4, 6}}, {{5, 7}},
+        {{0, 4}}, {{1, 5}}, {{2, 6}}, {{3, 7}},
+    }};
+
+    std::vector<i32> cellVert(static_cast<std::size_t>(sx * sy * sz), -1);
+    const auto cIdx = [&](i32 x, i32 y, i32 z) noexcept -> i32& {
+        return cellVert[static_cast<std::size_t>(x + y * sx + z * sx * sy)];
+    };
+
+    for (i32 z = 0; z < sz; ++z) {
+        for (i32 y = 0; y < sy; ++y) {
+            for (i32 x = 0; x < sx; ++x) {
+                std::array<f32, 8> cd{};
+                u32 mask = 0U;
+                for (std::size_t k = 0; k < 8; ++k) {
+                    const f32 val = dAt(x + kCorners[k][0], y + kCorners[k][1], z + kCorners[k][2]);
+                    cd[k] = val;
+                    if (val > 0.0f) mask |= (1U << k);
+                }
+                if (mask == 0U || mask == 0xFFU) continue;
+                glm::vec3 avg{0.0f};
+                i32 count = 0;
+                for (const auto& e : kEdges) {
+                    const f32 d0 = cd[static_cast<std::size_t>(e[0])];
+                    const f32 d1 = cd[static_cast<std::size_t>(e[1])];
+                    if ((d0 > 0.0f) == (d1 > 0.0f)) continue;
+                    const f32 denom = d0 - d1;
+                    const f32 t = (std::abs(denom) > 1e-6f) ? std::clamp(d0 / denom, 0.0f, 1.0f) : 0.5f;
+                    const glm::vec3 p0{
+                        static_cast<f32>(kCorners[static_cast<std::size_t>(e[0])][0]),
+                        static_cast<f32>(kCorners[static_cast<std::size_t>(e[0])][1]),
+                        static_cast<f32>(kCorners[static_cast<std::size_t>(e[0])][2]),
+                    };
+                    const glm::vec3 p1{
+                        static_cast<f32>(kCorners[static_cast<std::size_t>(e[1])][0]),
+                        static_cast<f32>(kCorners[static_cast<std::size_t>(e[1])][1]),
+                        static_cast<f32>(kCorners[static_cast<std::size_t>(e[1])][2]),
+                    };
+                    avg += p0 + (p1 - p0) * t;
+                    ++count;
+                }
+                const glm::vec3 local = (count > 0) ? (avg / static_cast<f32>(count)) : glm::vec3{0.5f};
+                const glm::vec3 pos{
+                    vol.localMin.x + (static_cast<f32>(x) + local.x) * kBuildVoxelSize,
+                    vol.localMin.y + (static_cast<f32>(y) + local.y) * kBuildVoxelSize,
+                    vol.localMin.z + (static_cast<f32>(z) + local.z) * kBuildVoxelSize,
+                };
+                cIdx(x, y, z) = static_cast<i32>(out.vertices.size());
+                out.vertices.push_back(BuildPieceVertex{pos, glm::vec3{0.0f}});
+            }
+        }
+    }
+
+    auto emitQuad = [&](i32 a, i32 b, i32 c, i32 d, bool flip) {
+        if (a < 0 || b < 0 || c < 0 || d < 0) return;
+        const u32 ua = static_cast<u32>(a), ub = static_cast<u32>(b);
+        const u32 uc = static_cast<u32>(c), ud = static_cast<u32>(d);
+        if (!flip) {
+            out.indices.push_back(ua); out.indices.push_back(ub); out.indices.push_back(uc);
+            out.indices.push_back(ua); out.indices.push_back(uc); out.indices.push_back(ud);
+        } else {
+            out.indices.push_back(ua); out.indices.push_back(uc); out.indices.push_back(ub);
+            out.indices.push_back(ua); out.indices.push_back(ud); out.indices.push_back(uc);
+        }
+    };
+
+    // X-edges
+    for (i32 z = 1; z < sz; ++z) {
+        for (i32 y = 1; y < sy; ++y) {
+            for (i32 x = 0; x < sx; ++x) {
+                const f32 d0 = dAt(x, y, z);
+                const f32 d1 = dAt(x + 1, y, z);
+                if ((d0 > 0.0f) == (d1 > 0.0f)) continue;
+                emitQuad(cIdx(x, y - 1, z - 1), cIdx(x, y, z - 1),
+                         cIdx(x, y, z), cIdx(x, y - 1, z), d0 <= 0.0f);
+            }
+        }
+    }
+    // Y-edges
+    for (i32 z = 1; z < sz; ++z) {
+        for (i32 y = 0; y < sy; ++y) {
+            for (i32 x = 1; x < sx; ++x) {
+                const f32 d0 = dAt(x, y, z);
+                const f32 d1 = dAt(x, y + 1, z);
+                if ((d0 > 0.0f) == (d1 > 0.0f)) continue;
+                emitQuad(cIdx(x - 1, y, z - 1), cIdx(x - 1, y, z),
+                         cIdx(x, y, z), cIdx(x, y, z - 1), d0 <= 0.0f);
+            }
+        }
+    }
+    // Z-edges
+    for (i32 z = 0; z < sz; ++z) {
+        for (i32 y = 1; y < sy; ++y) {
+            for (i32 x = 1; x < sx; ++x) {
+                const f32 d0 = dAt(x, y, z);
+                const f32 d1 = dAt(x, y, z + 1);
+                if ((d0 > 0.0f) == (d1 > 0.0f)) continue;
+                emitQuad(cIdx(x - 1, y - 1, z), cIdx(x, y - 1, z),
+                         cIdx(x, y, z), cIdx(x - 1, y, z), d0 <= 0.0f);
+            }
+        }
+    }
+
+    // 3. Accumulate smooth organic vertex normals
+    for (std::size_t i = 0; i + 2 < out.indices.size(); i += 3) {
+        const u32 i0 = out.indices[i + 0];
+        const u32 i1 = out.indices[i + 1];
+        const u32 i2 = out.indices[i + 2];
+        const glm::vec3 e1 = out.vertices[i1].pos - out.vertices[i0].pos;
+        const glm::vec3 e2 = out.vertices[i2].pos - out.vertices[i0].pos;
+        const glm::vec3 fn = glm::cross(e1, e2);
+        out.vertices[i0].normal += fn;
+        out.vertices[i1].normal += fn;
+        out.vertices[i2].normal += fn;
+    }
+    for (auto& v : out.vertices) {
+        const f32 len = glm::length(v.normal);
+        v.normal = (len > 1e-6f) ? (v.normal / len) : glm::vec3{0.0f, 1.0f, 0.0f};
+    }
+
+    return out;
 }
 
 BuildPieceMeshData buildPieceVolumeMesh(const BuildVoxelVolume& vol) {

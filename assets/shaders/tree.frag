@@ -8,6 +8,9 @@ in float v_SkyLight;
 in vec2 v_Uv;
 in float v_Shade;
 in float v_Layer;
+flat in vec4 v_Chop;
+flat in vec4 v_Chop2;
+flat in vec3 v_TrunkXZR;
 
 uniform vec3 u_CameraPos;
 uniform vec3 u_SkyColor;
@@ -152,10 +155,20 @@ void main() {
     float edgeDist = min(min(faceUv.x, 1.0 - faceUv.x), min(faceUv.y, 1.0 - faceUv.y));
     float edgeShade = mix(1.0, 0.90, (1.0 - smoothstep(0.0, 0.10, edgeDist)) * 0.55 * bevelFade);
 
+    bool innerWoodLit = false;
     if (u_IsFoliage == 0) {
-        // Crisp voxel bark matching the 0.125m micro-voxel terrain
+        // Crisp voxel bark matching the 0.125m micro-voxel terrain (no hollow discard carving;
+        // chopped trunks use real 3D closed CSG wedge geometry from MeshSlicer!).
         float grain = fbm2(vec2(voxPos.x * 3.0 + voxPos.z * 3.0, voxPos.y * 2.0));
-        baseColor = v_Color * mix(0.82, 1.12, grain) * mix(0.93, 1.07, voxJitter) * v_Shade * edgeShade;
+        vec3 bark = v_Color * mix(0.84, 1.10, grain) * mix(0.94, 1.06, voxJitter);
+        // Authentic horizontal dark lenticel bands on pale Birch bark
+        if (v_Color.r > 0.72 && v_Color.g > 0.70) {
+            float bandFreq = valueNoise(vec2(voxPos.x * 1.6 + voxPos.z * 1.6, voxPos.y * 7.5));
+            float knot = valueNoise(vec2(voxPos.x * 4.5 + voxPos.z * 4.5, voxPos.y * 12.0));
+            float darkBand = smoothstep(0.66, 0.80, bandFreq) * smoothstep(0.38, 0.68, knot);
+            bark = mix(bark, vec3(0.18, 0.16, 0.15), darkBand * 0.82);
+        }
+        baseColor = bark * v_Shade * edgeShade;
     } else {
         vec4 texel = texture(u_FoliageArray, vec3(v_Uv, v_Layer));
         if (texel.a < 0.45) {
@@ -170,14 +183,22 @@ void main() {
         vec3 biome = sampleBiomeGrassColor(v_WorldPos);
         vec3 pinePalette = biome * vec3(0.74, 0.86, 0.90);
         vec3 matchedGrass = mix(biome, pinePalette, clamp(v_Layer, 0.0, 1.0) * 0.68);
+        // Apply per-instance foliage tint (desaturated natural / Ghibli-Valheim tone)
+        float tintMax = max(v_Color.r, max(v_Color.g, v_Color.b));
+        float tintMin = min(v_Color.r, min(v_Color.g, v_Color.b));
+        float tintSat = (tintMax > 0.001) ? ((tintMax - tintMin) / tintMax) : 0.0;
+        vec3 customLeaf = v_Color * (0.92 + 0.14 * valueNoise(v_WorldPos.xz * 0.22 + vec2(v_WorldPos.y * 0.3)));
+        matchedGrass = mix(matchedGrass, customLeaf, smoothstep(0.08, 0.34, tintSat) * 0.90);
         vec3 deepLeaf = matchedGrass * vec3(0.58, 0.66, 0.78);
         vec3 brightLeaf = matchedGrass * vec3(1.14, 1.12, 0.94);
         vec3 tintCol = mix(deepLeaf, brightLeaf, smoothstep(0.38, 0.92, texShade));
-        baseColor = mix(tintCol, texel.rgb, smoothstep(0.18, 0.55, texSat)) * v_Shade;
+        baseColor = mix(tintCol, texel.rgb, smoothstep(0.18, 0.55, texSat) * (1.0 - smoothstep(0.12, 0.38, tintSat))) * v_Shade;
     }
 
     vec3 combinedLight = max(vec3(0.025), skyLightTerm + blockLightTerm);
-    vec3 lit = baseColor * combinedLight;
+    vec3 lit = innerWoodLit
+        ? (baseColor * max(vec3(0.35), vec3(u_SunIntensity * 0.92, u_SunIntensity * 0.86, u_SunIntensity * 0.74)))
+        : (baseColor * combinedLight);
 
     // Warm sunlit leaf translucency (backlit golden-emerald glow through outer foliage tips)
     if (u_IsFoliage == 1) {

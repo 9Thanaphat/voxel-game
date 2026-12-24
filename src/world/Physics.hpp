@@ -2,6 +2,7 @@
 
 #include "core/Types.hpp"
 
+#include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 
 #include <functional>
@@ -49,8 +50,23 @@ struct PhysicsParams {
     f32 waterMaxFallSpeed = 3.5f;
 };
 
+struct WadingWaterInfo {
+    f32 surfaceY = -1e9f;
+    f32 depth = 0.0f;
+    glm::vec2 flowVelXZ{0.0f};
+};
+
+struct CarveSupportInfo {
+    f32 floorY = 0.0f;
+    f32 ceilingY = 1e9f;
+    bool hasCeiling = false;
+    bool insideCarvedColumn = false;
+};
+
 using WorldBlockQuery = std::function<BlockId(i32, i32, i32)>;
 using HeightmapQuery = std::function<std::optional<f32>(f32, f32)>;
+using WaterFlowQuery = std::function<WadingWaterInfo(f32, f32)>;
+using CarveSupportQuery = std::function<std::optional<CarveSupportInfo>(f32, f32, f32, f32)>;
 
 /// Returns true if the player's AABB overlaps the unit block [bx, bx+1] x [by, by+1] x [bz, bz+1].
 [[nodiscard]] bool aabbIntersectsBlock(
@@ -76,6 +92,8 @@ void stepPlayerPhysicsHeightmap(
     f32 dt,
     const HeightmapQuery& queryHeight,
     f32 waterLevelY,
-    const PhysicsParams& params = {});
+    const PhysicsParams& params = {},
+    const WaterFlowQuery& queryWater = nullptr,
+    const CarveSupportQuery& queryCarveSupport = nullptr);
 
 } // namespace voxel

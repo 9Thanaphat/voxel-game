@@ -61,12 +61,22 @@ TerrainMeshData buildHeightmapMesh(
                 -(hU - hD) * 0.5f,
             });
 
+            // Canonical shared-edge stitching: positive chunk borders snap to the neighbor's
+            // lx=0 / lz=0 sample whenever loaded, guaranteeing zero vertical step across chunks!
+            f32 vy = s.height;
+            if (sampleNeighborHeight && (lx == kChunkSize || lz == kChunkSize)) {
+                if (const auto nbH = sampleNeighborHeight(lx, lz); nbH.has_value()) {
+                    vy = *nbH;
+                }
+            }
+
             mesh.vertices.push_back(TerrainVertex{
-                glm::vec3{static_cast<f32>(lx), s.height, static_cast<f32>(lz)},
+                glm::vec3{static_cast<f32>(lx), vy, static_cast<f32>(lz)},
                 normal,
                 s.paintDirt,
-                std::max(0.0f, waterLevelY - s.height),
-                glm::vec2{0.0f},
+                std::max(0.0f, waterLevelY - vy),
+                glm::vec2{vy, s.moisture},
+                glm::vec2{s.temperature, s.moisture},
             });
         }
     }
@@ -129,7 +139,7 @@ TerrainMeshData buildHeightmapMesh(
                 const f32 d = std::max(s.waterDepth, seaDepth);
                 depthGrid[idx] = d;
 
-                const bool wetDyn = (s.waterDepth > 0.015f);
+                const bool wetDyn = (s.waterDepth > 0.008f);
                 const bool wetSea = s.isOceanSource && (s.height < waterLevelY);
                 if (wetDyn || wetSea) {
                     const f32 dynY = wetDyn ? (s.height + s.waterDepth) : -1e9f;
@@ -145,19 +155,19 @@ TerrainMeshData buildHeightmapMesh(
         }
 
         if (anyWet) {
-            // Light 2-pass visual smoothing over wet dynamic-water heights (keeps ocean flat)
-            // so narrow mountain streams form a silky-smooth ribbon instead of stair-steps.
+            // Light 2-pass visual smoothing over interior wet dynamic-water heights (keeps ocean flat
+            // AND pins chunk borders lx==0/16, lz==0/16 to rawSurf so adjacent chunks are 100% watertight!).
             std::array<f32, kTerrainSampleCount> smoothSurf = rawSurf;
             for (int pass = 0; pass < 2; ++pass) {
                 const std::array<f32, kTerrainSampleCount> prev = smoothSurf;
-                for (i32 lz = 0; lz < kN; ++lz) {
-                    for (i32 lx = 0; lx < kN; ++lx) {
+                for (i32 lz = 1; lz < kN - 1; ++lz) {
+                    for (i32 lx = 1; lx < kN - 1; ++lx) {
                         const auto idx = static_cast<std::size_t>(HeightmapChunk::index(lx, lz));
                         if (!isWet[idx]) {
                             continue;
                         }
                         const TerrainVertexSample& s = chunk.at(lx, lz);
-                        if (s.waterDepth <= 0.015f && s.isOceanSource && s.height < waterLevelY) {
+                        if (s.waterDepth <= 0.008f && s.isOceanSource && s.height < waterLevelY) {
                             // Pure flat sea-level ocean
                             smoothSurf[idx] = waterLevelY;
                             continue;
@@ -170,9 +180,6 @@ TerrainMeshData buildHeightmapMesh(
                         for (const auto& [ox, oz] : kNbr) {
                             const i32 nx = lx + ox;
                             const i32 nz = lz + oz;
-                            if (nx < 0 || nx >= kN || nz < 0 || nz >= kN) {
-                                continue;
-                            }
                             const auto nIdx = static_cast<std::size_t>(HeightmapChunk::index(nx, nz));
                             if (isWet[nIdx]) {
                                 sum += prev[nIdx];
@@ -185,10 +192,10 @@ TerrainMeshData buildHeightmapMesh(
             }
 
             // Compute a single canonical Y for every dry shoreline vertex (no per-quad cracks!)
-            // by averaging its adjacent wet water surface heights and tucking softly into banks.
+            // Keep chunk borders pinned to terrain height so neighboring chunks match bit-for-bit.
             std::array<f32, kTerrainSampleCount> finalSurf = smoothSurf;
-            for (i32 lz = 0; lz < kN; ++lz) {
-                for (i32 lx = 0; lx < kN; ++lx) {
+            for (i32 lz = 1; lz < kN - 1; ++lz) {
+                for (i32 lx = 1; lx < kN - 1; ++lx) {
                     const auto idx = static_cast<std::size_t>(HeightmapChunk::index(lx, lz));
                     if (isWet[idx]) {
                         continue;
@@ -200,12 +207,7 @@ TerrainMeshData buildHeightmapMesh(
                             if (ox == 0 && oz == 0) {
                                 continue;
                             }
-                            const i32 nx = lx + ox;
-                            const i32 nz = lz + oz;
-                            if (nx < 0 || nx >= kN || nz < 0 || nz >= kN) {
-                                continue;
-                            }
-                            const auto nIdx = static_cast<std::size_t>(HeightmapChunk::index(nx, nz));
+                            const auto nIdx = static_cast<std::size_t>(HeightmapChunk::index(lx + ox, lz + oz));
                             if (isWet[nIdx]) {
                                 sum += smoothSurf[nIdx];
                                 cnt += 1.0f;
@@ -214,8 +216,8 @@ TerrainMeshData buildHeightmapMesh(
                     }
                     if (cnt > 0.0f) {
                         const f32 bankTarget = sum / cnt;
-                        // Keep shoreline slightly below or flush with the terrain bank so edges blend smoothly
-                        finalSurf[idx] = std::min(bankTarget, chunk.at(lx, lz).height + 0.02f);
+                        // Keep shoreline slightly above raw terrain so thin sheets stay connected across bumps
+                        finalSurf[idx] = std::min(bankTarget, chunk.at(lx, lz).height + 0.05f);
                     }
                 }
             }
@@ -248,9 +250,10 @@ TerrainMeshData buildHeightmapMesh(
                 mesh.waterVertices.push_back(TerrainVertex{
                     glm::vec3{static_cast<f32>(lx), finalSurf[idx], static_cast<f32>(lz)},
                     n,
-                    0.0f,
+                    s.isOceanSource ? 1.0f : 0.0f, // v_PaintDirt carries ocean(1) vs freshwater(0) mask
                     depthGrid[idx],
                     s.flowVel,
+                    glm::vec2{s.temperature, s.moisture},
                 });
                 remap[idx] = outIdx;
                 return outIdx;
@@ -263,7 +266,7 @@ TerrainMeshData buildHeightmapMesh(
                     const f32 d11 = depthGrid[static_cast<std::size_t>(HeightmapChunk::index(x + 1, z + 1))];
                     const f32 d10 = depthGrid[static_cast<std::size_t>(HeightmapChunk::index(x + 1, z    ))];
 
-                    if (std::max({d00, d01, d11, d10}) <= 0.015f) {
+                    if (std::max({d00, d01, d11, d10}) <= 0.008f) {
                         continue;
                     }
 
@@ -306,32 +309,56 @@ TerrainMeshData buildHeightmapMesh(
         for (i32 z = 0; z < kChunkSize; ++z) {
             for (i32 x = 0; x < kChunkSize; ++x) {
                 const auto& s = chunk.at(x, z);
-                if (s.biome != BiomeId::Plains && s.biome != BiomeId::Forest && s.biome != BiomeId::Taiga) continue;
-                if (s.height < waterLevelY + 0.4f || s.waterDepth > 0.04f || s.paintDirt > 0.25f) continue;
+                if (s.biome == BiomeId::Ocean || s.biome == BiomeId::Beach || s.biome == BiomeId::Desert) {
+                    continue;
+                }
+                if (s.height < waterLevelY + 0.35f || s.waterDepth > 0.04f || s.paintDirt > 0.28f) continue;
                 const f32 slope = std::max(std::abs(chunk.at(x + 1, z).height - s.height),
                     std::abs(chunk.at(x, z + 1).height - s.height));
-                if (slope > 0.85f) continue;
-                u32 h = static_cast<u32>(origin.x * kChunkSize + x) * 0x9e3779b9U ^
-                    static_cast<u32>(origin.z * kChunkSize + z) * 0x85ebca6bU;
-                h ^= h >> 16U; h *= 0x7feb352dU; h ^= h >> 15U; h *= 0x846ca68bU; h ^= h >> 16U;
-                const f32 px = static_cast<f32>(x) + 0.15f + 0.70f * static_cast<f32>((h >> 3U) & 255U) / 255.0f;
-                const f32 pz = static_cast<f32>(z) + 0.15f + 0.70f * static_cast<f32>((h >> 11U) & 255U) / 255.0f;
-                const f32 py = chunk.sampleLocalTriangleHeight(px, pz, spacing) - 0.025f;
-                for (u32 blade = 0; blade < 3U; ++blade) {
-                    const f32 angle = static_cast<f32>(blade) * 1.0472f + static_cast<f32>(h & 255U) * 0.02464f;
-                    const glm::vec3 side{std::cos(angle) * 0.045f, 0.0f, std::sin(angle) * 0.045f};
+                if (slope > 1.15f) continue;
+
+                // Grass density & height vary cleanly by biome!
+                u32 tuftsPerCell = 3U;
+                f32 heightMul = 1.0f;
+                if (s.biome == BiomeId::SnowyTundra) {
+                    tuftsPerCell = 1U;
+                    heightMul = 0.65f;
+                } else if (s.biome == BiomeId::Alpine) {
+                    tuftsPerCell = 2U;
+                    heightMul = 0.72f;
+                } else if (s.biome == BiomeId::Savanna) {
+                    tuftsPerCell = 2U;
+                    heightMul = 1.25f;
+                }
+                const glm::vec2 cellClimate{s.temperature, s.moisture};
+                for (u32 tuft = 0; tuft < tuftsPerCell; ++tuft) {
+                    u32 h = (static_cast<u32>(origin.x * kChunkSize + x) * 0x9e3779b9U) ^
+                            (static_cast<u32>(origin.z * kChunkSize + z) * 0x85ebca6bU) ^
+                            (tuft * 0xc2b2ae35U);
+                    h ^= h >> 16U; h *= 0x7feb352dU; h ^= h >> 15U; h *= 0x846ca68bU; h ^= h >> 16U;
+
+                    const f32 px = static_cast<f32>(x) + 0.08f + 0.84f * static_cast<f32>((h >> 3U) & 255U) / 255.0f;
+                    const f32 pz = static_cast<f32>(z) + 0.08f + 0.84f * static_cast<f32>((h >> 11U) & 255U) / 255.0f;
+                    const f32 py = chunk.sampleLocalTriangleHeight(px, pz, spacing) - 0.03f;
+                    const f32 heightVar = (0.24f + 0.20f * static_cast<f32>((h >> 19U) & 255U) / 255.0f) * heightMul;
                     const glm::vec3 base{px, py, pz};
-                    const glm::vec3 tip = base + glm::vec3{side.z * 1.8f, 0.22f + 0.055f * static_cast<f32>(blade), -side.x * 1.8f};
                     const glm::vec3 normal{0.0f, 1.0f, 0.0f};
-                    const u32 first = static_cast<u32>(mesh.vertices.size());
-                    mesh.vertices.push_back({base - side, normal, 0.0f, -1.0f, {0.0f, 0.0f}});
-                    mesh.vertices.push_back({base + side, normal, 0.0f, -1.0f, {0.0f, 0.0f}});
-                    mesh.vertices.push_back({tip, normal, 0.0f, -1.0f, {0.0f, 0.0f}});
-                    for (const u32 idx : {first, first + 1U, first + 2U, first + 2U, first + 1U, first}) mesh.indices.push_back(idx);
+                    for (u32 blade = 0; blade < 2U; ++blade) {
+                        const f32 angle = static_cast<f32>(blade) * 1.5708f + static_cast<f32>(h & 255U) * 0.02464f;
+                        const glm::vec3 side{std::cos(angle) * 0.068f, 0.0f, std::sin(angle) * 0.068f};
+                        const f32 bHeight = heightVar + static_cast<f32>(blade) * 0.055f;
+                        const glm::vec3 tip = base + glm::vec3{side.z * 1.5f, bHeight, -side.x * 1.5f};
+                        const u32 first = static_cast<u32>(mesh.vertices.size());
+                        mesh.vertices.push_back({base - side, normal, 0.0f, -1.0f, {0.0f, 0.0f}, cellClimate});
+                        mesh.vertices.push_back({base + side, normal, 0.0f, -1.0f, {0.0f, 0.0f}, cellClimate});
+                        mesh.vertices.push_back({tip, normal, 0.0f, -1.0f, {0.0f, 0.0f}, cellClimate});
+                        for (const u32 idx : {first, first + 1U, first + 2U, first + 2U, first + 1U, first}) mesh.indices.push_back(idx);
+                    }
                 }
             }
         }
     }
+
     return mesh;
 }
 

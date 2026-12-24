@@ -72,7 +72,7 @@ const UiTextRun& UiFontAtlas::shape(std::string_view text) const {
 }
 
 f32 UiFontAtlas::textWidth(std::string_view text, f32 scale) const {
-    return shape(text).advance * scale * (8.0f / static_cast<f32>(kUiFontRasterHeight));
+    return shape(text).advance * scale * (kUiFontLogicalSize / static_cast<f32>(kUiFontRasterHeight));
 }
 
 UiFontAtlas loadUiFont(const std::filesystem::path& path) {

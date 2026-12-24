@@ -475,31 +475,587 @@ TreeGrowthStage treeGrowthStage(f32 growth) noexcept {
     return TreeGrowthStage::Elder;
 }
 
+const char* treeSpeciesName(TreeSpecies species) noexcept {
+    switch (species) {
+        case TreeSpecies::Oak:      return "Oak";
+        case TreeSpecies::Pine:     return "Pine";
+        case TreeSpecies::Birch:    return "Birch";
+        case TreeSpecies::Maple:    return "Maple";
+        case TreeSpecies::Sakura:   return "Sakura";
+        case TreeSpecies::Acacia:   return "Acacia";
+        case TreeSpecies::Willow:   return "Willow";
+        case TreeSpecies::Redwood:  return "Redwood";
+        case TreeSpecies::Cypress:  return "Cypress";
+        case TreeSpecies::Deadwood: return "Deadwood";
+    }
+    return "Oak";
+}
+
+TreePalette treePaletteFor(TreeSpecies species, u32 treeSeed) noexcept {
+    const f32 v = hashToUnitFloat(splitMix64(static_cast<u64>(treeSeed) ^ 0xA5A5A5A5ULL));
+    TreePalette p{};
+    switch (species) {
+        case TreeSpecies::Oak:
+            p.barkColor = {0.38f, 0.27f, 0.17f};
+            p.foliageLayer = 0.0f;
+            if (v < 0.14f) {
+                p.foliageTint = {0.76f, 0.64f, 0.28f}; // Soft Autumn Golden Oak
+            } else {
+                p.foliageTint = {0.92f, 0.96f, 0.84f}; // Classic biome-matched Oak
+            }
+            break;
+        case TreeSpecies::Pine:
+            p.barkColor = {0.31f, 0.22f, 0.15f};
+            p.foliageLayer = 1.0f;
+            p.foliageTint = {0.76f, 0.88f, 0.82f};
+            break;
+        case TreeSpecies::Birch:
+            p.barkColor = {0.80f, 0.78f, 0.73f}; // Pale Birch bark (dark lenticel bands in tree.frag)
+            p.foliageLayer = 0.0f;
+            p.foliageTint = (v < 0.48f)
+                ? glm::vec3{0.82f, 0.70f, 0.28f}  // Soft Golden Autumn Birch
+                : glm::vec3{0.50f, 0.72f, 0.34f}; // Soft Spring Birch
+            break;
+        case TreeSpecies::Maple:
+            p.barkColor = {0.34f, 0.25f, 0.19f};
+            p.foliageLayer = 0.0f;
+            if (v < 0.42f) {
+                p.foliageTint = {0.74f, 0.30f, 0.20f}; // Natural Russet Crimson Maple
+            } else if (v < 0.78f) {
+                p.foliageTint = {0.82f, 0.48f, 0.22f}; // Warm Burnt Orange Maple
+            } else {
+                p.foliageTint = {0.82f, 0.64f, 0.26f}; // Muted Amber Gold Maple
+            }
+            break;
+        case TreeSpecies::Sakura:
+            p.barkColor = {0.30f, 0.22f, 0.21f};
+            p.foliageLayer = 0.0f;
+            p.foliageTint = (v < 0.55f)
+                ? glm::vec3{0.88f, 0.66f, 0.72f}  // Soft Pastel Sakura Blossom
+                : glm::vec3{0.84f, 0.56f, 0.66f}; // Muted Rose Sakura
+            break;
+        case TreeSpecies::Acacia:
+            p.barkColor = {0.42f, 0.36f, 0.29f};
+            p.foliageLayer = 0.0f;
+            p.foliageTint = (v < 0.32f)
+                ? glm::vec3{0.62f, 0.58f, 0.30f}  // Dry Savannah Sage-Gold
+                : glm::vec3{0.50f, 0.56f, 0.30f}; // Warm Olive Acacia
+            break;
+        case TreeSpecies::Willow:
+            p.barkColor = {0.35f, 0.31f, 0.24f};
+            p.foliageLayer = 0.0f;
+            p.foliageTint = {0.36f, 0.60f, 0.42f}; // Muted Jade Weeping Willow
+            break;
+        case TreeSpecies::Redwood:
+            p.barkColor = {0.42f, 0.22f, 0.15f}; // Warm Cinnamon Redwood Bark
+            p.foliageLayer = 1.0f;
+            p.foliageTint = {0.18f, 0.38f, 0.24f}; // Deep Forest Evergreen
+            break;
+        case TreeSpecies::Cypress:
+            p.barkColor = {0.33f, 0.27f, 0.21f};
+            p.foliageLayer = 1.0f;
+            p.foliageTint = {0.17f, 0.33f, 0.23f}; // Dark Natural Cypress
+            break;
+        case TreeSpecies::Deadwood:
+            p.barkColor = {0.44f, 0.40f, 0.36f}; // Sun-bleached Weathered Grey
+            p.foliageLayer = 0.0f;
+            p.foliageTint = {0.58f, 0.54f, 0.48f};
+            break;
+    }
+    return p;
+}
+
+namespace {
+
+enum class CrownShape : u8 {
+    Sphere = 0,
+    TallOval = 1,
+    BroadRound = 2,
+    AsymmetricCloud = 3,
+    FlatUmbrella = 4,
+    WeepingDome = 5,
+};
+
+struct ColonizationParams {
+    CrownShape shape = CrownShape::Sphere;
+    i32 attractorCount = 68;
+    f32 crownHeight = 3.8f;      // Vertical center of crown relative to ground (at growth=1, scale=1)
+    f32 crownRadiusXZ = 2.4f;
+    f32 crownRadiusY = 1.8f;
+    f32 leanX = 0.0f;
+    f32 trunkStartY = 2.3f;      // Height before branching begins
+    f32 stepLen = 0.52f;
+    f32 influenceDist = 2.8f;
+    f32 killDist = 0.72f;
+    f32 gnarl = 0.22f;           // Organic directional wobble per growth step
+    f32 tropismY = 0.14f;        // + upward sunlight pull, - gravity droop
+    f32 tipRadius = 0.055f;
+    f32 pipeExponent = 2.2f;     // Da Vinci's Rule exponent
+    f32 leafRadiusMin = 0.85f;
+    f32 leafRadiusMax = 1.32f;
+    bool leavesEnabled = true;
+    bool weepingCurtain = false;
+};
+
+struct ColonizationNode {
+    glm::vec3 pos{0.0f};
+    i32 parent = -1;
+    i32 childCount = 0;
+    f32 radius = 0.05f;
+    u8 depth = 0;
+    glm::vec3 growDir{0.0f};
+    i32 pullCount = 0;
+};
+
+/// Space Colonization Algorithm (Runions et al., 2007) + Da Vinci Pipe Model.
+/// Produces genuinely organic, asymmetric, non-repetitive tree silhouettes!
+[[nodiscard]] TreeSkeleton buildSpaceColonizationTree(
+    const ColonizationParams& p,
+    u32 treeSeed,
+    f32 growth,
+    f32 scale) {
+    TreeSkeleton skel{};
+    u64 rng = splitMix64(static_cast<u64>(treeSeed) ^ 0x9E3779B97F4A7C15ULL);
+    auto rand01 = [&rng]() noexcept -> f32 {
+        rng = splitMix64(rng);
+        return hashToUnitFloat(rng);
+    };
+    auto randSigned = [&]() noexcept -> f32 {
+        return rand01() * 2.0f - 1.0f;
+    };
+
+    const f32 s = scale * (0.42f + 0.58f * growth);
+    const f32 leanDir = (treeSeed & 1U) ? 1.0f : -1.0f;
+    const glm::vec3 crownCenter{leanDir * p.leanX * s, p.crownHeight * s, 0.0f};
+
+    // 1. Sample attractor points inside the desired biological crown envelope
+    std::vector<glm::vec3> attractors;
+    attractors.reserve(static_cast<std::size_t>(p.attractorCount));
+    for (i32 i = 0; i < p.attractorCount * 3 && static_cast<i32>(attractors.size()) < p.attractorCount; ++i) {
+        const f32 ux = randSigned();
+        const f32 uy = randSigned();
+        const f32 uz = randSigned();
+        f32 d2 = ux * ux + uy * uy + uz * uz;
+        if (d2 > 1.0f) {
+            continue;
+        }
+        glm::vec3 local{ux * p.crownRadiusXZ * s, uy * p.crownRadiusY * s, uz * p.crownRadiusXZ * s};
+        if (p.shape == CrownShape::FlatUmbrella) {
+            local.y = std::abs(local.y) * 0.45f;
+        } else if (p.shape == CrownShape::AsymmetricCloud) {
+            local.x += (uy > 0.0f ? 0.35f : -0.25f) * leanDir * s;
+            local.y *= 0.72f;
+        } else if (p.shape == CrownShape::WeepingDome) {
+            if (uy < -0.25f && (ux * ux + uz * uz) < 0.25f) {
+                continue; // Hollow underside under the weeping dome
+            }
+        }
+        attractors.push_back(crownCenter + local);
+    }
+
+    // 2. Grow organic curved trunk from (0,0,0) up to `trunkStartY`
+    std::vector<ColonizationNode> nodes;
+    nodes.reserve(256U);
+    nodes.push_back(ColonizationNode{{0.0f, 0.0f, 0.0f}, -1, 0, p.tipRadius * s, 0, glm::vec3{0.0f}, 0});
+
+    const f32 step = std::max(0.22f, p.stepLen * s);
+    const i32 trunkSteps = std::max(2, static_cast<i32>(std::ceil((p.trunkStartY * s) / step)));
+    i32 curParent = 0;
+    for (i32 i = 1; i <= trunkSteps; ++i) {
+        const f32 t = static_cast<f32>(i) / static_cast<f32>(trunkSteps);
+        const glm::vec3 prev = nodes[static_cast<std::size_t>(curParent)].pos;
+        const glm::vec3 wobble{
+            randSigned() * p.gnarl * 0.45f + leanDir * p.leanX * 0.32f * t,
+            1.0f,
+            randSigned() * p.gnarl * 0.45f,
+        };
+        const glm::vec3 nextPos = prev + glm::normalize(wobble) * step;
+        nodes[static_cast<std::size_t>(curParent)].childCount++;
+        const i32 idx = static_cast<i32>(nodes.size());
+        nodes.push_back(ColonizationNode{nextPos, curParent, 0, p.tipRadius * s, 0, glm::vec3{0.0f}, 0});
+        curParent = idx;
+    }
+
+    // 3. Space Colonization iterative growth toward nearest active light attractors
+    const f32 infDist = p.influenceDist * s;
+    const f32 infDistSq = infDist * infDist;
+    const f32 killDistSq = (p.killDist * s) * (p.killDist * s);
+    constexpr i32 kMaxIters = 26;
+    constexpr std::size_t kMaxNodes = 220U;
+
+    for (i32 iter = 0; iter < kMaxIters && !attractors.empty() && nodes.size() < kMaxNodes; ++iter) {
+        for (auto& n : nodes) {
+            n.growDir = glm::vec3{0.0f};
+            n.pullCount = 0;
+        }
+        for (const glm::vec3& att : attractors) {
+            f32 bestD2 = infDistSq;
+            i32 bestIdx = -1;
+            for (std::size_t ni = 0; ni < nodes.size(); ++ni) {
+                const glm::vec3 diff = att - nodes[ni].pos;
+                const f32 d2 = glm::dot(diff, diff);
+                if (d2 < bestD2) {
+                    bestD2 = d2;
+                    bestIdx = static_cast<i32>(ni);
+                }
+            }
+            if (bestIdx >= 0) {
+                auto& bn = nodes[static_cast<std::size_t>(bestIdx)];
+                const glm::vec3 dir = att - bn.pos;
+                const f32 len = glm::length(dir);
+                if (len > 1e-4f) {
+                    bn.growDir += dir / len;
+                    bn.pullCount += 1;
+                }
+            }
+        }
+
+        const std::size_t prevCount = nodes.size();
+        bool added = false;
+        for (std::size_t ni = 0; ni < prevCount && nodes.size() < kMaxNodes; ++ni) {
+            if (nodes[ni].pullCount <= 0) {
+                continue;
+            }
+            glm::vec3 dir = nodes[ni].growDir / static_cast<f32>(nodes[ni].pullCount);
+            dir += glm::vec3{randSigned() * p.gnarl, p.tropismY + randSigned() * p.gnarl * 0.5f, randSigned() * p.gnarl};
+            const f32 dLen = glm::length(dir);
+            if (dLen < 1e-4f) {
+                continue;
+            }
+            dir /= dLen;
+            const glm::vec3 newPos = nodes[ni].pos + dir * step;
+            nodes[ni].childCount += 1;
+            const u8 newDepth = (nodes[ni].childCount >= 2 || nodes[ni].depth >= 1U)
+                ? static_cast<u8>(std::min(2, static_cast<i32>(nodes[ni].depth) + 1))
+                : nodes[ni].depth;
+            nodes.push_back(ColonizationNode{newPos, static_cast<i32>(ni), 0, p.tipRadius * s, newDepth, glm::vec3{0.0f}, 0});
+            added = true;
+        }
+        if (!added) {
+            break;
+        }
+
+        // Prune satisfied attractors close to any branch node
+        attractors.erase(
+            std::remove_if(attractors.begin(), attractors.end(), [&](const glm::vec3& att) {
+                for (std::size_t ni = prevCount; ni < nodes.size(); ++ni) {
+                    const glm::vec3 diff = att - nodes[ni].pos;
+                    if (glm::dot(diff, diff) < killDistSq) {
+                        return true;
+                    }
+                }
+                return false;
+            }),
+            attractors.end());
+    }
+
+    // 4. Da Vinci's Pipe Model: propagate radii backward from tips -> root (r_p^exp = sum r_c^exp)
+    std::vector<f32> pipeSum(nodes.size(), 0.0f);
+    for (std::size_t i = nodes.size(); i-- > 0;) {
+        const f32 baseTip = std::pow(p.tipRadius * s, p.pipeExponent);
+        const f32 selfArea = (nodes[i].childCount == 0) ? baseTip : pipeSum[i];
+        nodes[i].radius = std::pow(std::max(selfArea, baseTip), 1.0f / p.pipeExponent);
+        if (nodes[i].parent >= 0) {
+            pipeSum[static_cast<std::size_t>(nodes[i].parent)] += selfArea;
+        }
+    }
+
+    // Emit subtle buttress root flares at base for grounded natural silhouettes
+    const f32 baseR = std::max(nodes[0].radius, 0.16f * s);
+    for (i32 r = 0; r < 3; ++r) {
+        const f32 ra = static_cast<f32>(r) * (kTwoPi / 3.0f) + rand01() * 0.9f;
+        const glm::vec3 rootTip{std::cos(ra) * baseR * 1.65f, -0.04f * s, std::sin(ra) * baseR * 1.65f};
+        const glm::vec3 rootTop{std::cos(ra) * baseR * 0.25f, 0.55f * s, std::sin(ra) * baseR * 0.25f};
+        skel.branches.push_back(TreeBranchSegment{rootTip, rootTop, baseR * 0.52f, baseR * 0.34f, 0, static_cast<u8>(r)});
+    }
+
+    glm::vec3 bMin{-1.5f * s, 0.0f, -1.5f * s};
+    glm::vec3 bMax{ 1.5f * s, 2.5f * s, 1.5f * s};
+    for (std::size_t i = 1; i < nodes.size(); ++i) {
+        const ColonizationNode& child = nodes[i];
+        const ColonizationNode& par = nodes[static_cast<std::size_t>(child.parent)];
+        skel.branches.push_back(TreeBranchSegment{
+            par.pos, child.pos, par.radius, child.radius,
+            child.depth, static_cast<u8>((i * 5U + treeSeed) & 15U)
+        });
+        bMin = glm::min(bMin, child.pos);
+        bMax = glm::max(bMax, child.pos);
+
+        // Place varied foliage clusters on outer/terminal branch nodes with natural depth shading
+        if (p.leavesEnabled && (child.childCount == 0 || (child.depth >= 1U && rand01() < 0.32f))) {
+            const f32 distCrown = glm::length(child.pos - crownCenter);
+            const f32 hNorm = std::clamp((child.pos.y - (crownCenter.y - p.crownRadiusY * s)) /
+                                         std::max(2.0f * p.crownRadiusY * s, 0.5f), 0.0f, 1.0f);
+            const f32 shade = std::clamp(0.76f + 0.30f * hNorm + 0.08f * (rand01() - 0.5f), 0.70f, 1.12f);
+            const f32 rBase = p.leafRadiusMin + (p.leafRadiusMax - p.leafRadiusMin) * rand01();
+            const f32 leafR = rBase * s * (child.childCount == 0 ? 1.0f : 0.85f);
+            const glm::vec3 cPos = child.pos + glm::vec3{randSigned() * 0.14f * s, randSigned() * 0.10f * s, randSigned() * 0.14f * s};
+            skel.foliage.push_back(TreeFoliageCluster{
+                cPos, crownCenter, leafR, rand01() * kTwoPi, shade,
+                static_cast<u8>(i & 3U), static_cast<u8>((i * 3U) & 15U)
+            });
+            // Optional drooping hanging veil for Weeping Willow
+            if (p.weepingCurtain && child.childCount == 0 && distCrown > p.crownRadiusXZ * 0.45f * s) {
+                const i32 dropCount = 2 + static_cast<i32>(rand01() * 2.5f);
+                for (i32 d = 1; d <= dropCount; ++d) {
+                    const glm::vec3 dp = cPos + glm::vec3{0.0f, -static_cast<f32>(d) * 0.65f * s, 0.0f};
+                    if (dp.y < 0.45f * s) break;
+                    skel.foliage.push_back(TreeFoliageCluster{
+                        dp, crownCenter, leafR * (0.86f - static_cast<f32>(d) * 0.10f),
+                        rand01() * kTwoPi, shade * (0.94f - static_cast<f32>(d) * 0.06f),
+                        static_cast<u8>(d & 3), static_cast<u8>((i + static_cast<std::size_t>(d)) & 15U)
+                    });
+                }
+            }
+        }
+    }
+
+    skel.trunkColliderRadius = std::max(baseR, 0.18f * s);
+    skel.trunkColliderHeight = std::max(1.8f * s, p.trunkStartY * s);
+    skel.localBoundsMin = bMin - glm::vec3{p.leafRadiusMax * s};
+    skel.localBoundsMax = bMax + glm::vec3{p.leafRadiusMax * s};
+    return skel;
+}
+
+[[nodiscard]] TreeSkeleton buildBirchSkeleton(u32 treeSeed, f32 growth, f32 scale) {
+    ColonizationParams p{};
+    p.shape = CrownShape::TallOval;
+    p.attractorCount = 56;
+    p.crownHeight = 4.6f;
+    p.crownRadiusXZ = 1.75f;
+    p.crownRadiusY = 2.0f;
+    p.trunkStartY = 2.8f;
+    p.stepLen = 0.56f;
+    p.influenceDist = 2.9f;
+    p.killDist = 0.78f;
+    p.gnarl = 0.16f;
+    p.tropismY = 0.28f;
+    p.tipRadius = 0.044f;
+    p.leafRadiusMin = 0.72f;
+    p.leafRadiusMax = 1.08f;
+    return buildSpaceColonizationTree(p, treeSeed, growth, scale);
+}
+
+[[nodiscard]] TreeSkeleton buildMapleSkeleton(u32 treeSeed, f32 growth, f32 scale) {
+    ColonizationParams p{};
+    p.shape = CrownShape::BroadRound;
+    p.attractorCount = 86;
+    p.crownHeight = 3.9f;
+    p.crownRadiusXZ = 2.65f;
+    p.crownRadiusY = 1.95f;
+    p.trunkStartY = 2.0f;
+    p.stepLen = 0.50f;
+    p.influenceDist = 2.75f;
+    p.killDist = 0.70f;
+    p.gnarl = 0.26f;
+    p.tropismY = 0.12f;
+    p.tipRadius = 0.056f;
+    p.leafRadiusMin = 0.90f;
+    p.leafRadiusMax = 1.38f;
+    return buildSpaceColonizationTree(p, treeSeed ^ 0x3C6EF372U, growth, scale);
+}
+
+[[nodiscard]] TreeSkeleton buildSakuraSkeleton(u32 treeSeed, f32 growth, f32 scale) {
+    ColonizationParams p{};
+    p.shape = CrownShape::AsymmetricCloud;
+    p.attractorCount = 80;
+    p.crownHeight = 3.55f;
+    p.crownRadiusXZ = 2.95f;
+    p.crownRadiusY = 1.40f;
+    p.leanX = 0.85f;
+    p.trunkStartY = 2.1f;
+    p.stepLen = 0.48f;
+    p.influenceDist = 3.0f;
+    p.killDist = 0.72f;
+    p.gnarl = 0.34f;
+    p.tropismY = 0.04f;
+    p.tipRadius = 0.050f;
+    p.leafRadiusMin = 0.86f;
+    p.leafRadiusMax = 1.30f;
+    return buildSpaceColonizationTree(p, treeSeed ^ 0x9E3779B9U, growth, scale);
+}
+
+[[nodiscard]] TreeSkeleton buildAcaciaSkeleton(u32 treeSeed, f32 growth, f32 scale) {
+    ColonizationParams p{};
+    p.shape = CrownShape::FlatUmbrella;
+    p.attractorCount = 72;
+    p.crownHeight = 4.4f;
+    p.crownRadiusXZ = 3.25f;
+    p.crownRadiusY = 0.95f;
+    p.leanX = 0.45f;
+    p.trunkStartY = 2.8f;
+    p.stepLen = 0.54f;
+    p.influenceDist = 3.3f;
+    p.killDist = 0.78f;
+    p.gnarl = 0.30f;
+    p.tropismY = 0.02f;
+    p.tipRadius = 0.046f;
+    p.leafRadiusMin = 0.88f;
+    p.leafRadiusMax = 1.34f;
+    return buildSpaceColonizationTree(p, treeSeed ^ 0x517CC1B7U, growth, scale);
+}
+
+[[nodiscard]] TreeSkeleton buildWillowSkeleton(u32 treeSeed, f32 growth, f32 scale) {
+    ColonizationParams p{};
+    p.shape = CrownShape::WeepingDome;
+    p.attractorCount = 76;
+    p.crownHeight = 4.1f;
+    p.crownRadiusXZ = 2.75f;
+    p.crownRadiusY = 1.55f;
+    p.leanX = 0.35f;
+    p.trunkStartY = 2.5f;
+    p.stepLen = 0.50f;
+    p.influenceDist = 3.0f;
+    p.killDist = 0.74f;
+    p.gnarl = 0.28f;
+    p.tropismY = -0.18f;
+    p.tipRadius = 0.052f;
+    p.leafRadiusMin = 0.82f;
+    p.leafRadiusMax = 1.24f;
+    p.weepingCurtain = true;
+    return buildSpaceColonizationTree(p, treeSeed ^ 0xD1B54A32U, growth, scale);
+}
+
+[[nodiscard]] TreeSkeleton buildRedwoodSkeleton(u32 treeSeed, f32 growth, f32 scale) {
+    TreeSkeleton skel = buildPineSkeleton(treeSeed ^ 0x6A09E667U, growth, scale * 1.48f);
+    for (auto& b : skel.branches) {
+        if (b.depth == 0U) {
+            b.radiusStart *= 1.34f;
+            b.radiusEnd *= 1.26f;
+        }
+    }
+    skel.trunkColliderRadius *= 1.32f;
+    return skel;
+}
+
+[[nodiscard]] TreeSkeleton buildCypressSkeleton(u32 treeSeed, f32 growth, f32 scale) {
+    TreeSkeleton skel = buildPineSkeleton(treeSeed ^ 0xBB67AE85U, growth, scale * 1.16f);
+    u64 rng = splitMix64(static_cast<u64>(treeSeed) ^ 0x12345678ULL);
+    for (auto& b : skel.branches) {
+        if (b.depth >= 1U) {
+            rng = splitMix64(rng);
+            const f32 j = 0.36f + hashToUnitFloat(rng) * 0.16f;
+            b.end.x *= j;
+            b.end.z *= j;
+        }
+    }
+    for (auto& f : skel.foliage) {
+        f.center.x *= 0.44f;
+        f.center.z *= 0.44f;
+        f.radius *= 0.72f;
+    }
+    skel.trunkColliderRadius *= 0.80f;
+    return skel;
+}
+
+[[nodiscard]] TreeSkeleton buildDeadwoodSkeleton(u32 treeSeed, f32 growth, f32 scale) {
+    ColonizationParams p{};
+    p.shape = CrownShape::AsymmetricCloud;
+    p.attractorCount = 46;
+    p.crownHeight = 3.5f;
+    p.crownRadiusXZ = 2.15f;
+    p.crownRadiusY = 1.65f;
+    p.leanX = 0.55f;
+    p.trunkStartY = 1.8f;
+    p.stepLen = 0.52f;
+    p.influenceDist = 2.9f;
+    p.killDist = 0.76f;
+    p.gnarl = 0.42f;
+    p.tropismY = 0.08f;
+    p.tipRadius = 0.048f;
+    p.leavesEnabled = false;
+    return buildSpaceColonizationTree(p, treeSeed ^ 0x7F4A7C15U, growth, scale);
+}
+
+} // namespace
+
 TreeSkeleton buildDynamicTreeSkeleton(
     TreeSpecies species,
     u32 treeSeed,
     f32 growth,
     f32 overallScale) {
     const f32 g = clampTreeGrowth(growth);
-    const f32 scale = std::max(0.2f, overallScale);
-    if (species == TreeSpecies::Pine) {
-        return buildPineSkeleton(treeSeed, g, scale);
+    const f32 scale = std::max(0.2f, overallScale) * 1.45f; // Grand majestic tree scale across all species
+    switch (species) {
+        case TreeSpecies::Oak:      return buildOakSkeleton(treeSeed, g, scale);
+        case TreeSpecies::Pine:     return buildPineSkeleton(treeSeed, g, scale);
+        case TreeSpecies::Birch:    return buildBirchSkeleton(treeSeed, g, scale);
+        case TreeSpecies::Maple:    return buildMapleSkeleton(treeSeed, g, scale);
+        case TreeSpecies::Sakura:   return buildSakuraSkeleton(treeSeed, g, scale);
+        case TreeSpecies::Acacia:   return buildAcaciaSkeleton(treeSeed, g, scale);
+        case TreeSpecies::Willow:   return buildWillowSkeleton(treeSeed, g, scale);
+        case TreeSpecies::Redwood:  return buildRedwoodSkeleton(treeSeed, g, scale);
+        case TreeSpecies::Cypress:  return buildCypressSkeleton(treeSeed, g, scale);
+        case TreeSpecies::Deadwood: return buildDeadwoodSkeleton(treeSeed, g, scale);
     }
     return buildOakSkeleton(treeSeed, g, scale);
 }
 
 i32 treeMaxHpForGrowth(TreeSpecies species, f32 growth) noexcept {
     const f32 g = clampTreeGrowth(growth);
-    const f32 base = (species == TreeSpecies::Pine) ? 5.0f : 4.0f;
-    return std::max(1, static_cast<i32>(std::lround(1.0f + base * g)));
+    f32 base = 4.0f;
+    switch (species) {
+        case TreeSpecies::Redwood:  base = 8.0f; break;
+        case TreeSpecies::Pine:     base = 5.0f; break;
+        case TreeSpecies::Maple:    base = 4.5f; break;
+        case TreeSpecies::Willow:   base = 4.5f; break;
+        case TreeSpecies::Deadwood: base = 2.5f; break;
+        default:                    base = 4.0f; break;
+    }
+    return std::max(2, static_cast<i32>(std::lround(1.0f + base * g)) * 2);
 }
 
 i32 treeWoodYieldForGrowth(TreeSpecies species, f32 growth, f32 overallScale) noexcept {
     const f32 g = clampTreeGrowth(growth);
-    const f32 base = (species == TreeSpecies::Pine) ? 4.5f : 3.8f;
+    f32 base = 3.8f;
+    switch (species) {
+        case TreeSpecies::Redwood:  base = 7.5f; break;
+        case TreeSpecies::Pine:     base = 4.5f; break;
+        case TreeSpecies::Maple:    base = 4.2f; break;
+        case TreeSpecies::Willow:   base = 4.0f; break;
+        case TreeSpecies::Deadwood: base = 2.2f; break;
+        default:                    base = 3.8f; break;
+    }
     const f32 amount = base * g * std::max(0.5f, overallScale);
     return std::max(1, static_cast<i32>(std::floor(amount)));
 }
+
+namespace {
+
+[[nodiscard]] f32 valueNoise2D(u64 seed, f32 x, f32 z) noexcept {
+    const i32 xi = static_cast<i32>(std::floor(x));
+    const i32 zi = static_cast<i32>(std::floor(z));
+    const f32 xf = x - static_cast<f32>(xi);
+    const f32 zf = z - static_cast<f32>(zi);
+    const f32 u = xf * xf * (3.0f - 2.0f * xf);
+    const f32 v = zf * zf * (3.0f - 2.0f * zf);
+
+    auto hAt = [&](i32 ix, i32 iz) noexcept -> f32 {
+        const u64 k = seed ^ (static_cast<u64>(static_cast<u32>(ix)) * 0xBF58476D1CE4E5B9ULL)
+                           ^ (static_cast<u64>(static_cast<u32>(iz)) * 0x94D049BB133111EBULL);
+        return hashToUnitFloat(splitMix64(k));
+    };
+
+    const f32 a = hAt(xi, zi);
+    const f32 b = hAt(xi + 1, zi);
+    const f32 c = hAt(xi, zi + 1);
+    const f32 d = hAt(xi + 1, zi + 1);
+    return (a + (b - a) * u) + ((c + (d - c) * u) - (a + (b - a) * u)) * v;
+}
+
+/// Smooth ~140m grove field so same-species trees cluster into natural stands instead of mixing randomly.
+[[nodiscard]] f32 sampleGroveField(i32 worldSeed, i32 wx, i32 wz) noexcept {
+    const u64 s = splitMix64(static_cast<u64>(static_cast<u32>(worldSeed)) ^ 0xA511E9B3ULL);
+    return valueNoise2D(s, static_cast<f32>(wx) / 145.0f, static_cast<f32>(wz) / 145.0f);
+}
+
+/// Smooth ~80m canopy density field carving natural open meadows/glades inside forests.
+[[nodiscard]] f32 sampleCanopyDensity(i32 worldSeed, i32 wx, i32 wz) noexcept {
+    const u64 s = splitMix64(static_cast<u64>(static_cast<u32>(worldSeed)) ^ 0x63D83595ULL);
+    return valueNoise2D(s, static_cast<f32>(wx) / 82.0f, static_cast<f32>(wz) / 82.0f);
+}
+
+} // namespace
 
 std::vector<TreePlacement> generateColumnTrees(
     i32 worldSeed,
@@ -531,6 +1087,7 @@ std::vector<TreePlacement> generateColumnTrees(
             const std::size_t idx = ColumnMeta::index(lx, lz);
             const i32 surfaceY = static_cast<i32>(column.surfaceHeight[idx]);
             const f32 slopeVal = column.slope[idx];
+            const f32 moistureVal = column.moisture[idx];
             const BiomeId biome = column.biome[idx];
 
             // Skip water, beaches, cliffs, and high alpine snow peaks
@@ -541,26 +1098,93 @@ std::vector<TreePlacement> generateColumnTrees(
                 continue;
             }
 
-            f32 spawnChance = 0.0f;
+            const i32 wx = baseX + lx;
+            const i32 wz = baseZ + lz;
+            const f32 grove = sampleGroveField(worldSeed, wx, wz);     // [0..1] ~145m coherent stands
+            const f32 canopy = sampleCanopyDensity(worldSeed, wx, wz); // [0..1] ~82m forest glades
+
+            f32 baseDensity = 0.0f;
+            f32 scaleLo = 0.95f;
+            f32 scaleHi = 1.50f;
             TreeSpecies species = TreeSpecies::Oak;
-            if (biome == BiomeId::Forest) {
-                spawnChance = 0.36f;
-                species = TreeSpecies::Oak;
-            } else if (biome == BiomeId::Taiga) {
-                spawnChance = 0.36f;
-                species = TreeSpecies::Pine;
-            } else if (biome == BiomeId::Plains) {
-                spawnChance = 0.08f;
-                species = TreeSpecies::Oak;
+
+            const bool riparian = (surfaceY <= waterLevel + 3) && (moistureVal >= 0.56f);
+            if (riparian && (biome == BiomeId::Swamp || biome == BiomeId::Forest ||
+                             biome == BiomeId::Plains || biome == BiomeId::BirchGrove)) {
+                baseDensity = 0.24f;
+                species = TreeSpecies::Willow;
             } else {
-                continue;
+                switch (biome) {
+                    case BiomeId::Swamp:
+                        baseDensity = 0.28f;
+                        species = (grove > 0.62f) ? TreeSpecies::Cypress : ((grove < 0.14f) ? TreeSpecies::Deadwood : TreeSpecies::Willow);
+                        break;
+                    case BiomeId::SnowyTundra:
+                        baseDensity = 0.05f;
+                        species = (grove > 0.66f) ? TreeSpecies::Pine : TreeSpecies::Deadwood;
+                        scaleLo = 0.72f; scaleHi = 1.05f;
+                        break;
+                    case BiomeId::Taiga:
+                        baseDensity = 0.44f;
+                        species = (grove > 0.72f) ? TreeSpecies::Cypress : ((grove < 0.14f) ? TreeSpecies::Birch : TreeSpecies::Pine);
+                        break;
+                    case BiomeId::Plains:
+                        baseDensity = (canopy > 0.56f) ? 0.14f : 0.015f; // Scattered groves in open plains
+                        species = TreeSpecies::Oak;
+                        break;
+                    case BiomeId::BirchGrove:
+                        baseDensity = 0.36f;
+                        species = (grove > 0.86f) ? TreeSpecies::Oak : TreeSpecies::Birch;
+                        break;
+                    case BiomeId::Forest:
+                        baseDensity = 0.44f;
+                        species = (grove > 0.64f) ? TreeSpecies::Birch : TreeSpecies::Oak;
+                        break;
+                    case BiomeId::AutumnForest:
+                        baseDensity = 0.42f;
+                        species = (grove > 0.70f) ? TreeSpecies::Birch : TreeSpecies::Maple;
+                        break;
+                    case BiomeId::RedwoodForest:
+                        baseDensity = 0.38f;
+                        species = (grove > 0.66f) ? TreeSpecies::Pine : TreeSpecies::Redwood;
+                        scaleLo = 1.18f; scaleHi = 1.78f;
+                        break;
+                    case BiomeId::Savanna:
+                        baseDensity = 0.13f;
+                        species = (grove > 0.84f) ? TreeSpecies::Deadwood : TreeSpecies::Acacia;
+                        break;
+                    case BiomeId::Desert:
+                        if (riparian) {
+                            baseDensity = 0.14f;
+                            species = TreeSpecies::Acacia; // Oasis fringe
+                        } else {
+                            baseDensity = 0.015f;
+                            species = TreeSpecies::Deadwood;
+                        }
+                        break;
+                    case BiomeId::Alpine:
+                        baseDensity = 0.14f;
+                        species = (grove > 0.48f) ? TreeSpecies::Pine : TreeSpecies::Cypress;
+                        scaleLo = 0.75f; scaleHi = 1.15f;
+                        break;
+                    case BiomeId::Ocean:
+                    case BiomeId::Beach:
+                        continue;
+                }
             }
 
+            // Modulate density smoothly with canopy glade noise so forests have natural clearings!
+            const f32 spawnChance = baseDensity * smoothstep01(0.18f, 0.72f, canopy);
             if (hashToUnitFloat(rng) >= spawnChance) {
                 continue;
             }
             rng = splitMix64(rng);
-            const f32 scale = 0.85f + hashToUnitFloat(rng) * 0.48f; // [0.85 .. 1.33]
+            // Treeline dwarfing near high alpine snow
+            const f32 treelineScale = smoothstep01(
+                static_cast<f32>(snowLevel - 4),
+                static_cast<f32>(snowLevel - 20),
+                static_cast<f32>(surfaceY));
+            const f32 scale = (scaleLo + hashToUnitFloat(rng) * (scaleHi - scaleLo)) * (0.68f + 0.32f * treelineScale);
             rng = splitMix64(rng);
             const f32 yawRad = hashToUnitFloat(rng) * kTwoPi;
             rng = splitMix64(rng);
@@ -582,8 +1206,6 @@ std::vector<TreePlacement> generateColumnTrees(
             const u32 treeSeed = static_cast<u32>(rng & 0xFFFFFFFFULL);
             rng = splitMix64(rng);
 
-            const i32 wx = baseX + lx;
-            const i32 wz = baseZ + lz;
             const i32 maxHp = treeMaxHpForGrowth(species, initialGrowth);
             const i32 woodYield = treeWoodYieldForGrowth(species, initialGrowth, scale);
 

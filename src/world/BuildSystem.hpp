@@ -2,6 +2,7 @@
 
 #include "core/Types.hpp"
 #include "world/StorageSystem.hpp"
+#include "world/TreeSystem.hpp"
 
 #include <glm/vec3.hpp>
 
@@ -91,7 +92,22 @@ enum class BuildPieceType : u8 {
     Wall = 1,
     Ramp = 2,
     Roof = 3,
+    Pillar = 4,
+    DoorWall = 5,
+    WindowWall = 6,
+    Beam = 7,
 };
+
+[[nodiscard]] constexpr bool isWallLikePiece(BuildPieceType type) noexcept {
+    return type == BuildPieceType::Wall ||
+           type == BuildPieceType::DoorWall ||
+           type == BuildPieceType::WindowWall;
+}
+
+[[nodiscard]] constexpr bool isLogFramePiece(BuildPieceType type) noexcept {
+    return type == BuildPieceType::Pillar ||
+           type == BuildPieceType::Beam;
+}
 
 enum class BuildMaterial : u8 {
     Wood = 0,
@@ -145,10 +161,14 @@ struct BuildCellKeyHash {
 struct BuildPieceData {
     BuildCellKey key{};
     BuildMaterial material = BuildMaterial::Wood;
+    bool hasWoodSpecies = false;
+    TreeSpecies woodSpecies = TreeSpecies::Oak;
+    u32 woodTreeSeed = 0U;
     glm::vec3 worldCenter{0.0f}; // Pivot at bottom-center of piece in world space
     f32 yawRad = 0.0f;
     i32 woodCost = 2;
     bool grounded = true;
+    f32 stability = 1.0f;        // Valheim structural support [0..1] (1 = grounded Pillar)
     BuildVoxelVolume volume{};
 };
 
@@ -157,14 +177,22 @@ struct BuildPlacementPreview {
     bool valid = false;
     bool overlapping = false;
     bool hasSupport = false;
+    bool hasArrowGuide = false;
+    glm::vec3 arrowStart{0.0f};
+    glm::vec3 arrowEnd{0.0f};
+    const char* rejectReason = nullptr;
 };
 
 [[nodiscard]] constexpr const char* buildPieceName(BuildPieceType type) noexcept {
     switch (type) {
-        case BuildPieceType::Floor: return "Wood Floor";
-        case BuildPieceType::Wall:  return "Wood Wall";
-        case BuildPieceType::Ramp:  return "Wood Ramp";
-        case BuildPieceType::Roof:  return "Wood Roof";
+        case BuildPieceType::Floor:      return "Wood Floor";
+        case BuildPieceType::Wall:       return "Wood Wall";
+        case BuildPieceType::Ramp:       return "Wood Ramp";
+        case BuildPieceType::Roof:       return "Wood Roof";
+        case BuildPieceType::Pillar:     return "Wood Pillar";
+        case BuildPieceType::DoorWall:   return "Wood Door";
+        case BuildPieceType::WindowWall: return "Wood Window";
+        case BuildPieceType::Beam:       return "Wood Beam";
     }
     return "Piece";
 }
@@ -172,17 +200,25 @@ struct BuildPlacementPreview {
 [[nodiscard]] constexpr const char* buildPieceName(BuildPieceType type, BuildMaterial mat) noexcept {
     if (mat == BuildMaterial::Stone) {
         switch (type) {
-            case BuildPieceType::Floor: return "Stone Floor";
-            case BuildPieceType::Wall:  return "Stone Wall";
-            case BuildPieceType::Ramp:  return "Stone Ramp";
-            case BuildPieceType::Roof:  return "Stone Roof";
+            case BuildPieceType::Floor:      return "Stone Floor";
+            case BuildPieceType::Wall:       return "Stone Wall";
+            case BuildPieceType::Ramp:       return "Stone Ramp";
+            case BuildPieceType::Roof:       return "Stone Roof";
+            case BuildPieceType::Pillar:     return "Stone Pillar";
+            case BuildPieceType::DoorWall:   return "Stone Door";
+            case BuildPieceType::WindowWall: return "Stone Window";
+            case BuildPieceType::Beam:       return "Stone Beam";
         }
     } else if (mat == BuildMaterial::Dirt) {
         switch (type) {
-            case BuildPieceType::Floor: return "Dirt Floor";
-            case BuildPieceType::Wall:  return "Dirt Wall";
-            case BuildPieceType::Ramp:  return "Dirt Ramp";
-            case BuildPieceType::Roof:  return "Dirt Roof";
+            case BuildPieceType::Floor:      return "Dirt Floor";
+            case BuildPieceType::Wall:       return "Dirt Wall";
+            case BuildPieceType::Ramp:       return "Dirt Ramp";
+            case BuildPieceType::Roof:       return "Dirt Roof";
+            case BuildPieceType::Pillar:     return "Dirt Pillar";
+            case BuildPieceType::DoorWall:   return "Dirt Door";
+            case BuildPieceType::WindowWall: return "Dirt Window";
+            case BuildPieceType::Beam:       return "Dirt Beam";
         }
     }
     return buildPieceName(type);
@@ -190,20 +226,28 @@ struct BuildPlacementPreview {
 
 [[nodiscard]] constexpr const char* buildPieceShortName(BuildPieceType type) noexcept {
     switch (type) {
-        case BuildPieceType::Floor: return "FLR";
-        case BuildPieceType::Wall:  return "WAL";
-        case BuildPieceType::Ramp:  return "RMP";
-        case BuildPieceType::Roof:  return "ROF";
+        case BuildPieceType::Floor:      return "FLR";
+        case BuildPieceType::Wall:       return "WAL";
+        case BuildPieceType::Ramp:       return "RMP";
+        case BuildPieceType::Roof:       return "ROF";
+        case BuildPieceType::Pillar:     return "PIL";
+        case BuildPieceType::DoorWall:   return "DOR";
+        case BuildPieceType::WindowWall: return "WIN";
+        case BuildPieceType::Beam:       return "BEM";
     }
     return "---";
 }
 
 [[nodiscard]] constexpr i32 buildPieceWoodCost(BuildPieceType type) noexcept {
     switch (type) {
-        case BuildPieceType::Floor: return 2;
-        case BuildPieceType::Wall:  return 2;
-        case BuildPieceType::Ramp:  return 3;
-        case BuildPieceType::Roof:  return 2;
+        case BuildPieceType::Floor:      return 2;
+        case BuildPieceType::Wall:       return 2;
+        case BuildPieceType::Ramp:       return 3;
+        case BuildPieceType::Roof:       return 2;
+        case BuildPieceType::Pillar:     return 1;
+        case BuildPieceType::DoorWall:   return 2;
+        case BuildPieceType::WindowWall: return 2;
+        case BuildPieceType::Beam:       return 1;
     }
     return 2;
 }
@@ -232,7 +276,12 @@ struct BuildPlacementPreview {
     const std::function<std::optional<f32>(f32, f32)>& sampleTerrainY,
     const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& existing);
 
-/// Finds all pieces that are NO longer connected to terrain after a piece is removed.
+/// Computes Valheim-style structural stability [0..1] for every piece seeded from grounded Pillars.
+[[nodiscard]] std::unordered_map<BuildCellKey, f32, BuildCellKeyHash> computeBuildStability(
+    const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& pieces,
+    const std::function<std::optional<f32>(f32, f32)>& sampleTerrainY);
+
+/// Finds all pieces that are NO longer connected to a grounded Pillar after a piece is removed.
 [[nodiscard]] std::vector<BuildCellKey> findUnsupportedPieces(
     const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& pieces,
     const std::function<std::optional<f32>(f32, f32)>& sampleTerrainY);
@@ -256,8 +305,16 @@ struct BuildPlacementPreview {
 /// Builds a framed 0.125m micro-voxel volume for a template piece.
 [[nodiscard]] BuildVoxelVolume makeBuildPieceVolume(BuildPieceType type);
 
+/// Builds a cylindrical 0.125m destructible voxel volume for a tree's lower trunk
+/// so the Chisel carving engine can cut real notches straight into the wood!
+[[nodiscard]] BuildVoxelVolume makeTreeTrunkVoxelVolume(f32 radius, f32 height);
+
 /// Greedy-meshes a piece's 0.125m micro-voxel volume with hidden-face culling (pure CPU).
 [[nodiscard]] BuildPieceMeshData buildPieceVolumeMesh(const BuildVoxelVolume& vol);
+
+/// Smooth Surface Nets mesher for carved organic tree trunks & stumps
+/// (uses the exact same BuildVoxelVolume as Chisel, rendered smooth with zero blocky stairs!).
+[[nodiscard]] BuildPieceMeshData buildSmoothTrunkMesh(const BuildVoxelVolume& vol);
 
 /// Carves a spherical hole into a placed piece's micro-voxel volume at worldHitPos.
 [[nodiscard]] BuildCarveResult carveBuildPieceAtWorldPoint(

@@ -39,6 +39,24 @@ int main(int argc, char* argv[]) {
             const std::string_view arg(argv[i]);
             if (arg == "--smoke-test") {
                 config.smokeTest = true;
+            } else if (arg == "--preview-anim") {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "Missing directory for --preview-anim\n");
+                    return 1;
+                }
+                config.previewAnimDir = argv[++i];
+            } else if (arg == "--preview-carve") {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "Missing directory for --preview-carve\n");
+                    return 1;
+                }
+                config.previewCarveDir = argv[++i];
+            } else if (arg == "--preview-trees") {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "Missing directory for --preview-trees\n");
+                    return 1;
+                }
+                config.previewTreesDir = argv[++i];
             } else if (arg == "--help" || arg == "-h") {
                 printUsage(argv[0]);
                 return 0;

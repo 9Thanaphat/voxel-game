@@ -8,6 +8,7 @@ in vec3 v_LocalNormal;
 uniform sampler2D u_PlayerSkin;
 uniform int u_UsePlayerSkin;
 uniform int u_SkinNode;
+uniform int u_SurfacePattern; // 0 = solid, 1 = voxel bark (with Birch bands), 2 = heartwood rings
 
 uniform vec3 u_Color;
 uniform vec3 u_CameraPos;
@@ -85,6 +86,29 @@ void main() {
 
     vec3 combinedLight = max(vec3(0.025), skyLightTerm + blockLightTerm);
     vec3 surfaceColor = u_UsePlayerSkin != 0 ? playerSkinColor() : u_Color;
+    if (u_UsePlayerSkin == 0 && u_SurfacePattern == 1) {
+        // Crisp local-space pixel bark grain (stays locked to rolling logs!) + Birch dark bands
+        vec3 vp = floor(v_LocalPos * 16.0 + 0.0005) / 16.0;
+        float h = fract(sin(dot(vp, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        float col = fract(sin(dot(floor(vp.xz * 16.0), vec2(41.1, 17.3)) + floor(vp.y * 8.0) * 3.1) * 12345.67);
+        float shade = mix(0.84, 1.12, floor(col * 4.0) / 3.0) * mix(0.92, 1.06, floor(h * 3.0) / 2.0);
+        surfaceColor = u_Color * shade;
+        if (u_Color.r > 0.72 && u_Color.g > 0.70) {
+            float band = fract(sin(vp.y * 7.5 + sin(vp.x * 2.1 + vp.z * 2.3)) * 437.5);
+            float knot = fract(sin(dot(vp.xz * 4.2 + vp.y * 5.0, vec2(12.7, 31.3))) * 913.1);
+            float darkBand = step(0.68, band) * step(0.38, knot);
+            surfaceColor = mix(surfaceColor, vec3(0.18, 0.16, 0.15), darkBand * 0.85);
+        }
+    } else if (u_UsePlayerSkin == 0 && u_SurfacePattern == 2) {
+        // Crisp pixelated wood growth rings (matching the voxel art style!)
+        vec3 qp = floor(v_LocalPos * 20.0 + 0.0005) / 20.0;
+        float r = max(abs(qp.x), abs(qp.z)) * 0.55 + length(qp.xz) * 0.45;
+        float pxJitter = fract(sin(dot(qp.xz, vec2(12.9898, 78.233))) * 43758.5453);
+        float ring = 0.5 + 0.5 * sin(r * 42.0);
+        float steppedRing = floor(ring * 2.999) / 2.0; // Discrete crisp pixel rings
+        float pixShade = mix(0.93, 1.06, floor(pxJitter * 3.0) / 2.0);
+        surfaceColor = u_Color * mix(0.76, 1.08, steppedRing) * pixShade;
+    }
     vec3 graded = acesToneMap(surfaceColor * combinedLight * 1.12);
     float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
     graded = clamp(mix(vec3(luma), graded, 1.14), 0.0, 1.0);

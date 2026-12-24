@@ -126,20 +126,6 @@ void refreshTreeGrowth(TreeEntity& tree, bool force = false) {
     return 0.008f + static_cast<f32>(seed % 1000U) * 0.000012f;
 }
 
-[[nodiscard]] TreePlacement placementFromTree(const TreeEntity& tree) noexcept {
-    TreePlacement p{};
-    p.key = tree.key;
-    p.treeSeed = tree.treeSeed;
-    p.species = tree.species;
-    p.basePos = tree.basePos;
-    p.scale = tree.scale;
-    p.yawRad = tree.yawRad;
-    p.initialGrowth = clampTreeGrowth(tree.growth);
-    p.maxHp = tree.maxHp;
-    p.woodYield = tree.woodYield;
-    return p;
-}
-
 [[nodiscard]] SdlSession initSdlWithGlAttributes() {
     SdlSession sdl(SDL_INIT_VIDEO);
 
@@ -269,6 +255,7 @@ bool App::tryChopTargetedTree() {
     }
 
     entt::entity hitEntity{entt::null};
+    glm::vec3 bestHitPoint{0.0f};
     auto treeView = registry_.view<TreeEntity>();
     for (const auto [e, tree] : treeView.each()) {
         if (tree.falling) {
@@ -282,11 +269,57 @@ bool App::tryChopTargetedTree() {
                 tree.skeleton.trunkColliderRadius,
                 tree.skeleton.trunkColliderHeight)) {
             bestDist = hit->distance;
+            bestHitPoint = hit->point;
             hitEntity = e;
         }
     }
 
     if (hitEntity == entt::null) {
+        if (tryChopTargetedFelledLog()) {
+            return true;
+        }
+        // Check if aiming at a leftover tree stump to clear it with the Axe (+1 Wood)
+        f32 stumpBest = std::max(ctrl.reachDistance, 5.5f);
+        entt::entity hitStump{entt::null};
+        glm::vec3 stumpHitPt{0.0f};
+        for (const auto [se, stump] : registry_.view<TreeStumpEntity>().each()) {
+            if (const auto hit = raycastTreeTrunk(
+                    rayOrigin, rayDir, stumpBest, stump.basePos, stump.radius * 1.15f, stump.height + 0.15f)) {
+                stumpBest = hit->distance;
+                stumpHitPt = hit->point;
+                hitStump = se;
+            }
+        }
+        if (hitStump != entt::null) {
+            auto& stump = registry_.get<TreeStumpEntity>(hitStump);
+            const ToolType tool = world_->isHeightmapMode() ? toolForHotbarSlot(ctrl.hotbarIndex) : ToolType::None;
+            stump.hp -= (tool == ToolType::Axe) ? 1 : 1;
+            stump.shakeTimer = 0.16f;
+            breakCooldown_ = (tool == ToolType::Axe) ? 0.22f : 0.30f;
+
+            std::vector<glm::vec3> chips;
+            chips.reserve(5);
+            for (i32 ci = 0; ci < 5; ++ci) {
+                const f32 a = static_cast<f32>(ci) * 1.2566f;
+                chips.push_back(stumpHitPt + glm::vec3{std::cos(a) * 0.10f, 0.06f, std::sin(a) * 0.10f});
+            }
+            spawnWoodDebrisChips(chips, stump.basePos + glm::vec3{0.0f, stump.height * 0.5f, 0.0f});
+
+            if (stump.hp <= 0) {
+                glm::vec2 dropDir{stump.basePos.x - rayOrigin.x, stump.basePos.z - rayOrigin.z};
+                const f32 dLen = glm::length(dropDir);
+                dropDir = (dLen > 1e-4f) ? (dropDir / dLen) : glm::vec2{1.0f, 0.0f};
+                spawnWoodDrops(
+                    stump.basePos + glm::vec3{0.0f, 0.25f, 0.0f},
+                    dropDir,
+                    1,
+                    stump.species,
+                    stump.treeSeed,
+                    true);
+                registry_.destroy(hitStump);
+            }
+            return true;
+        }
         return false;
     }
 
@@ -296,15 +329,284 @@ bool App::tryChopTargetedTree() {
     tree.shakeTimer = 0.22f;
     breakCooldown_ = (activeTool == ToolType::Axe) ? 0.22f : 0.30f;
 
+    // Record multi-angle directional axe chop notches (supports chopping 2 different sides!)
+    glm::vec2 toPlayer{rayOrigin.x - tree.basePos.x, rayOrigin.z - tree.basePos.z};
+    const f32 toLen = glm::length(toPlayer);
+    const glm::vec2 hitDirXZ = (toLen > 1e-4f) ? (toPlayer / toLen) : glm::vec2{1.0f, 0.0f};
+    const f32 hitHeightLocal = std::clamp(bestHitPoint.y - tree.basePos.y, 0.45f, 1.55f);
+    const i32 dmg = toolTreeDamage(activeTool);
+
+    // Match existing notch slot within ~50 deg cone, otherwise occupy second slot
+    i32 chosenSlot = -1;
+    for (i32 si = 0; si < 2; ++si) {
+        if (tree.chopNotches[si].active && glm::dot(tree.chopNotches[si].dirXZ, hitDirXZ) > 0.65f) {
+            chosenSlot = si;
+            break;
+        }
+    }
+    if (chosenSlot < 0) {
+        if (!tree.chopNotches[0].active) {
+            chosenSlot = 0;
+        } else if (!tree.chopNotches[1].active) {
+            chosenSlot = 1;
+        } else {
+            const f32 d0 = glm::dot(tree.chopNotches[0].dirXZ, hitDirXZ);
+            const f32 d1 = glm::dot(tree.chopNotches[1].dirXZ, hitDirXZ);
+            chosenSlot = (d0 >= d1) ? 0 : 1;
+        }
+    }
+    auto& slot = tree.chopNotches[chosenSlot];
+    if (!slot.active) {
+        slot.active = true;
+        slot.dirXZ = hitDirXZ;
+        slot.heightLocal = hitHeightLocal;
+        slot.hits = dmg;
+    } else {
+        slot.dirXZ = glm::normalize(slot.dirXZ * 0.72f + hitDirXZ * 0.28f);
+        slot.heightLocal = slot.heightLocal * 0.65f + hitHeightLocal * 0.35f;
+        slot.hits += dmg;
+    }
+
+    // Keep primary notch synced to the deepest notch for stump slicing angle
+    const auto& primary = (tree.chopNotches[1].active && tree.chopNotches[1].hits > tree.chopNotches[0].hits)
+        ? tree.chopNotches[1]
+        : tree.chopNotches[0];
+    tree.chopDirXZ = primary.dirXZ;
+    tree.chopHeightLocal = primary.heightLocal;
+    tree.hasChopNotch = true;
+
+    // Rebuild real 3D solid CSG wedge-carved trunk mesh (watertight, zero hollow discard!)
+    if (tree.hp > 0) {
+        const f32 trunkR = std::max(0.22f, tree.skeleton.trunkColliderRadius);
+        const f32 trunkH = std::max(2.4f, tree.skeleton.trunkColliderHeight);
+        // Find actual base trunk segment matching branch.depth == 0
+        glm::vec3 segStart{0.0f};
+        glm::vec3 segEnd{0.0f, trunkH, 0.0f};
+        f32 rBot = trunkR * 1.12f;
+        f32 rTop = trunkR * 0.94f;
+        for (const TreeBranchSegment& br : tree.skeleton.branches) {
+            if (br.depth == 0U) {
+                segStart = br.start;
+                segEnd = br.end;
+                rBot = br.radiusStart;
+                rTop = br.radiusEnd;
+                break;
+            }
+        }
+        const f32 segH = std::max(1.2f, glm::length(segEnd - segStart));
+        SliceMesh prism = makeTaperedPrismSliceMesh(rBot, rTop, segH, 4);
+        translateSliceMesh(prism, segStart);
+
+        std::vector<WedgeNotch> notches;
+        for (const auto& ns : tree.chopNotches) {
+            if (!ns.active || ns.hits <= 0) {
+                continue;
+            }
+            const f32 prog = std::clamp(
+                static_cast<f32>(ns.hits) / static_cast<f32>(std::max(1, tree.maxHp)),
+                0.20f,
+                0.92f);
+            WedgeNotch wn{};
+            wn.dirXZ = ns.dirXZ;
+            wn.heightY = ns.heightLocal;
+            wn.depth = rBot * (0.28f + 0.62f * prog);
+            wn.halfAngleSlope = 0.34f;
+            notches.push_back(wn);
+        }
+        const SliceMesh carved = carveWedgeNotches(prism, rBot, notches, 1U);
+        tree.slicedTrunkMesh = renderer_->uploadSlicedMesh(carved);
+        tree.hasSlicedTrunk = !tree.slicedTrunkMesh.empty();
+    }
+
+    // Spawn small pale wood chip burst right out of the notch
+    {
+        std::vector<glm::vec3> chips;
+        chips.reserve(5);
+        for (i32 ci = 0; ci < 5; ++ci) {
+            const f32 a = static_cast<f32>(ci) * 1.2566f;
+            chips.push_back(bestHitPoint + glm::vec3{
+                tree.chopDirXZ.x * 0.18f + std::cos(a) * 0.08f,
+                std::sin(a) * 0.08f,
+                tree.chopDirXZ.y * 0.18f + std::sin(a) * 0.08f,
+            });
+        }
+        spawnWoodDebrisChips(chips, tree.basePos + glm::vec3{0.0f, tree.chopHeightLocal, 0.0f});
+    }
+
     if (tree.hp <= 0) {
-        tree.falling = true;
-        tree.fallProgress = 0.0f;
         glm::vec2 dir{tree.basePos.x - rayOrigin.x, tree.basePos.z - rayOrigin.z};
         const f32 len = glm::length(dir);
-        tree.fallDir = (len > 1e-4f) ? (dir / len) : glm::vec2{1.0f, 0.0f};
+        const glm::vec2 fallDir = (len > 1e-4f) ? (dir / len) : glm::vec2{1.0f, 0.0f};
         choppedTreeKeys_.insert(tree.key);
-        pendingTreeRegrowth_.push_back(
-            PendingTreeRegrowth{tree.key, tree.column, placementFromTree(tree), 14.0f});
+
+        // Real-Time Planar Mesh Slicing: short, sturdy, slightly flared stump seated into slopes
+        f32 baseR = std::max(0.22f, tree.skeleton.trunkColliderRadius);
+        f32 segH = std::max(2.0f, tree.skeleton.trunkColliderHeight);
+        for (const TreeBranchSegment& br : tree.skeleton.branches) {
+            if (br.depth == 0U && br.start.y <= 0.6f) {
+                baseR = std::max(baseR, br.radiusStart);
+                segH = std::max(1.2f, glm::length(br.end - br.start));
+                break;
+            }
+        }
+        const f32 rBot = baseR * 1.36f; // Natural root flare at ground line
+        const f32 rTop = baseR * 0.98f;
+        const f32 stumpH = std::clamp(tree.chopHeightLocal * 0.55f, 0.34f, 0.56f);
+        // Extend stump 0.24m below terrain basePos so it never floats on hillsides!
+        SliceMesh trunkPrism = makeTaperedPrismSliceMesh(rBot, rTop, segH + 0.24f, 6);
+        translateSliceMesh(trunkPrism, glm::vec3{0.0f, -0.24f, 0.0f});
+        const f32 tiltRad = 0.26f; // ~15 deg natural diagonal axe cut
+        const glm::vec3 cutN = glm::normalize(glm::vec3{
+            tree.chopDirXZ.x * std::sin(tiltRad),
+            std::cos(tiltRad),
+            tree.chopDirXZ.y * std::sin(tiltRad),
+        });
+        const SliceResult sr = sliceMeshByPlane(trunkPrism, SlicePlane{{0.0f, stumpH, 0.0f}, cutN}, 1U);
+
+        TreeStumpEntity stump{};
+        stump.basePos = tree.basePos;
+        stump.radius = baseR;
+        stump.height = stumpH;
+        stump.species = tree.species;
+        stump.treeSeed = static_cast<u32>(tree.treeSeed);
+        stump.light = tree.light;
+        if (sr.didSlice && !sr.below.empty()) {
+            stump.slicedMesh = renderer_->uploadSlicedMesh(sr.below);
+            stump.hasSlicedMesh = !stump.slicedMesh.empty();
+        }
+        registry_.emplace<TreeStumpEntity>(registry_.create(), std::move(stump));
+
+        // Spawn physical 6-DOF ragdoll trunk starting right above the cut face!
+        const f32 trunkLen = std::max(3.4f, tree.skeleton.trunkColliderHeight * 1.35f);
+        const entt::entity logEnt = registry_.create();
+        FelledLogEntity fle{};
+        fle.log = makeFelledTrunkFromTree(
+            tree.basePos + glm::vec3{0.0f, stumpH * 0.92f, 0.0f},
+            trunkLen, tree.skeleton.trunkColliderRadius,
+            fallDir, std::max(tree.woodYield, 4), tree.species, 1, true);
+        fle.log.treeSeed = static_cast<u32>(tree.treeSeed);
+        fle.light = tree.light;
+        fle.hasCanopy = true;
+        fle.canopySkeleton = std::move(tree.skeleton);
+        fle.canopyYawRad = tree.yawRad;
+        fle.canopyGrowth = tree.growth;
+        registry_.emplace<FelledLogEntity>(logEnt, std::move(fle));
+        registry_.destroy(hitEntity);
+    }
+    return true;
+}
+
+bool App::tryChopTargetedFelledLog() {
+    if (activeLayer_.type != WorldLayerType::Overworld) {
+        return false;
+    }
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    const glm::vec3 rayOrigin = transform.position;
+    const glm::vec3 rayDir = transform.forward();
+
+    f32 bestDist = std::max(ctrl.reachDistance, 5.5f);
+    entt::entity hitEnt{entt::null};
+    glm::vec3 hitPoint{0.0f};
+    for (const auto [e, fle] : registry_.view<FelledLogEntity>().each()) {
+        if (const auto hit = raycastFelledLog(rayOrigin, rayDir, bestDist, fle.log)) {
+            bestDist = hit->distance;
+            hitEnt = e;
+            hitPoint = hit->point;
+        }
+    }
+    if (hitEnt == entt::null) {
+        return false;
+    }
+
+    auto& fle = registry_.get<FelledLogEntity>(hitEnt);
+    const ToolType activeTool = world_->isHeightmapMode() ? toolForHotbarSlot(ctrl.hotbarIndex) : ToolType::None;
+    fle.log.hp -= toolTreeDamage(activeTool);
+    fle.log.shakeTimer = 0.18f;
+    // Heavier off-center impulse matching dense timber weight
+    const glm::vec3 kick = glm::normalize(glm::vec3{rayDir.x, 0.20f, rayDir.z}) * (1.6f * fle.log.mass * 0.14f);
+    applyFelledLogImpulse(fle.log, hitPoint, kick);
+    for (int i = 0; i < 4; ++i) {
+        const entt::entity dEnt = registry_.create();
+        WoodDebris deb{};
+        deb.position = hitPoint + glm::vec3{0.0f, 0.15f, 0.0f};
+        const f32 ang = static_cast<f32>(i) * 1.57f + static_cast<f32>(elapsedSec_);
+        deb.velocity = glm::vec3{std::cos(ang) * 1.8f, 2.6f, std::sin(ang) * 1.8f};
+        deb.color = glm::vec3{0.72f, 0.56f, 0.34f};
+        deb.maxAgeSec = 0.9f;
+        registry_.emplace<WoodDebris>(dEnt, deb);
+    }
+
+        if (fle.log.hp > 0 && !fle.hasCanopy) {
+            if (!fle.hasCutNotch) {
+                const glm::quat invQ = glm::conjugate(fle.log.orientation);
+                const glm::vec3 localFrom = invQ * (-rayDir);
+                const glm::vec2 dirXZ{localFrom.x, localFrom.z};
+                fle.localNotchDirXZ = (glm::length(dirXZ) > 1e-4f) ? glm::normalize(dirXZ) : glm::vec2{1.0f, 0.0f};
+                fle.localNotchY = 0.0f; // Center cut notch at exact midpoint of the log
+                fle.hasCutNotch = true;
+            }
+            if (fle.slicedCpu.empty()) {
+                SliceMesh base = makeTaperedPrismSliceMesh(fle.log.radius, fle.log.radius * 0.94f, fle.log.length, 4);
+                translateSliceMesh(base, glm::vec3{0.0f, -fle.log.length * 0.5f, 0.0f});
+                fle.slicedCpu = std::move(base);
+            }
+            const f32 prog = std::clamp(
+                1.0f - static_cast<f32>(fle.log.hp) / static_cast<f32>(std::max(1, fle.log.maxHp)),
+                0.20f,
+                0.92f);
+            const WedgeNotch wn{fle.localNotchDirXZ, fle.localNotchY, fle.log.radius * (0.28f + 0.65f * prog), 0.36f};
+            const SliceMesh carved = carveWedgeNotches(fle.slicedCpu, fle.log.radius, {wn}, 1U);
+            fle.slicedMesh = renderer_->uploadSlicedMesh(carved);
+            fle.hasSlicedMesh = !fle.slicedMesh.empty();
+        }
+        if (fle.log.hp <= 0) {
+        const FelledLog parent = fle.log;
+        const LightSample light = fle.light;
+        registry_.destroy(hitEnt);
+
+        if (parent.splitsRemaining > 0) {
+            const auto children = splitFelledLog(parent);
+            // Slice a real tapered log prism with an angled ±19° axe plane for both bucked halves!
+            const f32 pLen = std::max(1.0f, parent.length);
+            SliceMesh baseLog = makeTaperedPrismSliceMesh(parent.radius, parent.radius * 0.94f, pLen, 4);
+            translateSliceMesh(baseLog, glm::vec3{0.0f, -pLen * 0.5f, 0.0f});
+            const glm::vec3 sliceN = glm::normalize(glm::vec3{0.32f, 0.95f, 0.0f});
+            const SliceResult logSlice = sliceMeshByPlane(baseLog, SlicePlane{{0.0f, 0.0f, 0.0f}, sliceN}, 1U);
+
+            for (std::size_t ci = 0; ci < children.size(); ++ci) {
+                const entt::entity ce = registry_.create();
+                FelledLogEntity cEnt{};
+                cEnt.log = children[ci];
+                cEnt.log.treeSeed = parent.treeSeed;
+                cEnt.light = light;
+                cEnt.hasCanopy = false; // Canopy falls away on first bucking split
+                if (logSlice.didSlice) {
+                    SliceMesh half = (ci == 0U) ? logSlice.below : logSlice.above;
+                    const f32 shiftY = (ci == 0U) ? (pLen * 0.25f) : (-pLen * 0.25f);
+                    translateSliceMesh(half, glm::vec3{0.0f, shiftY, 0.0f});
+                    cEnt.slicedMesh = renderer_->uploadSlicedMesh(half);
+                    cEnt.slicedCpu = std::move(half);
+                    cEnt.hasSlicedMesh = !cEnt.slicedMesh.empty();
+                }
+                registry_.emplace<FelledLogEntity>(ce, std::move(cEnt));
+            }
+        } else {
+            const glm::vec3 mid = 0.5f * (parent.posA + parent.posB);
+            const glm::vec3 axis = parent.posB - parent.posA;
+            const glm::vec2 dirXZ = (glm::length(glm::vec2{axis.x, axis.z}) > 1e-3f)
+                ? glm::normalize(glm::vec2{axis.x, axis.z})
+                : glm::vec2{1.0f, 0.0f};
+            spawnWoodDrops(
+                mid - glm::vec3{dirXZ.x * 0.8f, 0.3f, dirXZ.y * 0.8f},
+                dirXZ,
+                std::max(2, parent.woodYield * 2),
+                parent.species,
+                parent.treeSeed,
+                true,
+                true);
+            chat_.addMessage("Split log into Wood Planks! ([F] Pickup)", glm::vec3{0.88f, 0.80f, 0.56f}, elapsedSec_);
+        }
     }
     return true;
 }
@@ -347,13 +649,182 @@ void App::tryPlaceBlock() {
     }
 }
 
+void App::stepIsoMapPreview(f32 dt) {
+    if (!isoMapOpen_ || world_ == nullptr) {
+        return;
+    }
+    // Pan with WASD / Arrow keys while preview is open
+    const bool* keys = SDL_GetKeyboardState(nullptr);
+    if (keys != nullptr) {
+        const f32 panSpeed = isoMapCellStep_ * 18.0f * dt;
+        // Screen-aligned isometric pan vectors (+X right = (+1, -1), +Y down = (+1, +1))
+        if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) {
+            isoMapCenterX_ += panSpeed;
+            isoMapCenterZ_ -= panSpeed;
+            isoMapScanRing_ = 0;
+        }
+        if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT]) {
+            isoMapCenterX_ -= panSpeed;
+            isoMapCenterZ_ += panSpeed;
+            isoMapScanRing_ = 0;
+        }
+        if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN]) {
+            isoMapCenterX_ += panSpeed;
+            isoMapCenterZ_ += panSpeed;
+            isoMapScanRing_ = 0;
+        }
+        if (keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP]) {
+            isoMapCenterX_ -= panSpeed;
+            isoMapCenterZ_ -= panSpeed;
+            isoMapScanRing_ = 0;
+        }
+    }
+
+    // Quantize grid coordinates to cellStep so panning & zooming stream continuously into cache!
+    const f32 step = std::max(2.0f, isoMapCellStep_);
+    const i32 baseGx = static_cast<i32>(std::floor(isoMapCenterX_ / step));
+    const i32 baseGz = static_cast<i32>(std::floor(isoMapCenterZ_ / step));
+    const i32 stepKey = static_cast<i32>(std::lround(step));
+    auto packKey = [&](i32 wxIdx, i32 wzIdx) noexcept -> u64 {
+        const u64 s = static_cast<u64>(static_cast<u32>(stepKey)) & 0xFFFFULL;
+        const u64 x = static_cast<u64>(static_cast<u32>(wxIdx)) & 0xFFFFFFULL;
+        const u64 z = static_cast<u64>(static_cast<u32>(wzIdx)) & 0xFFFFFFULL;
+        return (s << 48U) | (x << 24U) | z;
+    };
+
+    // Sample up to 160 uncached tiles per frame expanding outward ring-by-ring ("โหลดได้เรื่อยๆ")
+    constexpr i32 kBudgetPerFrame = 160;
+    i32 generated = 0;
+    const i32 rMax = isoMapGridRadius_;
+    while (isoMapScanRing_ <= rMax && generated < kBudgetPerFrame) {
+        const i32 r = isoMapScanRing_;
+        for (i32 d = -r; d <= r && generated < kBudgetPerFrame; ++d) {
+            const std::array<std::pair<i32, i32>, 4> ringPts{{
+                {d, -r}, {d, r}, {-r, d}, {r, d},
+            }};
+            for (const auto& [ox, oz] : ringPts) {
+                if (r == 0 && (ox != 0 || oz != 0)) {
+                    continue;
+                }
+                const i32 wxIdx = baseGx + ox;
+                const i32 wzIdx = baseGz + oz;
+                const u64 k = packKey(wxIdx, wzIdx);
+                if (!isoMapCache_.contains(k)) {
+                    const f32 wx = static_cast<f32>(wxIdx) * step;
+                    const f32 wz = static_cast<f32>(wzIdx) * step;
+                    isoMapCache_.emplace(k, world_->sampleTerrainSurface(wx, wz));
+                    ++generated;
+                    if (generated >= kBudgetPerFrame) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (generated < kBudgetPerFrame) {
+            ++isoMapScanRing_;
+        }
+    }
+
+    // Build painter-ordered (gx + gz) draw list from currently cached tiles inside the viewport
+    isoMapDrawList_.clear();
+    isoMapDrawList_.reserve(static_cast<std::size_t>((rMax * 2 + 1) * (rMax * 2 + 1)));
+    i32 loadedCount = 0;
+    for (i32 sum = -rMax * 2; sum <= rMax * 2; ++sum) {
+        for (i32 gx = -rMax; gx <= rMax; ++gx) {
+            const i32 gz = sum - gx;
+            if (gz < -rMax || gz > rMax) {
+                continue;
+            }
+            const auto it = isoMapCache_.find(packKey(baseGx + gx, baseGz + gz));
+            if (it == isoMapCache_.end()) {
+                continue;
+            }
+            ++loadedCount;
+            // Subtle directional NW sun slope shading
+            f32 shade = 1.0f;
+            const auto itW = isoMapCache_.find(packKey(baseGx + gx - 1, baseGz + gz));
+            const auto itN = isoMapCache_.find(packKey(baseGx + gx, baseGz + gz - 1));
+            if (itW != isoMapCache_.end() && itN != isoMapCache_.end()) {
+                const f32 dx = (it->second.baseHeight - itW->second.baseHeight) / step;
+                const f32 dz = (it->second.baseHeight - itN->second.baseHeight) / step;
+                shade = std::clamp(1.02f - (dx * 0.45f + dz * 0.45f), 0.62f, 1.24f);
+            }
+            isoMapDrawList_.push_back(IsoMapTile{
+                gx,
+                gz,
+                it->second.baseHeight,
+                shade,
+                it->second.biome,
+            });
+        }
+    }
+    isoMapLoadedTiles_ = loadedCount;
+
+    // Keep cache bounded if user pans across huge distances
+    if (isoMapCache_.size() > 24000U) {
+        isoMapCache_.clear();
+        isoMapScanRing_ = 0;
+    }
+}
+
 void App::refreshTopDownMap() {
     constexpr i32 kMapResolution = 192;
     const auto& pos = registry_.get<PlayerController>(playerEntity_).body.position;
     const i32 cx = static_cast<i32>(std::floor(pos.x));
     const i32 cz = static_cast<i32>(std::floor(pos.z));
 
-    world_->buildTopDownMapPixels(cx, cz, kMapResolution, mapBlocksPerPixel_, mapPixels_);
+    const std::unordered_set<u64>* mineFog = nullptr;
+    if (activeLayer_.type == WorldLayerType::Mine) {
+        if (const auto it = exploredMineCellsByFloor_.find(activeLayer_.floor);
+            it != exploredMineCellsByFloor_.end()) {
+            mineFog = &it->second;
+        }
+    }
+    world_->buildTopDownMapPixels(cx, cz, kMapResolution, mapBlocksPerPixel_, mapPixels_, mineFog);
+
+    auto drawMapMarker = [&](f32 wx, f32 wz, i32 halfSz, u8 r, u8 g, u8 b) {
+        const i32 step = std::max(mapBlocksPerPixel_, 1);
+        const i32 half = kMapResolution / 2;
+        const i32 mpx = half + static_cast<i32>(std::lround((wx - static_cast<f32>(cx)) / static_cast<f32>(step)));
+        const i32 mpy = half - static_cast<i32>(std::lround((wz - static_cast<f32>(cz)) / static_cast<f32>(step)));
+        for (i32 dy = -halfSz - 1; dy <= halfSz + 1; ++dy) {
+            for (i32 dx = -halfSz - 1; dx <= halfSz + 1; ++dx) {
+                const i32 px = mpx + dx;
+                const i32 py = mpy + dy;
+                if (px < 0 || px >= kMapResolution || py < 0 || py >= kMapResolution) {
+                    continue;
+                }
+                const bool isBorder = (std::abs(dx) > halfSz || std::abs(dy) > halfSz);
+                const std::size_t idx =
+                    (static_cast<std::size_t>(px) +
+                     static_cast<std::size_t>(py) * static_cast<std::size_t>(kMapResolution)) * 4U;
+                if (isBorder) {
+                    mapPixels_[idx + 0U] = 16;
+                    mapPixels_[idx + 1U] = 18;
+                    mapPixels_[idx + 2U] = 22;
+                    mapPixels_[idx + 3U] = 255;
+                } else {
+                    mapPixels_[idx + 0U] = r;
+                    mapPixels_[idx + 1U] = g;
+                    mapPixels_[idx + 2U] = b;
+                    mapPixels_[idx + 3U] = 255;
+                }
+            }
+        }
+    };
+
+    // Draw Cave Map markers (Exit Ladders & Placed Torches)
+    if (activeLayer_.type == WorldLayerType::Mine) {
+        if (const auto tIt = mineTorchesByFloor_.find(activeLayer_.floor);
+            tIt != mineTorchesByFloor_.end()) {
+            for (const glm::vec3& tp : tIt->second) {
+                drawMapMarker(tp.x, tp.z, 1, 255, 176, 60);
+            }
+        }
+        for (const glm::vec3& ex : mineExitPositions_) {
+            drawMapMarker(ex.x, ex.z, 2, 108, 238, 255);
+        }
+    }
 
     // Draw Colony territory circle & subtle tint directly on map pixels (zoom-aware)
     if (colony_.initialized() && activeLayer_.type == WorldLayerType::Overworld) {
@@ -485,9 +956,12 @@ void App::closeBuildWheel(bool restoreMouse) noexcept {
 void App::resetModalUiStates() {
     mapOpen_ = false;
     worldGenUi_.setOpen(false);
+    returnCursorHeldItem();
     craftUi_.setOpen(false);
     colonyUi_.setOpen(false);
     storageUi_.close();
+    springSettingsUi_.close();
+    waterwheelUi_.close();
     buildWheelUi_.close();
     if (chat_.isOpen()) {
         closeChat();
@@ -534,16 +1008,50 @@ void App::toggleWorldGenUi() {
     }
 }
 
+void App::syncInventoryFromState() {
+    inventory_.setItemTotal(InventoryItemId::Wood, materials_.get(ResourceId::Wood));
+    inventory_.setItemTotal(InventoryItemId::Stone, materials_.get(ResourceId::Stone));
+    inventory_.setItemTotal(InventoryItemId::Dirt, materials_.get(ResourceId::Dirt));
+    inventory_.setItemTotal(InventoryItemId::CopperOre, materials_.get(ResourceId::CopperOre));
+    inventory_.setItemTotal(InventoryItemId::IronOre, materials_.get(ResourceId::IronOre));
+    inventory_.setItemTotal(InventoryItemId::GoldOre, materials_.get(ResourceId::GoldOre));
+    inventory_.setItemTotal(InventoryItemId::Food, materials_.get(ResourceId::Food));
+    inventory_.setItemTotal(InventoryItemId::Torch, torchCount_);
+    inventory_.setItemTotal(InventoryItemId::MineShaft, mineShaftCount_);
+}
+
+void App::syncStateFromInventory() {
+    materials_.set(ResourceId::Wood, inventory_.countOf(InventoryItemId::Wood));
+    materials_.set(ResourceId::Stone, inventory_.countOf(InventoryItemId::Stone));
+    materials_.set(ResourceId::Dirt, inventory_.countOf(InventoryItemId::Dirt));
+    materials_.set(ResourceId::CopperOre, inventory_.countOf(InventoryItemId::CopperOre));
+    materials_.set(ResourceId::IronOre, inventory_.countOf(InventoryItemId::IronOre));
+    materials_.set(ResourceId::GoldOre, inventory_.countOf(InventoryItemId::GoldOre));
+    materials_.set(ResourceId::Food, inventory_.countOf(InventoryItemId::Food));
+    torchCount_ = inventory_.countOf(InventoryItemId::Torch);
+    mineShaftCount_ = inventory_.countOf(InventoryItemId::MineShaft);
+}
+
+void App::returnCursorHeldItem() {
+    if (!cursorHeldItem_.empty()) {
+        (void)inventory_.addItem(cursorHeldItem_.item, cursorHeldItem_.count);
+        cursorHeldItem_.clear();
+        syncStateFromInventory();
+    }
+}
+
 void App::toggleCraftUi() {
     if (screen_ != AppScreen::Playing) {
         return;
     }
     if (craftUi_.isOpen()) {
+        returnCursorHeldItem();
         craftUi_.setOpen(false);
         if (restoreMouseAfterCraft_) {
             setMouseCaptured(true);
         }
     } else {
+        syncInventoryFromState();
         const bool fromGen = worldGenUi_.isOpen();
         const bool fromColony = colonyUi_.isOpen();
         const bool fromStore = storageUi_.isOpen();
@@ -631,7 +1139,19 @@ void App::closeStorageUi() {
 }
 
 void App::placeMockHouse(const glm::vec3& groundPos) {
-    auto addPiece = [&](const glm::vec3& centerOffset, BuildPieceType type, u8 rotSteps) {
+    // Deterministic cozy timber palette per house position (pillars/beams darker than walls)
+    const u32 posHash =
+        static_cast<u32>(static_cast<i32>(std::lround(groundPos.x)) * 73856093) ^
+        static_cast<u32>(static_cast<i32>(std::lround(groundPos.z)) * 19349663);
+    static constexpr std::array<TreeSpecies, 4> kWallSpecies{{
+        TreeSpecies::Oak, TreeSpecies::Birch, TreeSpecies::Maple, TreeSpecies::Pine}};
+    const TreeSpecies wallSpecies = kWallSpecies[posHash % kWallSpecies.size()];
+    const TreeSpecies frameSpecies = (wallSpecies == TreeSpecies::Birch)
+        ? TreeSpecies::Oak
+        : TreeSpecies::Redwood;
+
+    auto addPiece = [&](const glm::vec3& centerOffset, BuildPieceType type, u8 rotSteps,
+                        BuildMaterial mat, TreeSpecies species, u32 seedOff) {
         const glm::vec3 wc = groundPos + centerOffset;
         const BuildCellKey key{
             static_cast<i32>(std::lround(wc.x / kBuildGridSize)),
@@ -645,9 +1165,17 @@ void App::placeMockHouse(const glm::vec3& groundPos) {
         }
         BuildPieceData data{};
         data.key = key;
+        data.material = mat;
+        if (mat == BuildMaterial::Wood) {
+            data.hasWoodSpecies = true;
+            data.woodSpecies = species;
+            data.woodTreeSeed = posHash ^ seedOff;
+        }
         data.worldCenter = wc;
         data.yawRad = buildPieceYawRad(key);
         data.woodCost = buildPieceWoodCost(type);
+        data.stability = 1.0f;
+        data.grounded = (type == BuildPieceType::Pillar);
         data.volume = makeBuildPieceVolume(type);
         const entt::entity e = registry_.create();
         BuildPieceEntity ent{};
@@ -659,12 +1187,32 @@ void App::placeMockHouse(const glm::vec3& groundPos) {
     };
 
     const f32 half = kBuildGridSize * 0.5f;
-    // Simple 1-cell wooden hut mock: floor + 3 walls (open front) + roof cap
-    addPiece(glm::vec3{0.0f, 0.0f, 0.0f}, BuildPieceType::Floor, 0);
-    addPiece(glm::vec3{0.0f, 0.0f, half}, BuildPieceType::Wall, 0);
-    addPiece(glm::vec3{-half, 0.0f, 0.0f}, BuildPieceType::Wall, 1);
-    addPiece(glm::vec3{half, 0.0f, 0.0f}, BuildPieceType::Wall, 1);
-    addPiece(glm::vec3{0.0f, kBuildWallHeight, 0.0f}, BuildPieceType::Floor, 0);
+    // Proper Valheim / Sons-of-the-Forest timber cottage:
+    //   - Stone foundation floor? Keep timber floor framed on 4 corner log Pillars + 4 top Beams
+    //   - Front DoorWall, 2 side WindowWalls, solid back Wall
+    //   - Real pitched sloped Roof cap!
+    addPiece(glm::vec3{0.0f, 0.0f, 0.0f}, BuildPieceType::Floor, 0, BuildMaterial::Wood, wallSpecies, 11U);
+
+    // 4 Corner Log Pillars (grounded structural frame)
+    addPiece(glm::vec3{-half, 0.0f, -half}, BuildPieceType::Pillar, 0, BuildMaterial::Wood, frameSpecies, 21U);
+    addPiece(glm::vec3{ half, 0.0f, -half}, BuildPieceType::Pillar, 0, BuildMaterial::Wood, frameSpecies, 22U);
+    addPiece(glm::vec3{-half, 0.0f,  half}, BuildPieceType::Pillar, 0, BuildMaterial::Wood, frameSpecies, 23U);
+    addPiece(glm::vec3{ half, 0.0f,  half}, BuildPieceType::Pillar, 0, BuildMaterial::Wood, frameSpecies, 24U);
+
+    // 4 Top Horizontal Timber Beams tying all 4 corner pillars together
+    addPiece(glm::vec3{0.0f, kBuildWallHeight, -half}, BuildPieceType::Beam, 0, BuildMaterial::Wood, frameSpecies, 31U);
+    addPiece(glm::vec3{0.0f, kBuildWallHeight,  half}, BuildPieceType::Beam, 0, BuildMaterial::Wood, frameSpecies, 32U);
+    addPiece(glm::vec3{-half, kBuildWallHeight, 0.0f}, BuildPieceType::Beam, 3, BuildMaterial::Wood, frameSpecies, 33U);
+    addPiece(glm::vec3{ half, kBuildWallHeight, 0.0f}, BuildPieceType::Beam, 3, BuildMaterial::Wood, frameSpecies, 34U);
+
+    // Walls: Front DoorWall (-Z), Back Wall (+Z), Left & Right WindowWalls (±X)
+    addPiece(glm::vec3{0.0f, 0.0f, -half}, BuildPieceType::DoorWall,   0, BuildMaterial::Wood, wallSpecies, 41U);
+    addPiece(glm::vec3{0.0f, 0.0f,  half}, BuildPieceType::Wall,       0, BuildMaterial::Wood, wallSpecies, 42U);
+    addPiece(glm::vec3{-half, 0.0f, 0.0f}, BuildPieceType::WindowWall, 3, BuildMaterial::Wood, wallSpecies, 43U);
+    addPiece(glm::vec3{ half, 0.0f, 0.0f}, BuildPieceType::WindowWall, 3, BuildMaterial::Wood, wallSpecies, 44U);
+
+    // Pitched sloped Roof instead of a flat slab!
+    addPiece(glm::vec3{0.0f, kBuildWallHeight, 0.0f}, BuildPieceType::Roof, 0, BuildMaterial::Wood, frameSpecies, 51U);
 }
 
 void App::spawnColonistEntities() {
@@ -776,6 +1324,124 @@ bool App::tryOpenWaterSpringSettings() {
     springSettingsUi_.open(spring->x, spring->y, *settings);
     setMouseCaptured(false);
     return true;
+}
+
+void App::tryPlaceWaterwheel() {
+    if (!world_ || !world_->isHeightmapMode() || activeLayer_.type != WorldLayerType::Overworld) {
+        return;
+    }
+    if (!terrainHit_.has_value()) {
+        return;
+    }
+    constexpr i32 kWheelWoodCost = 6;
+    if (!materials_.has(ResourceId::Wood, kWheelWoodCost)) {
+        chat_.addMessage("Need 6 Wood to place a Waterwheel.", glm::vec3{1.0f, 0.72f, 0.45f}, elapsedSec_);
+        return;
+    }
+    materials_.consume(ResourceId::Wood, kWheelWoodCost);
+
+    WaterwheelState wh{};
+    wh.wheelId = nextWaterwheelId_++;
+    wh.worldPos = terrainHit_->point;
+    wh.yawRad = static_cast<f32>(buildRotOffset_ & 7U) * 0.78539816f;
+    const ChunkCoord c = worldToChunkCoord(wh.worldPos.x, 0.0f, wh.worldPos.z);
+    wh.offloaded = !world_->isColumnInActiveWaterWindow(ColumnCoord{c.x, c.z});
+    wh.warmupTicksRemaining = 0;
+    waterwheels_.push_back(wh);
+    placeCooldown_ = 0.28f;
+
+    char buf[128]{};
+    std::snprintf(
+        buf, sizeof(buf),
+        "Placed Waterwheel #%u (-%d Wood). Aim + [E] to inspect | [R] rotate | [Shift+X] remove",
+        wh.wheelId, kWheelWoodCost);
+    chat_.addMessage(buf, glm::vec3{0.62f, 0.94f, 0.88f}, elapsedSec_);
+}
+
+bool App::tryInspectWaterwheel() {
+    if (!world_ || !world_->isHeightmapMode() || waterwheels_.empty()) {
+        return false;
+    }
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    const auto hit = raycastWaterwheels(
+        transform.position,
+        transform.forward(),
+        std::max(ctrl.reachDistance, 8.5f),
+        waterwheels_);
+    if (!hit.has_value()) {
+        return false;
+    }
+    waterwheelUi_.open(hit->wheelId);
+    setMouseCaptured(false);
+    return true;
+}
+
+bool App::tryRemoveWaterwheel() {
+    if (!world_ || !world_->isHeightmapMode() || waterwheels_.empty()) {
+        return false;
+    }
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    const auto hit = raycastWaterwheels(
+        transform.position,
+        transform.forward(),
+        std::max(ctrl.reachDistance, 8.5f),
+        waterwheels_);
+    if (!hit.has_value()) {
+        return false;
+    }
+    const u32 removedId = hit->wheelId;
+    std::erase_if(waterwheels_, [removedId](const WaterwheelState& wh) {
+        return wh.wheelId == removedId;
+    });
+    if (waterwheelUi_.isOpen() && waterwheelUi_.wheelId() == removedId) {
+        waterwheelUi_.close();
+        setMouseCaptured(true);
+    }
+    materials_.add(ResourceId::Wood, 6);
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "Removed Waterwheel #%u (+6 Wood).", removedId);
+    chat_.addMessage(buf, glm::vec3{0.82f, 0.92f, 0.62f}, elapsedSec_);
+    return true;
+}
+
+void App::updateWaterwheels(f32 dt) {
+    if (waterwheels_.empty()) {
+        return;
+    }
+    constexpr f32 kFixedDt = 0.05f; // 20 Hz matching virtual-pipe water solver
+    waterwheelAccum_ = std::min(waterwheelAccum_ + dt, 0.25f);
+    const WaterwheelParams params{};
+    const bool overworldHm = world_ && world_->isHeightmapMode() && activeLayer_.type == WorldLayerType::Overworld;
+    while (waterwheelAccum_ >= kFixedDt) {
+        waterwheelAccum_ -= kFixedDt;
+        for (WaterwheelState& wh : waterwheels_) {
+            WaterwheelFlowInput in{};
+            if (overworldHm) {
+                const ChunkCoord c = worldToChunkCoord(wh.worldPos.x, 0.0f, wh.worldPos.z);
+                const ColumnCoord col{c.x, c.z};
+                in.inActiveWindow = world_->isColumnInActiveWaterWindow(col);
+                if (in.inActiveWindow) {
+                    const WaterFlowSample center = world_->sampleWaterFlow(wh.worldPos.x, wh.worldPos.z);
+                    const glm::vec2 dir = wh.channelDirXZ();
+                    const WaterFlowSample up = world_->sampleWaterFlow(
+                        wh.worldPos.x - dir.x * params.sampleOffset,
+                        wh.worldPos.z - dir.y * params.sampleOffset);
+                    const WaterFlowSample down = world_->sampleWaterFlow(
+                        wh.worldPos.x + dir.x * params.sampleOffset,
+                        wh.worldPos.z + dir.y * params.sampleOffset);
+                    in.waterDepth = center.waterDepth;
+                    in.dischargeXZ = center.dischargeXZ;
+                    in.surfaceUp = up.loaded ? up.surfaceY : center.surfaceY;
+                    in.surfaceDown = down.loaded ? down.surfaceY : center.surfaceY;
+                }
+            } else {
+                in.inActiveWindow = false;
+            }
+            stepWaterwheel(wh, in, kFixedDt, params);
+        }
+    }
 }
 
 void App::updateColony(f32 dt) {
@@ -990,8 +1656,6 @@ void App::updateColony(f32 dt) {
                         targetTree->falling = true;
                         targetTree->fallProgress = 0.0f;
                         choppedTreeKeys_.insert(targetTree->key);
-                        pendingTreeRegrowth_.push_back(
-                            PendingTreeRegrowth{targetTree->key, targetTree->column, placementFromTree(*targetTree), 14.0f});
 
                         const i32 bonus = static_cast<i32>(npc->stats.woodcuttingSkill / 2U);
                         const i32 yield = std::max(1, targetTree->woodYield + bonus);
@@ -1046,18 +1710,48 @@ void App::clearWorldEntities(bool destroyMobs) {
         }
         colony_.clear();
         savedOverworldBuilds_.clear();
+        mineShafts_.clear();
+        mineExitPositions_.clear();
+        mineTorchesByFloor_.clear();
+        persistentMineEditsByFloor_.clear();
+        exploredMineCellsByFloor_.clear();
+        lastMineFogRevealXZ_ = glm::vec2{1e9f, 1e9f};
+        mineShaftCount_ = 0;
+        torchCount_ = 8;
+        inventory_.clear();
+        cursorHeldItem_.clear();
     }
+    targetedMineShaft_.reset();
     for (const entt::entity e : registry_.view<TreeEntity>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<FelledLogEntity>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<TreeStumpEntity>()) {
         registry_.destroy(e);
     }
     for (const entt::entity e : registry_.view<DroppedItem>()) {
         registry_.destroy(e);
     }
     clearBuildPieces();
+    waterwheels_.clear();
+    waterwheelUi_.close();
+    waterwheelAccum_ = 0.0f;
+    for (const entt::entity e : registry_.view<BoulderEntity>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<BuildBlueprintEntity>()) {
+        registry_.destroy(e);
+    }
     spawnedTreeColumns_.clear();
+    foragedColumns_.clear();
+    boulderColumns_.clear();
+    brokenBoulderKeys_.clear();
     choppedTreeKeys_.clear();
     pendingTreeRegrowth_.clear();
     targetedHit_.reset();
+    targetedDrop_ = entt::null;
     terrainHit_.reset();
     targetedCrate_.reset();
 }
@@ -1140,6 +1834,8 @@ void App::spawnInitialOverworldContent(i32 spawnX, i32 spawnZ) {
         const f32 my = hmY.has_value() ? (*hmY + 1.5f) : static_cast<f32>(fallbackY);
         spawnCubeMob(glm::vec3{static_cast<f32>(mx) + 0.5f, my, static_cast<f32>(mz) + 0.5f});
     }
+
+    syncForageWithWorld();
 }
 
 void App::beginWorldSession(GameMode mode, bool showLoadingScreen) {
@@ -1419,6 +2115,18 @@ void App::updateWoodDebris(f32 dt) {
             continue;
         }
         deb.velocity.y = std::max(deb.velocity.y - 18.0f * dt, -20.0f);
+        if (world_->isHeightmapMode()) {
+            const WaterFlowSample flow = world_->sampleWaterFlow(deb.position.x, deb.position.z);
+            if (flow.loaded && flow.waterDepth >= 0.14f && deb.position.y <= flow.surfaceY + 0.05f) {
+                const f32 buoyTarget = flow.surfaceY - 0.05f;
+                const f32 sub = std::clamp(buoyTarget - deb.position.y, 0.0f, 0.8f);
+                deb.velocity.y = std::clamp(deb.velocity.y + (20.0f + sub * 24.0f) * dt, -2.5f, 2.5f);
+                const glm::vec2 targetVel = flow.velocityXZ * 0.85f;
+                const f32 drag = 1.0f - std::exp(-5.0f * dt);
+                deb.velocity.x += (targetVel.x - deb.velocity.x) * drag;
+                deb.velocity.z += (targetVel.y - deb.velocity.z) * drag;
+            }
+        }
         deb.position += deb.velocity * dt;
 
         // Land & bounce on BOTH terrain heightmap and placed Floors/Ramps/Roofs
@@ -1458,6 +2166,18 @@ void App::updateWoodDebris(f32 dt) {
             continue;
         }
         fc.velocity.y = std::max(fc.velocity.y - 17.5f * dt, -20.0f);
+        if (world_->isHeightmapMode()) {
+            const WaterFlowSample flow = world_->sampleWaterFlow(fc.position.x, fc.position.z);
+            if (flow.loaded && flow.waterDepth >= 0.14f && fc.position.y <= flow.surfaceY + fc.halfHeight * 0.35f) {
+                const f32 buoyTarget = flow.surfaceY - 0.05f;
+                const f32 sub = std::clamp(buoyTarget - (fc.position.y - fc.halfHeight * 0.5f), 0.0f, 1.0f);
+                fc.velocity.y = std::clamp(fc.velocity.y + (18.0f + sub * 20.0f) * dt, -2.5f, 2.2f);
+                const glm::vec2 targetVel = flow.velocityXZ * 0.85f;
+                const f32 drag = 1.0f - std::exp(-3.5f * dt);
+                fc.velocity.x += (targetVel.x - fc.velocity.x) * drag;
+                fc.velocity.z += (targetVel.y - fc.velocity.z) * drag;
+            }
+        }
         fc.position += fc.velocity * dt;
         fc.euler += fc.angularVel * dt;
 
@@ -1490,37 +2210,414 @@ void App::updateWoodDebris(f32 dt) {
     }
 }
 
+void App::spawnCarriedLogOnGround(const CarriedLogSlot& slot, const glm::vec3& pos, const glm::vec3& throwDir) {
+    const glm::vec2 dirXZ = (glm::length(glm::vec2{throwDir.x, throwDir.z}) > 1e-4f)
+        ? glm::normalize(glm::vec2{throwDir.x, throwDir.z})
+        : glm::vec2{1.0f, 0.0f};
+    FelledLogEntity fle{};
+    fle.log = makeFelledTrunkFromTree(
+        pos, slot.length, slot.radius, dirXZ, 3, slot.species, 0, false);
+    fle.log.treeSeed = slot.treeSeed;
+    fle.log.hasCanopy = false;
+    fle.hasCanopy = false;
+    fle.log.centerPos = pos;
+    fle.log.orientation = glm::angleAxis(1.5708f, glm::normalize(glm::vec3{-dirXZ.y, 0.0f, dirXZ.x}));
+    fle.log.linearVel = glm::vec3{dirXZ.x * 2.4f, 1.4f, dirXZ.y * 2.4f};
+    fle.log.angularVel = glm::vec3{0.0f, 0.5f, 0.0f};
+    fle.log.syncEndpoints();
+    fle.light = packLight(0, 0, 0, 15);
+    SliceMesh base = makeTaperedPrismSliceMesh(slot.radius, slot.radius * 0.94f, slot.length, 4);
+    translateSliceMesh(base, glm::vec3{0.0f, -slot.length * 0.5f, 0.0f});
+    fle.slicedMesh = renderer_->uploadSlicedMesh(base);
+    fle.slicedCpu = std::move(base);
+    fle.hasSlicedMesh = !fle.slicedMesh.empty();
+    registry_.emplace<FelledLogEntity>(registry_.create(), std::move(fle));
+}
+
+bool App::tryPickupTargetedLog() {
+    if (activeLayer_.type != WorldLayerType::Overworld) {
+        return false;
+    }
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    if (ctrl.carriedLogCount >= static_cast<i32>(ctrl.carriedLogs.size())) {
+        return false;
+    }
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 rayOrigin = transform.position;
+    const glm::vec3 rayDir = transform.forward();
+
+    f32 bestDist = 5.6f;
+    entt::entity bestEnt{entt::null};
+    for (const auto [e, fle] : registry_.view<FelledLogEntity>().each()) {
+        if (fle.hasCanopy || fle.log.hasCanopy) {
+            continue; // Only bucked logs (without canopy) can be carried on shoulder!
+        }
+        if (const auto hit = raycastFelledLog(rayOrigin, rayDir, bestDist, fle.log)) {
+            bestDist = hit->distance;
+            bestEnt = e;
+        }
+    }
+    if (bestEnt == entt::null) {
+        return false;
+    }
+    const auto& fle = registry_.get<FelledLogEntity>(bestEnt);
+    CarriedLogSlot slot{};
+    slot.species = fle.log.species;
+    slot.treeSeed = fle.log.treeSeed;
+    slot.radius = fle.log.radius;
+    slot.length = std::clamp(fle.log.length, 1.4f, 2.5f);
+    ctrl.carriedLogs[static_cast<std::size_t>(ctrl.carriedLogCount++)] = slot;
+    registry_.destroy(bestEnt);
+
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "Carrying Log (%d/1) | [B] Build Pillar/Beam | [G] Drop", ctrl.carriedLogCount);
+    chat_.addMessage(buf, glm::vec3{0.82f, 0.94f, 0.62f}, elapsedSec_);
+    return true;
+}
+
+bool App::tryDropCarriedLog() {
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    if (ctrl.carriedLogCount <= 0) {
+        return false;
+    }
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 rayOrigin = transform.position;
+    const glm::vec3 rayDir = transform.forward();
+    const CarriedLogSlot slot = ctrl.carriedLogs[static_cast<std::size_t>(--ctrl.carriedLogCount)];
+    const f32 rad = 0.1875f; // Canonical 0.375m log diameter
+    const f32 diam = rad * 2.0f;
+
+    // 1. Raycast existing resting FelledLogs for crisp snap-stacking!
+    f32 bestLogDist = 6.5f;
+    entt::entity snapLogEnt = entt::null;
+    glm::vec3 snapHitPt{0.0f};
+    for (const auto [e, fle] : registry_.view<const FelledLogEntity>().each()) {
+        if (fle.log.splitsRemaining > 0) continue; // Only snap onto bucked logs
+        if (const auto hit = raycastFelledLog(rayOrigin, rayDir, bestLogDist, fle.log)) {
+            bestLogDist = hit->distance;
+            snapLogEnt = e;
+            snapHitPt = hit->point;
+        }
+    }
+
+    // 2. Raycast terrain fallback
+    glm::vec3 groundPos = transform.position + transform.forwardXZ() * 1.85f;
+    if (const auto h = world_->sampleHeightmapY(groundPos.x, groundPos.z); h.has_value()) {
+        groundPos.y = *h + rad;
+    }
+    for (f32 t = 1.0f; t <= 6.5f; t += 0.25f) {
+        const glm::vec3 p = rayOrigin + rayDir * t;
+        if (const auto h = world_->sampleHeightmapY(p.x, p.z); h.has_value() && p.y <= *h) {
+            groundPos = glm::vec3{p.x, *h + rad, p.z};
+            break;
+        }
+    }
+
+    glm::vec3 placePos = groundPos;
+    // 2. Raycast terrain fallback (rotates in 45-deg steps via [R]!)
+    const f32 yawBase = std::atan2(transform.forwardXZ().x, transform.forwardXZ().z) + 1.57079633f;
+    const f32 yawStep = static_cast<f32>(buildRotOffset_ & 7U) * 0.78539816f; // pi/4 = 45 deg
+    glm::quat placeOrient = glm::angleAxis(yawBase + yawStep, glm::vec3{0.0f, 1.0f, 0.0f}) *
+                            glm::angleAxis(1.57079633f, glm::vec3{1.0f, 0.0f, 0.0f});
+    bool snapped = false;
+
+    if (snapLogEnt != entt::null) {
+        const auto& base = registry_.get<const FelledLogEntity>(snapLogEnt).log;
+        glm::vec3 axis = base.posB - base.posA;
+        if (glm::length(axis) > 1e-4f) {
+            axis = glm::normalize(axis);
+        } else {
+            axis = glm::vec3{1.0f, 0.0f, 0.0f};
+        }
+        glm::vec3 sideXZ = glm::cross(axis, glm::vec3{0.0f, 1.0f, 0.0f});
+        sideXZ.y = 0.0f;
+        if (glm::length(sideXZ) > 1e-4f) {
+            sideXZ = glm::normalize(sideXZ);
+        } else {
+            sideXZ = glm::vec3{0.0f, 0.0f, 1.0f};
+        }
+
+        const f32 relY = snapHitPt.y - base.centerPos.y;
+        const f32 relSide = glm::dot(snapHitPt - base.centerPos, sideXZ);
+        if (relY > rad * 0.35f) {
+            // Stack neatly ON TOP of the aimed log!
+            placePos = base.centerPos + glm::vec3{0.0f, diam + 0.01f, 0.0f};
+        } else {
+            // Snap cleanly SIDE-BY-SIDE parallel to the aimed log!
+            const f32 sign = (relSide >= 0.0f) ? 1.0f : -1.0f;
+            placePos = base.centerPos + sideXZ * (sign * (diam + 0.015f));
+            if (const auto h = world_->sampleHeightmapY(placePos.x, placePos.z); h.has_value()) {
+                placePos.y = std::max(placePos.y, *h + rad);
+            }
+        }
+        placeOrient = base.orientation;
+        snapped = true;
+    }
+
+    // Spawn gently with ZERO bounce/spin so stacked log piles stay rock-solid!
+    const entt::entity e = registry_.create();
+    FelledLogEntity fle{};
+    fle.log.centerPos = placePos;
+    fle.log.orientation = placeOrient;
+    fle.log.linearVel = glm::vec3{0.0f};
+    fle.log.angularVel = glm::vec3{0.0f};
+    fle.log.length = std::clamp(slot.length, 2.80f, 3.20f);
+    fle.log.radius = rad;
+    fle.log.crownRadius = rad;
+    fle.log.mass = 18.0f;
+    fle.log.hasCanopy = false;
+    fle.log.maxHp = 6;
+    fle.log.hp = 6;
+    fle.log.splitsRemaining = 0;
+    fle.log.woodYield = 2;
+    fle.log.species = slot.species;
+    fle.log.treeSeed = slot.treeSeed;
+    fle.log.syncEndpoints();
+    fle.light = packLight(0, 0, 0, 15);
+    fle.hasCanopy = false;
+    SliceMesh basePrism = makeTaperedPrismSliceMesh(rad, rad * 0.98f, fle.log.length, 4);
+    translateSliceMesh(basePrism, glm::vec3{0.0f, -fle.log.length * 0.5f, 0.0f});
+    fle.slicedMesh = renderer_->uploadSlicedMesh(basePrism);
+    fle.slicedCpu = std::move(basePrism);
+    fle.hasSlicedMesh = !fle.slicedMesh.empty();
+    registry_.emplace<FelledLogEntity>(e, std::move(fle));
+
+    chat_.addMessage(
+        snapped ? "Stacked log cleanly!" : "Placed log on ground.",
+        glm::vec3{0.82f, 0.94f, 0.62f},
+        elapsedSec_);
+    return true;
+}
+
+std::optional<entt::entity> App::raycastBlueprints(const glm::vec3& origin, const glm::vec3& rawDir, f32 maxDist) const noexcept {
+    const f32 len = glm::length(rawDir);
+    if (len < 1e-6f) {
+        return std::nullopt;
+    }
+    const glm::vec3 dir = rawDir / len;
+    f32 bestT = maxDist;
+    std::optional<entt::entity> bestEnt;
+    for (const auto [e, bp] : registry_.view<const BuildBlueprintEntity>().each()) {
+        const f32 half = (bp.key.type == BuildPieceType::Pillar) ? 0.35f : (kBuildGridSize * 0.5f);
+        const f32 hMax = (bp.key.type == BuildPieceType::Floor) ? (kBuildThickness + 0.35f) : kBuildWallHeight;
+        glm::vec3 bMin = bp.worldCenter + glm::vec3{-half, 0.0f, -half};
+        glm::vec3 bMax = bp.worldCenter + glm::vec3{ half, hMax,  half};
+        if (isWallLikePiece(bp.key.type)) {
+            const f32 ex = (bp.key.rot == 3U) ? 0.30f : half;
+            const f32 ez = (bp.key.rot == 3U) ? half : 0.30f;
+            bMin = bp.worldCenter + glm::vec3{-ex, 0.0f, -ez};
+            bMax = bp.worldCenter + glm::vec3{ ex, hMax,  ez};
+        }
+        f32 tMin = 0.0f;
+        f32 tMax = bestT;
+        bool hit = true;
+        for (int a = 0; a < 3; ++a) {
+            if (std::abs(dir[a]) < 1e-6f) {
+                if (origin[a] < bMin[a] || origin[a] > bMax[a]) { hit = false; break; }
+            } else {
+                const f32 inv = 1.0f / dir[a];
+                f32 t0 = (bMin[a] - origin[a]) * inv;
+                f32 t1 = (bMax[a] - origin[a]) * inv;
+                if (t0 > t1) std::swap(t0, t1);
+                tMin = std::max(tMin, t0);
+                tMax = std::min(tMax, t1);
+                if (tMin > tMax) { hit = false; break; }
+            }
+        }
+        if (hit && tMin >= 0.0f && tMin < bestT) {
+            bestT = tMin;
+            bestEnt = e;
+        }
+    }
+    return bestEnt;
+}
+
+bool App::tryDepositIntoTargetedBlueprint() {
+    if (!world_->isHeightmapMode()) {
+        return false;
+    }
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    const auto hitEntOpt = raycastBlueprints(transform.position, transform.forward(), 7.5f);
+    if (!hitEntOpt.has_value()) {
+        return false;
+    }
+    auto& bp = registry_.get<BuildBlueprintEntity>(*hitEntOpt);
+    if (bp.material == BuildMaterial::Wood) {
+        if (ctrl.carriedLogCount <= 0) {
+            chat_.addMessage("Carry a log ([F] on a cut log) to build this blueprint!", glm::vec3{1.0f, 0.72f, 0.42f}, elapsedSec_);
+            return true;
+        }
+        const CarriedLogSlot used = ctrl.carriedLogs[static_cast<std::size_t>(--ctrl.carriedLogCount)];
+        bp.depositedLogs.push_back(used);
+        bp.hasWoodSpecies = true;
+        bp.woodSpecies = used.species;
+        bp.woodTreeSeed = used.treeSeed;
+    } else {
+        const ResourceId res = buildMaterialToResource(bp.material);
+        if (!materials_.consume(res, 1)) {
+            char buf[64]{};
+            std::snprintf(buf, sizeof(buf), "Need 1 %s to build!", resourceName(res));
+            chat_.addMessage(buf, glm::vec3{1.0f, 0.62f, 0.42f}, elapsedSec_);
+            return true;
+        }
+    }
+    bp.filledCount += 1;
+
+    if (bp.filledCount >= bp.requiredCount) {
+        // Promote Blueprint -> real solid BuildPieceEntity!
+        BuildPieceData piece{};
+        piece.key = bp.key;
+        piece.material = bp.material;
+        piece.hasWoodSpecies = bp.hasWoodSpecies;
+        piece.woodSpecies = bp.woodSpecies;
+        piece.woodTreeSeed = bp.woodTreeSeed;
+        piece.worldCenter = bp.worldCenter;
+        piece.yawRad = bp.yawRad;
+        piece.woodCost = bp.requiredCount;
+        piece.stability = bp.stability;
+        piece.volume = makeBuildPieceVolume(piece.key.type);
+        const BuildPieceMeshData cpuMesh = buildPieceVolumeMesh(piece.volume);
+        BuildPieceGpuMesh gpuMesh = renderer_->uploadBuildPieceMesh(cpuMesh);
+        const entt::entity e = registry_.create();
+        registry_.emplace<BuildPieceEntity>(e, BuildPieceEntity{piece, std::move(gpuMesh)});
+        buildPieces_.emplace(piece.key, std::move(piece));
+        buildPieceEntities_.emplace(bp.key, e);
+        registry_.destroy(*hitEntOpt);
+        world_->notifyWaterBarrierChanged();
+        if (bp.material == BuildMaterial::Wood && bp.hasWoodSpecies) {
+            char buf[80]{};
+            std::snprintf(buf, sizeof(buf), "%s structure completed!", treeSpeciesName(bp.woodSpecies));
+            chat_.addMessage(buf, glm::vec3{0.55f, 0.94f, 0.62f}, elapsedSec_);
+        } else {
+            chat_.addMessage("Structure completed!", glm::vec3{0.55f, 0.94f, 0.62f}, elapsedSec_);
+        }
+    } else {
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf), "Blueprint: %d/%d %s",
+                      bp.filledCount, bp.requiredCount,
+                      (bp.material == BuildMaterial::Wood)
+                          ? (bp.hasWoodSpecies ? treeSpeciesName(bp.woodSpecies) : "Logs")
+                          : buildMaterialName(bp.material));
+        chat_.addMessage(buf, glm::vec3{0.78f, 0.90f, 1.0f}, elapsedSec_);
+    }
+    return true;
+}
+
+bool App::tryRemoveTargetedBlueprint() {
+    const auto& transform = registry_.get<Transform>(playerEntity_);
+    const auto hitEntOpt = raycastBlueprints(transform.position, transform.forward(), 10.0f);
+    if (!hitEntOpt.has_value()) {
+        return false;
+    }
+    const auto bp = registry_.get<BuildBlueprintEntity>(*hitEntOpt);
+    if (bp.filledCount > 0) {
+        if (bp.material == BuildMaterial::Wood) {
+            for (i32 i = 0; i < bp.filledCount; ++i) {
+                CarriedLogSlot slot{};
+                if (static_cast<std::size_t>(i) < bp.depositedLogs.size()) {
+                    slot = bp.depositedLogs[static_cast<std::size_t>(i)];
+                } else {
+                    slot.species = bp.hasWoodSpecies ? bp.woodSpecies : TreeSpecies::Oak;
+                    slot.treeSeed = bp.woodTreeSeed;
+                    slot.radius = 0.24f;
+                    slot.length = 1.9f;
+                }
+                const f32 ang = static_cast<f32>(i) * 1.57f;
+                spawnCarriedLogOnGround(
+                    slot,
+                    bp.worldCenter + glm::vec3{std::cos(ang) * 0.45f, 0.6f + static_cast<f32>(i) * 0.35f, std::sin(ang) * 0.45f},
+                    glm::vec3{std::cos(ang), 0.0f, std::sin(ang)});
+            }
+        } else {
+            materials_.add(buildMaterialToResource(bp.material), bp.filledCount);
+        }
+    }
+    registry_.destroy(*hitEntOpt);
+    chat_.addMessage("Blueprint removed.", glm::vec3{0.82f, 0.84f, 0.88f}, elapsedSec_);
+    return true;
+}
+
 void App::tryPlaceBuildPiece() {
     if (!world_->isHeightmapMode() || !buildMode_ || !buildPreview_.has_value()) {
         return;
     }
-    const ResourceId matRes = buildMaterialToResource(activeBuildMaterial_);
-    const i32 cost = buildPieceWoodCost(activeBuildType_);
-    if (!materials_.has(matRes, cost)) {
-        char buf[96]{};
-        std::snprintf(buf, sizeof(buf), "Need %d %s (Have: %d)!", cost, resourceName(matRes), materials_.get(matRes));
-        chat_.addMessage(buf, glm::vec3{1.0f, 0.62f, 0.42f}, elapsedSec_);
-        placeCooldown_ = 0.28f;
-        return;
-    }
     if (!buildPreview_->valid) {
+        if (buildPreview_->rejectReason != nullptr) {
+            chat_.addMessage(
+                std::string("Cannot place: ") + buildPreview_->rejectReason,
+                glm::vec3{1.0f, 0.56f, 0.42f},
+                elapsedSec_);
+        }
         return;
     }
 
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
     BuildPieceData piece = buildPreview_->piece;
-    piece.material = activeBuildMaterial_;
-    piece.woodCost = cost;
+    const bool logFrame = isLogFramePiece(piece.key.type);
+
+    if (logFrame && (ctrl.carriedLogCount > 0 || activeBuildMaterial_ == BuildMaterial::Wood)) {
+        if (ctrl.carriedLogCount <= 0) {
+            chat_.addMessage("Carry a log ([F] on a cut log) to place Pillar/Beam!", glm::vec3{1.0f, 0.72f, 0.42f}, elapsedSec_);
+            return;
+        }
+        const CarriedLogSlot used = ctrl.carriedLogs[static_cast<std::size_t>(--ctrl.carriedLogCount)];
+        piece.material = BuildMaterial::Wood;
+        piece.hasWoodSpecies = true;
+        piece.woodSpecies = used.species;
+        piece.woodTreeSeed = used.treeSeed;
+        piece.woodCost = 1;
+    } else if (activeBuildMaterial_ == BuildMaterial::Wood) {
+        const i32 cost = buildPieceWoodCost(piece.key.type);
+        if (!materials_.consume(ResourceId::WoodPlank, cost)) {
+            char buf[96]{};
+            std::snprintf(buf, sizeof(buf), "Need %d Wood Plank(s) (Have %d) — chop a cut log again!",
+                          cost, materials_.get(ResourceId::WoodPlank));
+            chat_.addMessage(buf, glm::vec3{1.0f, 0.64f, 0.42f}, elapsedSec_);
+            return;
+        }
+        piece.material = BuildMaterial::Wood;
+        piece.woodCost = cost;
+        if (hasLastPlankSpecies_) {
+            piece.hasWoodSpecies = true;
+            piece.woodSpecies = lastPlankSpecies_;
+            piece.woodTreeSeed = lastPlankSeed_;
+        }
+    } else {
+        const ResourceId res = buildMaterialToResource(activeBuildMaterial_);
+        const i32 cost = buildPieceWoodCost(piece.key.type);
+        if (!materials_.consume(res, cost)) {
+            char buf[80]{};
+            std::snprintf(buf, sizeof(buf), "Need %d %s (Have %d)!",
+                          cost, resourceName(res), materials_.get(res));
+            chat_.addMessage(buf, glm::vec3{1.0f, 0.64f, 0.42f}, elapsedSec_);
+            return;
+        }
+        piece.material = activeBuildMaterial_;
+        piece.woodCost = cost;
+    }
+
     piece.volume = makeBuildPieceVolume(piece.key.type);
     const BuildPieceMeshData cpuMesh = buildPieceVolumeMesh(piece.volume);
     BuildPieceGpuMesh gpuMesh = renderer_->uploadBuildPieceMesh(cpuMesh);
-
+    const BuildCellKey key = piece.key;
     const entt::entity e = registry_.create();
     registry_.emplace<BuildPieceEntity>(e, BuildPieceEntity{piece, std::move(gpuMesh)});
-    buildPieces_.emplace(piece.key, std::move(piece));
-    buildPieceEntities_.emplace(buildPreview_->piece.key, e);
+    buildPieces_.emplace(key, std::move(piece));
+    buildPieceEntities_.emplace(key, e);
     world_->notifyWaterBarrierChanged();
-    static_cast<void>(materials_.consume(matRes, cost));
-    placeCooldown_ = 0.20f;
+
+    char buf[96]{};
+    if (buildPieces_.at(key).material == BuildMaterial::Wood && buildPieces_.at(key).hasWoodSpecies) {
+        std::snprintf(buf, sizeof(buf), "Placed %s %s!",
+                      treeSpeciesName(buildPieces_.at(key).woodSpecies),
+                      buildPieceName(key.type, BuildMaterial::Wood));
+    } else {
+        std::snprintf(buf, sizeof(buf), "Placed %s!",
+                      buildPieceName(key.type, buildPieces_.at(key).material));
+    }
+    chat_.addMessage(buf, glm::vec3{0.55f, 0.94f, 0.62f}, elapsedSec_);
+    placeCooldown_ = 0.22f;
 }
 
 void App::tryChiselAddVoxel() {
@@ -1746,6 +2843,9 @@ void App::switchWorldLayer(WorldLayerId targetLayer, const glm::vec3& spawnPos) 
     if (leavingOverworld && !buildPieces_.empty()) {
         savedOverworldBuilds_ = buildPieces_;
     }
+    if (activeLayer_.type == WorldLayerType::Mine && world_ && world_->isDualHeightmapMode()) {
+        persistentMineEditsByFloor_[activeLayer_.floor] = world_->mineCellEdits();
+    }
 
     activeLayer_ = targetLayer;
     WorldConfig layerCfg = config_.world;
@@ -1768,19 +2868,53 @@ void App::switchWorldLayer(WorldLayerId targetLayer, const glm::vec3& spawnPos) 
     for (const entt::entity e : registry_.view<TreeEntity>()) {
         registry_.destroy(e);
     }
+    for (const entt::entity e : registry_.view<FelledLogEntity>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<TreeStumpEntity>()) {
+        registry_.destroy(e);
+    }
     for (const entt::entity e : registry_.view<DroppedItem>()) {
         registry_.destroy(e);
     }
     clearBuildPieces();
+    waterwheels_.clear();
+    waterwheelUi_.close();
+    waterwheelAccum_ = 0.0f;
+    for (const entt::entity e : registry_.view<BoulderEntity>()) {
+        registry_.destroy(e);
+    }
+    for (const entt::entity e : registry_.view<BuildBlueprintEntity>()) {
+        registry_.destroy(e);
+    }
     spawnedTreeColumns_.clear();
+    foragedColumns_.clear();
+    boulderColumns_.clear();
+    brokenBoulderKeys_.clear();
     choppedTreeKeys_.clear();
     pendingTreeRegrowth_.clear();
     targetedHit_.reset();
+    targetedDrop_ = entt::null;
     terrainHit_.reset();
     targetedCrate_.reset();
 
     // Spin up fresh World for the target layer (Overworld or Mine)
     world_ = std::make_unique<World>(layerCfg);
+    if (targetLayer.type == WorldLayerType::Mine) {
+        if (const auto it = persistentMineEditsByFloor_.find(targetLayer.floor);
+            it != persistentMineEditsByFloor_.end()) {
+            world_->importMineCellEdits(it->second);
+        }
+        mineExitPositions_.clear();
+        mineExitPositions_.reserve(mineShafts_.size());
+        for (const glm::vec3& sp : mineShafts_) {
+            world_->ensureMineShaftChamber(sp.x, sp.z, 6.5f);
+            mineExitPositions_.push_back(glm::vec3{sp.x, kMineBaseFloorY, sp.z});
+        }
+        persistentMineEditsByFloor_[targetLayer.floor] = world_->mineCellEdits();
+        lastMineFogRevealXZ_ = glm::vec2{1e9f, 1e9f};
+        revealMineFogAround(spawnPos.x, spawnPos.z, 14.0f);
+    }
     if (targetLayer.type == WorldLayerType::Overworld && !savedOverworldBuilds_.empty()) {
         restoreOverworldBuildEntities();
     }
@@ -1794,12 +2928,14 @@ void App::switchWorldLayer(WorldLayerId targetLayer, const glm::vec3& spawnPos) 
     transform.position = ctrl.body.eyePosition();
 
     if (targetLayer.type == WorldLayerType::Mine) {
-        char buf[128]{};
+        const MineBiome biome = mineBiomeForFloor(targetLayer.floor);
+        char buf[160]{};
         std::snprintf(
             buf,
             sizeof(buf),
-            "Entered Underground Mine (Floor %d). Press E on Mine Shaft to return to Overworld.",
-            targetLayer.floor);
+            "Entered Underground Layer %d (%s). LMB: Dig | [8]: Torch | [M]: Cave Map | [E] at Ladder to exit.",
+            targetLayer.floor,
+            mineBiomeName(biome));
         chat_.addMessage(buf, glm::vec3{1.0f, 0.85f, 0.40f}, elapsedSec_);
     } else {
         chat_.addMessage(
@@ -1809,30 +2945,269 @@ void App::switchWorldLayer(WorldLayerId targetLayer, const glm::vec3& spawnPos) 
     }
 }
 
+void App::tryPlaceMineShaft() {
+    if (!world_ || !world_->isHeightmapMode() || activeLayer_.type != WorldLayerType::Overworld) {
+        return;
+    }
+    if (!terrainHit_.has_value()) {
+        return;
+    }
+    if (mineShaftCount_ <= 0) {
+        chat_.addMessage(
+            "No Mine Shaft! Open [C] to craft one (8 Stone).",
+            glm::vec3{1.0f, 0.72f, 0.45f}, elapsedSec_);
+        return;
+    }
+    --mineShaftCount_;
+    mineShafts_.push_back(terrainHit_->point);
+    placeCooldown_ = 0.28f;
+    chat_.addMessage(
+        "Placed Mine Shaft! Aim + [E] to enter Mine | [Shift+X] pick up",
+        glm::vec3{0.62f, 0.94f, 0.88f}, elapsedSec_);
+}
+
+bool App::tryRemoveMineShaft() {
+    if (!world_ || !world_->isHeightmapMode() || !targetedMineShaft_.has_value()) {
+        return false;
+    }
+    const std::size_t idx = *targetedMineShaft_;
+    if (idx >= mineShafts_.size()) {
+        targetedMineShaft_.reset();
+        return false;
+    }
+    mineShafts_.erase(mineShafts_.begin() + static_cast<std::ptrdiff_t>(idx));
+    targetedMineShaft_.reset();
+    ++mineShaftCount_;
+    chat_.addMessage("Picked up Mine Shaft (+1).", glm::vec3{0.82f, 0.92f, 0.62f}, elapsedSec_);
+    return true;
+}
+
+void App::updateTargetedMineShaft() {
+    targetedMineShaft_.reset();
+    if (!world_) {
+        return;
+    }
+    const auto& cam = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 rayOrigin = cam.position;
+    const glm::vec3 rayDir = glm::normalize(cam.forward());
+
+    if (world_->isHeightmapMode() && activeLayer_.type == WorldLayerType::Overworld && !mineShafts_.empty()) {
+        f32 bestDist = 6.5f;
+        for (std::size_t i = 0; i < mineShafts_.size(); ++i) {
+            const glm::vec3 center = mineShafts_[i] + glm::vec3{0.0f, 0.55f, 0.0f};
+            const glm::vec3 oc = center - rayOrigin;
+            const f32 proj = glm::dot(oc, rayDir);
+            if (proj > 0.0f && proj < bestDist) {
+                const f32 perpSq = glm::dot(oc, oc) - proj * proj;
+                if (perpSq <= 1.25f * 1.25f) {
+                    bestDist = proj;
+                    targetedMineShaft_ = i;
+                }
+            }
+        }
+    } else if (world_->isDualHeightmapMode() && activeLayer_.type == WorldLayerType::Mine && !mineExitPositions_.empty()) {
+        f32 bestDist = 7.0f;
+        for (std::size_t i = 0; i < mineExitPositions_.size(); ++i) {
+            if (const auto fy = world_->sampleMineFloorY(mineExitPositions_[i].x, mineExitPositions_[i].z); fy.has_value()) {
+                mineExitPositions_[i].y = *fy;
+            }
+            const glm::vec3 center = mineExitPositions_[i] + glm::vec3{0.0f, 1.55f, 0.0f};
+            const glm::vec3 oc = center - rayOrigin;
+            const f32 proj = glm::dot(oc, rayDir);
+            if (proj > 0.0f && proj < bestDist) {
+                const f32 perpSq = glm::dot(oc, oc) - proj * proj;
+                if (perpSq <= 1.35f * 1.35f) {
+                    bestDist = proj;
+                    targetedMineShaft_ = i;
+                }
+            }
+        }
+    }
+}
+
+void App::tryPlaceTorch() {
+    if (!world_ || !world_->isDualHeightmapMode()) {
+        return;
+    }
+    if (torchCount_ <= 0) {
+        chat_.addMessage("No Torches! Open [C] to craft Torch x4 (1 Wood).",
+                         glm::vec3{1.0f, 0.72f, 0.45f}, elapsedSec_);
+        return;
+    }
+    const auto& cam = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 fwd = glm::normalize(cam.forward());
+    glm::vec3 placePos = cam.position + fwd * 2.4f;
+    for (f32 d = 1.2f; d <= 4.2f; d += 0.35f) {
+        const glm::vec3 p = cam.position + fwd * d;
+        const auto fy = world_->sampleMineFloorY(p.x, p.z);
+        const auto cy = world_->sampleMineCeilingY(p.x, p.z);
+        if (!fy.has_value() || !cy.has_value()) break;
+        if ((*cy - *fy) <= kMineClearanceThreshold + 0.25f) {
+            break;
+        }
+        placePos = glm::vec3{p.x, *fy, p.z};
+    }
+    if (const auto fy = world_->sampleMineFloorY(placePos.x, placePos.z); fy.has_value()) {
+        placePos.y = *fy;
+    } else {
+        placePos.y = kMineBaseFloorY;
+    }
+    --torchCount_;
+    mineTorchesByFloor_[activeLayer_.floor].push_back(placePos);
+    revealMineFogAround(placePos.x, placePos.z, 11.0f);
+    mapDirty_ = true;
+    placeCooldown_ = 0.22f;
+}
+
+void App::revealMineFogAround(f32 wx, f32 wz, f32 radius) {
+    if (activeLayer_.type != WorldLayerType::Mine || radius <= 0.5f) {
+        return;
+    }
+    auto& explored = exploredMineCellsByFloor_[activeLayer_.floor];
+    const i32 minQx = static_cast<i32>(std::floor((wx - radius) * 0.5f));
+    const i32 maxQx = static_cast<i32>(std::ceil((wx + radius) * 0.5f));
+    const i32 minQz = static_cast<i32>(std::floor((wz - radius) * 0.5f));
+    const i32 maxQz = static_cast<i32>(std::ceil((wz + radius) * 0.5f));
+    const f32 rSq = radius * radius;
+    for (i32 qz = minQz; qz <= maxQz; ++qz) {
+        const f32 dz = (static_cast<f32>(qz) * 2.0f + 1.0f) - wz;
+        for (i32 qx = minQx; qx <= maxQx; ++qx) {
+            const f32 dx = (static_cast<f32>(qx) * 2.0f + 1.0f) - wx;
+            if (dx * dx + dz * dz <= rSq) {
+                const u64 key = (static_cast<u64>(static_cast<u32>(qx)) << 32) |
+                                static_cast<u64>(static_cast<u32>(qz));
+                explored.insert(key);
+            }
+        }
+    }
+}
+
+bool App::tryRemoveTorch() {
+    if (!world_ || !world_->isDualHeightmapMode()) {
+        return false;
+    }
+    auto tIt = mineTorchesByFloor_.find(activeLayer_.floor);
+    if (tIt == mineTorchesByFloor_.end() || tIt->second.empty()) {
+        return false;
+    }
+    auto& floorTorches = tIt->second;
+    const auto& cam = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 rayOrigin = cam.position;
+    const glm::vec3 rayDir = glm::normalize(cam.forward());
+    f32 bestDist = 5.5f;
+    std::optional<std::size_t> bestIdx;
+    for (std::size_t i = 0; i < floorTorches.size(); ++i) {
+        const glm::vec3 center = floorTorches[i] + glm::vec3{0.0f, 0.55f, 0.0f};
+        const glm::vec3 oc = center - rayOrigin;
+        const f32 proj = glm::dot(oc, rayDir);
+        if (proj > 0.0f && proj < bestDist) {
+            const f32 perpSq = glm::dot(oc, oc) - proj * proj;
+            if (perpSq <= 0.75f * 0.75f) {
+                bestDist = proj;
+                bestIdx = i;
+            }
+        }
+    }
+    if (!bestIdx.has_value()) {
+        return false;
+    }
+    floorTorches.erase(floorTorches.begin() + static_cast<std::ptrdiff_t>(*bestIdx));
+    ++torchCount_;
+    mapDirty_ = true;
+    chat_.addMessage("Picked up Torch (+1).", glm::vec3{0.96f, 0.84f, 0.55f}, elapsedSec_);
+    return true;
+}
+
+void App::tryMineCavernWall() {
+    if (!world_ || !world_->isDualHeightmapMode()) {
+        return;
+    }
+    const auto& cam = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 fwd = glm::normalize(cam.forward());
+    glm::vec3 hitPos = cam.position + fwd * 2.8f;
+    for (f32 d = 1.0f; d <= 4.4f; d += 0.35f) {
+        const glm::vec3 p = cam.position + fwd * d;
+        const auto fy = world_->sampleMineFloorY(p.x, p.z);
+        const auto cy = world_->sampleMineCeilingY(p.x, p.z);
+        if (fy.has_value() && cy.has_value() && (*cy - *fy) <= kMineClearanceThreshold + 0.15f) {
+            hitPos = p;
+            break;
+        }
+    }
+    const World::MineCarveResult res =
+        world_->carveMineDualHeightmap(hitPos.x, hitPos.z, 1.85f, 1U, registry_, *renderer_);
+    breakCooldown_ = 0.24f;
+    if (!res.hitWall) {
+        return;
+    }
+    if (!res.brokeThrough) {
+        return;
+    }
+    mapDirty_ = true;
+    const f32 dropY = world_->sampleMineFloorY(hitPos.x, hitPos.z).value_or(kMineBaseFloorY) + 0.55f;
+    BlockId dropBlock = BlockId::Stone;
+    if (res.brokenOreType == 1U) {
+        dropBlock = BlockId::OreCopper;
+    } else if (res.brokenOreType == 2U) {
+        dropBlock = BlockId::OreIron;
+    } else if (res.brokenOreType == 3U) {
+        materials_.add(ResourceId::GoldOre, 1);
+        chat_.addMessage("+1 Gold Ore (Crystal Vein)!", glm::vec3{0.42f, 0.96f, 1.00f}, elapsedSec_);
+    }
+
+    const entt::entity e = registry_.create();
+    DroppedItem drop{};
+    drop.block = dropBlock;
+    drop.amount = 1;
+    drop.position = glm::vec3{hitPos.x, dropY, hitPos.z};
+    drop.velocity = glm::vec3{-fwd.x * 1.4f, 2.4f, -fwd.z * 1.4f};
+    drop.yawRad = static_cast<f32>(elapsedSec_);
+    drop.angularVel = glm::vec3{2.2f, 2.6f, 1.8f};
+    drop.halfHeight = 0.16f;
+    drop.light = packLight(0, 0, 0, 15);
+    registry_.emplace<DroppedItem>(e, drop);
+}
+
 void App::tryInteractTargetedBlock() {
-    // Always prioritize opening targeted 9-slot Storage Crates before entering the Mine!
+    // Always prioritize inspecting placed Waterwheels and opening Storage Crates before Mine entry!
+    if (tryInspectWaterwheel()) {
+        return;
+    }
     if (targetedCrate_.has_value() && colony_.findCrate(targetedCrate_->crateId)) {
         openStorageUi(targetedCrate_->crateId);
         return;
     }
-
     const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
     if (world_->isHeightmapMode()) {
-        // In Valheim-style Overworld, pressing E while aiming at the ground (or holding MineShaft slot) enters the Voxel Mine!
-        if (terrainHit_.has_value() || ctrl.selectedBlock() == BlockId::MineShaft) {
-            overworldReturnPos_ = ctrl.body.position + glm::vec3{0.0f, 1.0f, 0.0f};
-            const i32 shaftX = terrainHit_.has_value()
-                ? static_cast<i32>(std::floor(terrainHit_->point.x))
-                : static_cast<i32>(std::floor(ctrl.body.position.x));
-            const i32 shaftZ = terrainHit_.has_value()
-                ? static_cast<i32>(std::floor(terrainHit_->point.z))
-                : static_cast<i32>(std::floor(ctrl.body.position.z));
-            const i32 shaftId = static_cast<i32>(
-                (static_cast<u32>(shaftX) * 73856093U) ^
-                (static_cast<u32>(shaftZ) * 83492791U));
+        if (targetedMineShaft_.has_value() && *targetedMineShaft_ < mineShafts_.size()) {
+            const glm::vec3 shaftPos = mineShafts_[*targetedMineShaft_];
+            overworldReturnPos_ = shaftPos + glm::vec3{0.0f, 0.6f, 2.2f};
+            // Drop into the continuous Core Keeper underground at the exact matching (x, z)
             switchWorldLayer(
-                WorldLayerId{WorldLayerType::Mine, shaftId & 0xFFFF, 1},
-                glm::vec3{2.5f, 20.1f, 0.5f});
+                WorldLayerId{WorldLayerType::Mine, 1, 1},
+                glm::vec3{shaftPos.x, kMineBaseFloorY + 1.0f, shaftPos.z + 2.2f});
+        }
+        return;
+    }
+    if (world_->isDualHeightmapMode()) {
+        if (targetedMineShaft_.has_value() && *targetedMineShaft_ < mineShafts_.size()) {
+            const glm::vec3 owShaft = mineShafts_[*targetedMineShaft_];
+            switchWorldLayer(
+                WorldLayerId{WorldLayerType::Overworld, 0, 0},
+                owShaft + glm::vec3{0.0f, 0.6f, 2.2f});
+            return;
+        }
+        // Fallback: pressing [E] while standing right next to any underground shaft exit ladder
+        for (std::size_t i = 0; i < mineExitPositions_.size() && i < mineShafts_.size(); ++i) {
+            const f32 d = std::hypot(
+                ctrl.body.position.x - mineExitPositions_[i].x,
+                ctrl.body.position.z - mineExitPositions_[i].z);
+            if (d <= 3.5f) {
+                switchWorldLayer(
+                    WorldLayerId{WorldLayerType::Overworld, 0, 0},
+                    mineShafts_[i] + glm::vec3{0.0f, 0.6f, 2.2f});
+                return;
+            }
         }
         return;
     }
@@ -1925,6 +3300,25 @@ CommandCallbacks App::makeCommandCallbacks() {
         return world_->spawnWaterSpring(ctrl.body.position.x, ctrl.body.position.z);
     };
     cb.reloadTextures = [this]() { reloadFoliageTextures(); };
+    cb.setWeather = [this](std::string_view modeStr) -> bool {
+        if (modeStr == "clear" || modeStr == "sun" || modeStr == "dry") {
+            weather_.setMode(WeatherMode::Clear);
+            return true;
+        }
+        if (modeStr == "light" || modeStr == "rain" || modeStr == "drizzle") {
+            weather_.setMode(WeatherMode::LightRain);
+            return true;
+        }
+        if (modeStr == "storm" || modeStr == "heavy") {
+            weather_.setMode(WeatherMode::HeavyStorm);
+            return true;
+        }
+        if (modeStr == "auto" || modeStr == "cycle") {
+            weather_.setMode(WeatherMode::Auto);
+            return true;
+        }
+        return false;
+    };
     return cb;
 }
 
@@ -2232,10 +3626,36 @@ void App::processEvents() {
                     break;
                 }
                 if (craftUi_.isOpen()) {
-                    if (event.button.button == SDL_BUTTON_LEFT &&
-                        craftUi_.onResourcesCloseDown(
-                            event.button.x, event.button.y, viewportWidth_, viewportHeight_)) {
-                        toggleCraftUi();
+                    if (event.button.button == SDL_BUTTON_LEFT) {
+                        const InventoryUiAction action = craftUi_.onInventoryMouseDown(
+                            event.button.x, event.button.y, viewportWidth_, viewportHeight_, inventory_);
+                        if (action.kind == InventoryUiActionKind::Close) {
+                            toggleCraftUi();
+                        } else if (action.kind == InventoryUiActionKind::ClickGridSlot) {
+                            inventory_.clickSlot(action.index, cursorHeldItem_);
+                        } else if (action.kind == InventoryUiActionKind::CraftOne ||
+                                   action.kind == InventoryUiActionKind::CraftFive) {
+                            const auto& recipes = defaultCraftRecipes();
+                            if (action.index < recipes.size()) {
+                                const CraftRecipe& rec = recipes[action.index];
+                                const i32 repeat = (action.kind == InventoryUiActionKind::CraftFive) ? 5 : 1;
+                                i32 craftedTimes = 0;
+                                for (i32 k = 0; k < repeat; ++k) {
+                                    if (!executeCraftRecipe(rec, inventory_)) {
+                                        break;
+                                    }
+                                    ++craftedTimes;
+                                }
+                                if (craftedTimes > 0) {
+                                    syncStateFromInventory();
+                                    char buf[112]{};
+                                    std::snprintf(buf, sizeof(buf), "Crafted %s x%d (Total: %d)",
+                                                  rec.name, rec.outputCount * craftedTimes,
+                                                  inventory_.countOf(rec.outputItem));
+                                    chat_.addMessage(buf, glm::vec3{0.62f, 0.94f, 0.88f}, elapsedSec_);
+                                }
+                            }
+                        }
                     }
                     break;
                 }
@@ -2314,6 +3734,26 @@ void App::processEvents() {
                     }
                     break;
                 }
+                if (waterwheelUi_.isOpen()) {
+                    if (event.button.button == SDL_BUTTON_LEFT) {
+                        bool closeClicked = false;
+                        const auto chosenLoad = waterwheelUi_.onMouseDown(
+                            event.button.x, event.button.y, viewportWidth_, viewportHeight_, closeClicked);
+                        if (closeClicked) {
+                            waterwheelUi_.close();
+                            setMouseCaptured(true);
+                        } else if (chosenLoad.has_value()) {
+                            const u32 targetId = waterwheelUi_.wheelId();
+                            for (WaterwheelState& wh : waterwheels_) {
+                                if (wh.wheelId == targetId) {
+                                    wh.loadTorque = *chosenLoad;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
                 if (!mouseCaptured_) {
                     if (event.button.button == SDL_BUTTON_LEFT) {
                         setMouseCaptured(true);
@@ -2324,17 +3764,32 @@ void App::processEvents() {
                     }
                     const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
                     const ToolType activeTool = toolForHotbarSlot(ctrl.hotbarIndex);
-                    if (world_->isHeightmapMode() && buildMode_) {
+                    if (world_->isHeightmapMode() && !buildMode_ && ctrl.carriedLogCount > 0) {
+                        if (event.button.button == SDL_BUTTON_LEFT) {
+                            // LMB places a carried log into a targeted Blueprint (tools disabled while carrying!)
+                            static_cast<void>(tryDepositIntoTargetedBlueprint());
+                        } else if (event.button.button == SDL_BUTTON_RIGHT) {
+                            // RMB gently drops/places the carried log onto the ground
+                            static_cast<void>(tryDropCarriedLog());
+                        }
+                    } else if (world_->isHeightmapMode() && buildMode_) {
                         if (event.button.button == SDL_BUTTON_LEFT) {
                             leftMouseHeld_ = true;
                             tryPlaceBuildPiece();
                         } else if (event.button.button == SDL_BUTTON_RIGHT) {
-                            buildMode_ = false;
+                            // Demolish targeted Blueprint or built piece with RMB; exit Build Mode if aiming at empty space
+                            const auto& tr = registry_.get<Transform>(playerEntity_);
+                            if (tryRemoveTargetedBlueprint()) {
+                                break;
+                            } else if (raycastBuildPiecesHit(tr.position, tr.forward(), 14.0f, buildPieces_).has_value()) {
+                                tryDemolishBuildPiece(false);
+                            } else {
+                                buildMode_ = false;
+                            }
                         }
                     } else if (world_->isHeightmapMode() && activeTool == ToolType::Chisel) {
                         if (event.button.button == SDL_BUTTON_LEFT) {
                             leftMouseHeld_ = true;
-                            tryDemolishBuildPiece(true);
                         } else if (event.button.button == SDL_BUTTON_RIGHT) {
                             rightMouseHeld_ = true;
                             tryChiselAddVoxel();
@@ -2343,9 +3798,21 @@ void App::processEvents() {
                         if (event.button.button == SDL_BUTTON_LEFT) {
                             tryPlaceStorageCrate();
                         }
+                    } else if (world_->isHeightmapMode() && activeTool == ToolType::Waterwheel) {
+                        if (event.button.button == SDL_BUTTON_LEFT) {
+                            tryPlaceWaterwheel();
+                        }
+                    } else if (world_->isHeightmapMode() && activeTool == ToolType::MineShaft) {
+                        if (event.button.button == SDL_BUTTON_LEFT) {
+                            tryPlaceMineShaft();
+                        }
+                    } else if (world_->isDualHeightmapMode() && activeTool == ToolType::Torch) {
+                        if (event.button.button == SDL_BUTTON_LEFT) {
+                            tryPlaceTorch();
+                        }
                     } else if (event.button.button == SDL_BUTTON_LEFT) {
                         leftMouseHeld_ = true;
-                        if (!world_->isHeightmapMode()) {
+                        if (!world_->isDualHeightmapMode() && !world_->isHeightmapMode()) {
                             tryBreakBlock();
                         }
                     } else if (event.button.button == SDL_BUTTON_RIGHT) {
@@ -2378,8 +3845,25 @@ void App::processEvents() {
                 if (screen_ != AppScreen::Playing || chat_.isOpen()) {
                     break;
                 }
+                if (mapOpen_ && activeLayer_.type == WorldLayerType::Overworld) {
+                    mapBlocksPerPixel_ = std::clamp(
+                        (event.wheel.y > 0.0f) ? (mapBlocksPerPixel_ - 1) : (mapBlocksPerPixel_ + 1),
+                        1, 32);
+                    mapDirty_ = true;
+                    break;
+                }
+                if (isoMapOpen_) {
+                    const f32 factor = (event.wheel.y > 0.0f) ? 0.80f : 1.25f;
+                    isoMapCellStep_ = std::clamp(std::round(isoMapCellStep_ * factor), 2.0f, 64.0f);
+                    isoMapScanRing_ = 0;
+                    break;
+                }
                 if (buildWheelUi_.isOpen()) {
                     buildWheelUi_.cycleMaterial((event.wheel.y > 0.0f) ? 1 : -1);
+                    break;
+                }
+                if (craftUi_.isOpen()) {
+                    craftUi_.onInventoryMouseWheel(event.wheel.y, inventory_);
                     break;
                 }
                 if (mapOpen_) {
@@ -2421,9 +3905,12 @@ void App::processEvents() {
                             springSettingsUi_.worldX(), springSettingsUi_.worldZ(),
                             springSettingsUi_.settings()));
                     }
-                } else if (craftUi_.isOpen()) {
-                    craftUi_.onResourcesMouseMove(
+                } else if (waterwheelUi_.isOpen()) {
+                    waterwheelUi_.onMouseMove(
                         event.motion.x, event.motion.y, viewportWidth_, viewportHeight_);
+                } else if (craftUi_.isOpen()) {
+                    craftUi_.onInventoryMouseMove(
+                        event.motion.x, event.motion.y, viewportWidth_, viewportHeight_, inventory_);
                 } else if (buildWheelUi_.isOpen()) {
                     buildWheelUi_.onMouseMove(
                         event.motion.x, event.motion.y, viewportWidth_, viewportHeight_);
@@ -2502,6 +3989,13 @@ void App::processEvents() {
                     }
                     break;
                 }
+                if (waterwheelUi_.isOpen()) {
+                    if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_E) {
+                        waterwheelUi_.close();
+                        setMouseCaptured(true);
+                    }
+                    break;
+                }
 
                 if (event.key.repeat) {
                     break;
@@ -2519,6 +4013,9 @@ void App::processEvents() {
                         toggleWorldGenUi();
                     } else if (buildMode_) {
                         buildMode_ = false;
+                    } else if (isoMapOpen_) {
+                        isoMapOpen_ = false;
+                        setMouseCaptured(true);
                     } else if (mapOpen_) {
                         mapOpen_ = false;
                     } else if (mouseCaptured_) {
@@ -2531,7 +4028,16 @@ void App::processEvents() {
                 } else if (sc == SDL_SCANCODE_C) {
                     toggleCraftUi();
                 } else if (sc == SDL_SCANCODE_R) {
-                    buildRotOffset_ = static_cast<u8>((buildRotOffset_ + 1U) & 3U);
+                    buildRotOffset_ = static_cast<u8>((buildRotOffset_ + 1U) & 7U);
+                    static constexpr std::array<const char*, 8> kDirNames{
+                        "0 deg", "45 deg", "90 deg", "135 deg",
+                        "180 deg", "225 deg", "270 deg", "315 deg"};
+                    if (buildMode_ || registry_.get<PlayerController>(playerEntity_).carriedLogCount > 0) {
+                        char rBuf[64]{};
+                        std::snprintf(rBuf, sizeof(rBuf), "Rotation: %s",
+                                      kDirNames[static_cast<std::size_t>(buildRotOffset_ & 7U)]);
+                        chat_.addMessage(rBuf, glm::vec3{0.82f, 0.90f, 1.0f}, elapsedSec_);
+                    }
                 } else if (sc == SDL_SCANCODE_Q && buildMode_) {
                     activeBuildMaterial_ = nextBuildMaterial(activeBuildMaterial_);
                 } else if (sc == SDL_SCANCODE_B) {
@@ -2541,16 +4047,40 @@ void App::processEvents() {
                         bKeyHoldSec_ = 0.0f;
                     }
                 } else if (sc == SDL_SCANCODE_X) {
-                    const bool shiftHeld = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
-                    tryDemolishBuildPiece(!shiftHeld);
+                    if (!tryRemoveTargetedBlueprint() && !tryRemoveWaterwheel() && !tryRemoveMineShaft() && !tryRemoveTorch()) {
+                        tryDemolishBuildPiece(false);
+                    }
                 } else if (sc == SDL_SCANCODE_E) {
-                    tryInteractTargetedBlock();
+                    if (!tryDepositIntoTargetedBlueprint()) {
+                        tryInteractTargetedBlock();
+                    }
+                } else if (sc == SDL_SCANCODE_F) {
+                    if (!tryPickupTargetedLog()) {
+                        static_cast<void>(tryPickupTargetedDrop());
+                    }
                 } else if (sc == SDL_SCANCODE_G) {
-                    toggleWorldGenUi();
+                    if (!tryDropCarriedLog()) {
+                        toggleWorldGenUi();
+                    }
                 } else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
                     openChat("");
                 } else if (sc == SDL_SCANCODE_SLASH) {
                     openChat("/");
+                } else if (sc == SDL_SCANCODE_COMMA) {
+                    if (world_->isHeightmapMode()) {
+                        isoMapOpen_ = !isoMapOpen_;
+                        if (isoMapOpen_) {
+                            mapOpen_ = false;
+                            if (buildWheelUi_.isOpen()) closeBuildWheel(true);
+                            const auto& tr = registry_.get<Transform>(playerEntity_);
+                            isoMapCenterX_ = tr.position.x;
+                            isoMapCenterZ_ = tr.position.z;
+                            isoMapScanRing_ = 0;
+                            setMouseCaptured(false);
+                        } else {
+                            setMouseCaptured(true);
+                        }
+                    }
                 } else if (sc == SDL_SCANCODE_M) {
                     if (buildWheelUi_.isOpen()) {
                         closeBuildWheel(true);
@@ -2567,6 +4097,13 @@ void App::processEvents() {
                         char buf[64]{};
                         std::snprintf(buf, sizeof(buf), "Chisel Size: %dx", chiselSizeIndex_ + 1);
                         chat_.addMessage(buf, glm::vec3{0.62f, 0.96f, 1.0f}, elapsedSec_);
+                    } else if (world_->isHeightmapMode() && activeTool == ToolType::Pickaxe) {
+                        pickaxeRadiusIndex_ = (pickaxeRadiusIndex_ + 1) % 4;
+                        static constexpr std::array<f32, 4> kPickaxeRadii{0.50f, 0.75f, 1.00f, 1.50f};
+                        char buf[64]{};
+                        std::snprintf(buf, sizeof(buf), "Pickaxe Carve Radius: %.2fm",
+                                      static_cast<double>(kPickaxeRadii[static_cast<std::size_t>(pickaxeRadiusIndex_)]));
+                        chat_.addMessage(buf, glm::vec3{0.78f, 0.88f, 1.0f}, elapsedSec_);
                     } else if (world_->isHeightmapMode() && activeTool == ToolType::Shovel) {
                         shovelFlattenMode_ = !shovelFlattenMode_;
                         chat_.addMessage(
@@ -2608,6 +4145,12 @@ void App::processEvents() {
                         "Foliage textures reloaded from assets/textures",
                         glm::vec3{0.52f, 0.96f, 0.58f},
                         elapsedSec_);
+                } else if (sc == SDL_SCANCODE_F9) {
+                    moistureDebug_ = !moistureDebug_;
+                    chat_.addMessage(
+                        moistureDebug_ ? "Soil Moisture Debug: ON [F9]" : "Soil Moisture Debug: OFF [F9]",
+                        glm::vec3{0.62f, 0.94f, 0.88f},
+                        elapsedSec_);
                 } else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) {
                     auto& ctrl = registry_.get<PlayerController>(playerEntity_);
                     ctrl.hotbarIndex = static_cast<u32>(sc - SDL_SCANCODE_1);
@@ -2642,16 +4185,32 @@ void App::update(f32 dt) {
 
     const bool allowInput = (screen_ == AppScreen::Playing) && !mainMenuUi_.isOpen() && !chat_.isOpen() &&
                             !worldGenUi_.isOpen() && !craftUi_.isOpen() && !colonyUi_.isOpen() &&
-                            !storageUi_.isOpen() && !buildWheelUi_.isOpen();
+                            !storageUi_.isOpen() && !buildWheelUi_.isOpen() &&
+                            !springSettingsUi_.isOpen() && !waterwheelUi_.isOpen();
 
     const f32 moveSpeed = std::hypot(ctrl.body.velocity.x, ctrl.body.velocity.z);
     const f32 targetWalk = ctrl.body.onGround ? std::clamp(moveSpeed / 4.0f, 0.0f, 1.0f) : 0.0f;
     const f32 blendStep = 1.0f - std::exp(-12.0f * dt);
     ctrl.walkBlend += (targetWalk - ctrl.walkBlend) * blendStep;
     ctrl.walkPhase = std::fmod(ctrl.walkPhase + dt * (3.0f + moveSpeed * 1.6f), 6.2831853f);
-    const bool acting = allowInput && mouseCaptured_ && leftMouseHeld_ && !buildMode_;
-    ctrl.actionBlend += ((acting ? 1.0f : 0.0f) - ctrl.actionBlend) * blendStep;
-    if (acting || ctrl.actionBlend > 0.01f) {
+    const bool acting = allowInput && mouseCaptured_ && leftMouseHeld_ && !buildMode_ && (ctrl.carriedLogCount == 0);
+    ctrl.holdStyle = (buildMode_ || ctrl.carriedLogCount > 0)
+        ? HoldStyle::OneHanded
+        : toolHoldStyle(toolForHotbarSlot(ctrl.hotbarIndex));
+    const SwingStepResult swingStep = stepSwingState(ctrl.swing, acting, ctrl.holdStyle, dt);
+    if (swingStep.impactNow) {
+        if (!ctrl.flyMode) {
+            ctrl.vitals.stamina = std::max(0.0f, ctrl.vitals.stamina - 8.0f);
+            ctrl.vitals.staminaRegenDelay = 0.55f;
+            if (ctrl.vitals.stamina <= 1.0f) {
+                ctrl.vitals.exhausted = true;
+            }
+        }
+        swingImpactPending_ = true;
+    }
+    const bool swingActive = (ctrl.swing.phase != SwingPhase::Idle);
+    ctrl.actionBlend += ((swingActive ? 1.0f : 0.0f) - ctrl.actionBlend) * blendStep;
+    if (swingActive || ctrl.actionBlend > 0.01f) {
         ctrl.actionPhase = std::fmod(ctrl.actionPhase + dt * 9.0f, 6.2831853f);
     }
 
@@ -2680,7 +4239,8 @@ void App::update(f32 dt) {
         }
     } else {
         const bool heightmapMode = world_->isHeightmapMode();
-        const bool terrainReady = heightmapMode
+        const bool dualHmMode = world_->isDualHeightmapMode();
+        const bool terrainReady = (heightmapMode || dualHmMode)
             ? world_->isHeightmapLoaded(ctrl.body.position.x, ctrl.body.position.z)
             : (world_->isChunkLoaded(worldToChunkCoord(
                    ctrl.body.position.x, ctrl.body.position.y - 0.1f, ctrl.body.position.z)) &&
@@ -2704,9 +4264,32 @@ void App::update(f32 dt) {
                 }
 
                 moveInput.wishHorizontal = wish;
-                moveInput.jumpPressed = keys[SDL_SCANCODE_SPACE];
+                if (ctrl.carriedLogCount > 0) {
+                    const f32 carryMul = 0.90f;
+                    moveInput.wishHorizontal *= carryMul;
+                }
+                moveInput.jumpPressed = keys[SDL_SCANCODE_SPACE] && ctrl.vitals.stamina >= 6.0f;
                 moveInput.crouchPressed = keys[SDL_SCANCODE_LSHIFT];
-                moveInput.sprint = keys[SDL_SCANCODE_LCTRL];
+                const bool wantsSprint = keys[SDL_SCANCODE_LCTRL] && (glm::dot(wish, wish) > 0.0001f);
+                moveInput.sprint = wantsSprint && !ctrl.vitals.exhausted;
+            }
+
+            const f32 prevVelY = ctrl.body.velocity.y;
+            const bool wasGrounded = ctrl.body.onGround;
+            const bool isMovingHoriz = glm::dot(moveInput.wishHorizontal, moveInput.wishHorizontal) > 0.0001f;
+            if (moveInput.sprint && isMovingHoriz) {
+                ctrl.vitals.stamina = std::max(0.0f, ctrl.vitals.stamina - 18.0f * dt);
+                ctrl.vitals.staminaRegenDelay = 0.55f;
+                if (ctrl.vitals.stamina <= 1.0f) {
+                    ctrl.vitals.exhausted = true;
+                }
+            }
+            if (moveInput.jumpPressed && wasGrounded) {
+                ctrl.vitals.stamina = std::max(0.0f, ctrl.vitals.stamina - 10.0f);
+                ctrl.vitals.staminaRegenDelay = 0.55f;
+                if (ctrl.vitals.stamina <= 1.0f) {
+                    ctrl.vitals.exhausted = true;
+                }
             }
 
             if (heightmapMode) {
@@ -2724,7 +4307,34 @@ void App::update(f32 dt) {
                         return buildY.has_value() ? buildY : hmY;
                     },
                     world_->waterLevelY(),
-                    ctrl.physics);
+                    ctrl.physics,
+                    [this, prevY = prevPos.y](f32 wx, f32 wz) noexcept -> WadingWaterInfo {
+                        const WaterFlowSample wf = world_->sampleWaterFlowAt(wx, prevY, wz);
+                        WadingWaterInfo info{};
+                        if (wf.loaded) {
+                            info.surfaceY = wf.surfaceY;
+                            info.depth = wf.waterDepth;
+                            info.flowVelXZ = wf.velocityXZ;
+                        }
+                        return info;
+                    },
+                    [this](f32 wx, f32 yFeet, f32 wz, f32 headroom) noexcept -> std::optional<CarveSupportInfo> {
+                        const auto cs = world_->sampleCarveSupport(wx, yFeet, wz, headroom);
+                        if (!cs.has_value()) {
+                            return std::nullopt;
+                        }
+                        return CarveSupportInfo{cs->floorY, cs->ceilingY, cs->hasCeiling, cs->insideCarvedColumn};
+                    });
+
+                // Apply fall damage when landing hard from height
+                if (!wasGrounded && ctrl.body.onGround && prevVelY < -11.5f) {
+                    const f32 dmg = (std::abs(prevVelY) - 11.5f) * 5.5f;
+                    ctrl.vitals.health = std::max(0.0f, ctrl.vitals.health - dmg);
+                    ctrl.vitals.hurtFlash = 0.45f;
+                    char fBuf[64]{};
+                    std::snprintf(fBuf, sizeof(fBuf), "Fall damage: -%.0f HP", static_cast<double>(dmg));
+                    chat_.addMessage(fBuf, glm::vec3{0.96f, 0.42f, 0.36f}, elapsedSec_);
+                }
 
                 if (!buildPieces_.empty() &&
                     collidesWithBuildWalls(
@@ -2764,6 +4374,73 @@ void App::update(f32 dt) {
                         ctrl.body.velocity.z = 0.0f;
                     }
                 }
+
+                // Prevent player from walking straight through standing Trees, Stumps, or Boulders
+                {
+                    auto pushOutXZ = [&](f32 ox, f32 oz, f32 minDist, f32 objMinY, f32 objMaxY) {
+                        if (ctrl.body.position.y >= objMaxY - 0.10f ||
+                            ctrl.body.position.y + ctrl.body.height <= objMinY + 0.10f) {
+                            return;
+                        }
+                        const f32 dx = ctrl.body.position.x - ox;
+                        const f32 dz = ctrl.body.position.z - oz;
+                        const f32 d2 = dx * dx + dz * dz;
+                        if (d2 >= minDist * minDist || d2 < 1e-6f) {
+                            return;
+                        }
+                        const f32 d = std::sqrt(d2);
+                        const f32 nx = dx / d;
+                        const f32 nz = dz / d;
+                        ctrl.body.position.x = ox + nx * minDist;
+                        ctrl.body.position.z = oz + nz * minDist;
+                        const f32 vn = ctrl.body.velocity.x * nx + ctrl.body.velocity.z * nz;
+                        if (vn < 0.0f) {
+                            ctrl.body.velocity.x -= nx * vn;
+                            ctrl.body.velocity.z -= nz * vn;
+                        }
+                    };
+                    const f32 pRad = ctrl.body.halfWidth;
+                    for (const auto [te, tr] : registry_.view<const TreeEntity>().each()) {
+                        (void)te;
+                        if (tr.falling) continue;
+                        const f32 r = std::max(0.22f, tr.skeleton.trunkColliderRadius * 0.85f) + pRad;
+                        pushOutXZ(tr.basePos.x, tr.basePos.z, r, tr.basePos.y, tr.basePos.y + tr.skeleton.trunkColliderHeight);
+                    }
+                    for (const auto [se, stump] : registry_.view<const TreeStumpEntity>().each()) {
+                        (void)se;
+                        const f32 r = std::max(0.18f, stump.radius * 0.85f) + pRad;
+                        pushOutXZ(stump.basePos.x, stump.basePos.z, r, stump.basePos.y, stump.basePos.y + stump.height);
+                    }
+                    for (const auto [be, b] : registry_.view<const BoulderEntity>().each()) {
+                        (void)be;
+                        const f32 r = std::max(0.35f, b.radius * 0.86f) + pRad;
+                        pushOutXZ(b.basePos.x, b.basePos.z, r, b.basePos.y - b.radius * 0.8f, b.basePos.y + b.radius * 0.9f);
+                    }
+                }
+            } else if (dualHmMode) {
+                const glm::vec3 prevPos = ctrl.body.position;
+                stepPlayerPhysicsHeightmap(
+                    ctrl.body,
+                    moveInput,
+                    dt,
+                    [this](f32 wx, f32 wz) noexcept -> std::optional<f32> {
+                        return world_->sampleMineFloorY(wx, wz);
+                    },
+                    -1000.0f,
+                    ctrl.physics);
+                const auto fNew = world_->sampleMineFloorY(ctrl.body.position.x, ctrl.body.position.z);
+                const auto cNew = world_->sampleMineCeilingY(ctrl.body.position.x, ctrl.body.position.z);
+                if (fNew.has_value() && cNew.has_value()) {
+                    if ((*cNew - *fNew) < 1.95f) {
+                        ctrl.body.position.x = prevPos.x;
+                        ctrl.body.position.z = prevPos.z;
+                        ctrl.body.velocity.x = 0.0f;
+                        ctrl.body.velocity.z = 0.0f;
+                    } else if (ctrl.body.position.y + ctrl.body.height > *cNew - 0.08f) {
+                        ctrl.body.position.y = *cNew - ctrl.body.height - 0.08f;
+                        ctrl.body.velocity.y = std::min(ctrl.body.velocity.y, 0.0f);
+                    }
+                }
             } else {
                 stepPlayerPhysics(
                     ctrl.body,
@@ -2780,11 +4457,69 @@ void App::update(f32 dt) {
     }
 
     transform.position = ctrl.body.eyePosition();
+
+    // Survival vitals: Stamina regen, gradual Hunger drain, natural HP regen / starvation, & respawn
+    {
+        auto& v = ctrl.vitals;
+        if (v.hurtFlash > 0.0f) {
+            v.hurtFlash = std::max(0.0f, v.hurtFlash - dt);
+        }
+        if (v.staminaRegenDelay > 0.0f) {
+            v.staminaRegenDelay = std::max(0.0f, v.staminaRegenDelay - dt);
+        } else if (!ctrl.flyMode) {
+            const f32 regenRate = (v.hunger > 25.0f) ? 24.0f : 10.0f;
+            v.stamina = std::min(v.maxStamina, v.stamina + regenRate * dt);
+            if (v.exhausted && v.stamina >= 18.0f) {
+                v.exhausted = false;
+            }
+        }
+        if (!ctrl.flyMode && screen_ == AppScreen::Playing) {
+            const bool moving = (glm::length(glm::vec2{ctrl.body.velocity.x, ctrl.body.velocity.z}) > 0.5f);
+            const f32 hungerDrain = moving ? (keys[SDL_SCANCODE_LCTRL] ? 0.48f : 0.28f) : 0.14f;
+            v.hunger = std::max(0.0f, v.hunger - hungerDrain * dt);
+            if (v.hunger >= 75.0f && v.health > 0.0f && v.health < v.maxHealth) {
+                v.health = std::min(v.maxHealth, v.health + 1.5f * dt);
+            } else if (v.hunger <= 0.01f && v.health > 0.0f) {
+                v.health = std::max(0.0f, v.health - 2.5f * dt);
+                v.hurtFlash = std::max(v.hurtFlash, 0.22f);
+            }
+            if (v.health <= 0.0f) {
+                v.health = v.maxHealth;
+                v.hunger = v.maxHunger * 0.80f;
+                v.stamina = v.maxStamina;
+                v.exhausted = false;
+                v.hurtFlash = 0.0f;
+                ctrl.body.position = loadAnchorPos_;
+                ctrl.body.velocity = glm::vec3{0.0f};
+                if (const auto safeY = world_->sampleHeightmapY(loadAnchorPos_.x, loadAnchorPos_.z); safeY.has_value()) {
+                    ctrl.body.position.y = *safeY + 0.5f;
+                }
+                chat_.addMessage("You collapsed! Respawned at camp.", glm::vec3{1.0f, 0.52f, 0.42f}, elapsedSec_);
+            }
+        }
+    }
+
     dayNight_.advance(dt);
+    weather_.advance(dt);
+    updateWaterwheels(dt);
     syncTreesWithWorld();
+    syncForageWithWorld();
+    syncBouldersWithWorld();
     updateTrees(dt);
+    updateBoulders(dt);
+    updateFelledLogs(dt);
     updateDroppedItems(dt);
     updateWoodDebris(dt);
+    updateTargetedMineShaft();
+    if (activeLayer_.type == WorldLayerType::Mine) {
+        const glm::vec2 curXZ{ctrl.body.position.x, ctrl.body.position.z};
+        const glm::vec2 d = curXZ - lastMineFogRevealXZ_;
+        if (d.x * d.x + d.y * d.y >= 1.5f * 1.5f) {
+            lastMineFogRevealXZ_ = curXZ;
+            revealMineFogAround(curXZ.x, curXZ.y, 14.0f);
+            mapDirty_ = true;
+        }
+    }
     updateMobs(dt);
     updateColony(dt);
     handleBlockEditing(dt);
@@ -2864,16 +4599,8 @@ void App::syncTreesWithWorld() {
         }
     }
 
-    // Sapling regrowth is delayed after chopping and survives column unloads.
-    for (auto it = pendingTreeRegrowth_.begin(); it != pendingTreeRegrowth_.end();) {
-        if (it->timerSec > 0.0f || !loadedCols.contains(it->column)) {
-            ++it;
-            continue;
-        }
-        spawnTreeEntity(it->placement, it->column, 0.15f);
-        choppedTreeKeys_.erase(it->key);
-        it = pendingTreeRegrowth_.erase(it);
-    }
+    // Tree regrowth from stumps disabled: chopped trees stay cleared as stumps until broken with Axe.
+    pendingTreeRegrowth_.clear();
 }
 
 void App::spawnTreeEntity(
@@ -2896,10 +4623,17 @@ void App::spawnTreeEntity(
     tree.woodYield = placement.woodYield;
     tree.light = packLight(0, 0, 0, 15);
     refreshTreeGrowth(tree, true);
-    registry_.emplace<TreeEntity>(e, tree);
+    registry_.emplace<TreeEntity>(e, std::move(tree));
 }
 
-void App::spawnWoodDrops(const glm::vec3& basePos, const glm::vec2& fallDir, i32 count) {
+void App::spawnWoodDrops(
+    const glm::vec3& basePos,
+    const glm::vec2& fallDir,
+    i32 count,
+    TreeSpecies species,
+    u32 treeSeed,
+    bool hasSpeciesColor,
+    bool asPlank) {
     for (i32 i = 0; i < count; ++i) {
         const f32 along = 1.2f + static_cast<f32>(i) * 1.15f;
         const f32 sideJitter = (static_cast<f32>(i % 2) - 0.5f) * 0.65f;
@@ -2911,10 +4645,21 @@ void App::spawnWoodDrops(const glm::vec3& basePos, const glm::vec2& fallDir, i32
         const entt::entity e = registry_.create();
         DroppedItem drop{};
         drop.block = BlockId::Wood;
+        drop.resource = asPlank ? ResourceId::WoodPlank : ResourceId::None;
         drop.amount = 1;
+        drop.hasSpeciesColor = hasSpeciesColor;
+        drop.species = species;
+        drop.treeSeed = treeSeed;
         drop.position = spawnPos;
-        drop.velocity = glm::vec3{fallDir.x * 1.2f, 2.8f + static_cast<f32>(i) * 0.3f, fallDir.y * 1.2f};
+        drop.velocity = glm::vec3{fallDir.x * 1.35f, 2.8f + static_cast<f32>(i) * 0.35f, fallDir.y * 1.35f};
         drop.bobPhase = static_cast<f32>(i) * 1.7f;
+        drop.yawRad = static_cast<f32>(i) * 1.15f + std::atan2(fallDir.x, fallDir.y);
+        drop.pitchRad = 0.35f;
+        drop.rollRad = (i % 2 == 0) ? 0.25f : -0.25f;
+        drop.angularVel = glm::vec3{2.4f, 1.8f * ((i % 2 == 0) ? 1.0f : -1.0f), 2.1f};
+        drop.halfHeight = 0.16f;
+        drop.onGround = false;
+        drop.highlighted = false;
         drop.light = packLight(0, 0, 0, 15);
         registry_.emplace<DroppedItem>(e, drop);
     }
@@ -2937,7 +4682,14 @@ void App::updateTrees(f32 dt) {
         }
 
         if (tree.growth < 1.0f) {
-            tree.growth = std::min(1.0f, tree.growth + tree.growthRate * dt);
+            f32 moistureBoost = 1.0f;
+            if (world_ && world_->isHeightmapMode()) {
+                const WaterFlowSample wf = world_->sampleWaterFlow(tree.basePos.x, tree.basePos.z);
+                if (wf.loaded) {
+                    moistureBoost = 0.75f + 0.85f * wf.moisture;
+                }
+            }
+            tree.growth = std::min(1.0f, tree.growth + tree.growthRate * moistureBoost * dt);
             refreshTreeGrowth(tree);
         }
     }
@@ -2945,10 +4697,62 @@ void App::updateTrees(f32 dt) {
         registry_.destroy(e);
     }
 
+    for (const auto [se, stump] : registry_.view<TreeStumpEntity>().each()) {
+        (void)se;
+        if (stump.shakeTimer > 0.0f) {
+            stump.shakeTimer = std::max(0.0f, stump.shakeTimer - dt);
+        }
+    }
     for (PendingTreeRegrowth& pending : pendingTreeRegrowth_) {
         if (pending.timerSec > 0.0f) {
             pending.timerSec = std::max(0.0f, pending.timerSec - dt);
         }
+    }
+}
+
+void App::updateFelledLogs(f32 dt) {
+    if (!world_ || !world_->isHeightmapMode()) {
+        return;
+    }
+    const auto& cam = registry_.get<Transform>(playerEntity_);
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    const glm::vec3 rayOrigin = cam.position;
+    const glm::vec3 rayDir = cam.forward();
+    f32 bestDist = std::max(ctrl.reachDistance, 5.5f);
+    entt::entity bestEnt{entt::null};
+
+    auto view = registry_.view<FelledLogEntity>();
+    std::vector<entt::entity> logEntities;
+    for (const auto [e, fle] : view.each()) {
+        fle.log.highlighted = false;
+        stepFelledLogPhysics(
+            fle.log,
+            dt,
+            [this](f32 wx, f32 wz) noexcept { return world_->sampleHeightmapY(wx, wz); },
+            [this](f32 wx, f32 wz) noexcept {
+                const WaterFlowSample wf = world_->sampleWaterFlow(wx, wz);
+                return LogWaterSample{wf.loaded, wf.waterDepth, wf.surfaceY, wf.velocityXZ};
+            });
+        logEntities.push_back(e);
+        if (const auto hit = raycastFelledLog(rayOrigin, rayDir, bestDist, fle.log)) {
+            bestDist = hit->distance;
+            bestEnt = e;
+        }
+    }
+    // Pairwise rigid-body collision so felled trees & bucked logs never pass through each other!
+    for (std::size_t i = 0; i < logEntities.size(); ++i) {
+        auto& a = registry_.get<FelledLogEntity>(logEntities[i]).log;
+        for (std::size_t j = i + 1U; j < logEntities.size(); ++j) {
+            auto& b = registry_.get<FelledLogEntity>(logEntities[j]).log;
+            const f32 maxRange = (a.length + b.length) * 0.55f + a.radius + b.radius;
+            const glm::vec3 diff = a.centerPos - b.centerPos;
+            if (glm::dot(diff, diff) <= maxRange * maxRange) {
+                resolveFelledLogPairCollision(a, b);
+            }
+        }
+    }
+    if (bestEnt != entt::null && registry_.valid(bestEnt)) {
+        registry_.get<FelledLogEntity>(bestEnt).log.highlighted = true;
     }
 }
 
@@ -2968,110 +4772,562 @@ void App::reloadFoliageTextures() {
     renderer_->reloadFoliageTextures();
 }
 
+void App::syncForageWithWorld() {
+    if (!world_ || !world_->isHeightmapMode() || prefabEditorMode_) {
+        return;
+    }
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    const i32 pcx = floorDivChunk(static_cast<i32>(std::floor(ctrl.body.position.x)));
+    const i32 pcz = floorDivChunk(static_cast<i32>(std::floor(ctrl.body.position.z)));
+    const f32 seaY = world_->waterLevelY();
+
+    constexpr i32 kForageChunkRadius = 3; // 7x7 chunk area (~112m x 112m) around player
+    for (i32 dz = -kForageChunkRadius; dz <= kForageChunkRadius; ++dz) {
+        for (i32 dx = -kForageChunkRadius; dx <= kForageChunkRadius; ++dx) {
+            const i32 cx = pcx + dx;
+            const i32 cz = pcz + dz;
+            const u64 colKey = makeTerrainGridKey(cx, cz);
+            if (foragedColumns_.contains(colKey)) {
+                continue;
+            }
+            const f32 baseX = static_cast<f32>(cx * kChunkSize);
+            const f32 baseZ = static_cast<f32>(cz * kChunkSize);
+            if (!world_->isHeightmapLoaded(baseX + 8.0f, baseZ + 8.0f)) {
+                continue;
+            }
+            foragedColumns_.insert(colKey);
+
+            // Deterministic per-chunk RNG based on world seed + chunk coordinate
+            u32 rng = static_cast<u32>(config_.world.seed) * 747796405U ^
+                      static_cast<u32>(cx) * 2654435761U ^
+                      static_cast<u32>(cz) * 2246822519U;
+            auto nextFloat = [&rng]() noexcept -> f32 {
+                rng = rng * 1664525U + 1013904223U;
+                return static_cast<f32>((rng >> 8U) & 0xFFFFU) / 65535.0f;
+            };
+
+            const i32 targetCount = 2 + static_cast<i32>(nextFloat() * 3.99f); // 2..5 items per chunk
+            for (i32 i = 0; i < targetCount; ++i) {
+                const f32 fx = baseX + 1.0f + nextFloat() * static_cast<f32>(kChunkSize - 2);
+                const f32 fz = baseZ + 1.0f + nextFloat() * static_cast<f32>(kChunkSize - 2);
+                const auto hmY = world_->sampleHeightmapY(fx, fz);
+                if (!hmY.has_value() || *hmY < seaY + 0.25f) {
+                    continue;
+                }
+                const f32 roll = nextFloat();
+                DroppedItem drop{};
+                drop.amount = 1;
+                drop.yawRad = nextFloat() * 6.2831853f;
+                drop.onGround = true;
+                if (roll < 0.42f) {
+                    drop.resource = ResourceId::Stick;
+                    drop.block = BlockId::Wood;
+                    drop.scale = glm::vec3{0.08f, 0.07f, 0.68f};
+                    drop.halfHeight = 0.035f;
+                } else if (roll < 0.78f) {
+                    drop.resource = ResourceId::Stone;
+                    drop.block = BlockId::Stone;
+                    drop.scale = glm::vec3{0.28f, 0.18f, 0.26f};
+                    drop.halfHeight = 0.09f;
+                } else {
+                    drop.resource = ResourceId::Flint;
+                    drop.block = BlockId::DeepStone;
+                    drop.scale = glm::vec3{0.20f, 0.14f, 0.30f};
+                    drop.halfHeight = 0.07f;
+                }
+                drop.position = glm::vec3{fx, *hmY + drop.halfHeight, fz};
+                registry_.emplace<DroppedItem>(registry_.create(), drop);
+            }
+        }
+    }
+}
+
+void App::syncBouldersWithWorld() {
+    if (!world_ || !world_->isHeightmapMode() || prefabEditorMode_ || activeLayer_.type != WorldLayerType::Overworld) {
+        return;
+    }
+    const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    const i32 pcx = floorDivChunk(static_cast<i32>(std::floor(ctrl.body.position.x)));
+    const i32 pcz = floorDivChunk(static_cast<i32>(std::floor(ctrl.body.position.z)));
+    const f32 seaY = world_->waterLevelY();
+
+    constexpr i32 kBoulderChunkRadius = 3; // 7x7 chunk area (~112m x 112m) around player
+    for (i32 dz = -kBoulderChunkRadius; dz <= kBoulderChunkRadius; ++dz) {
+        for (i32 dx = -kBoulderChunkRadius; dx <= kBoulderChunkRadius; ++dx) {
+            const i32 cx = pcx + dx;
+            const i32 cz = pcz + dz;
+            const u64 colKey = makeTerrainGridKey(cx, cz);
+            if (boulderColumns_.contains(colKey)) {
+                continue;
+            }
+            const f32 baseX = static_cast<f32>(cx * kChunkSize);
+            const f32 baseZ = static_cast<f32>(cz * kChunkSize);
+            if (!world_->isHeightmapLoaded(baseX + 8.0f, baseZ + 8.0f)) {
+                continue;
+            }
+            boulderColumns_.insert(colKey);
+
+            u32 rng = static_cast<u32>(config_.world.seed) * 2246822519U ^
+                      static_cast<u32>(cx) * 3266489917U ^
+                      static_cast<u32>(cz) * 668265263U;
+            auto nextFloat = [&rng]() noexcept -> f32 {
+                rng = rng * 1664525U + 1013904223U;
+                return static_cast<f32>((rng >> 8U) & 0xFFFFU) / 65535.0f;
+            };
+
+            // ~65% of chunks get 1 boulder, ~20% get 2 boulders
+            const f32 spawnRoll = nextFloat();
+            const i32 targetCount = (spawnRoll < 0.25f) ? 0 : ((spawnRoll < 0.80f) ? 1 : 2);
+            for (i32 i = 0; i < targetCount; ++i) {
+                const u64 bKey = (colKey << 3U) | static_cast<u64>(i & 7);
+                if (brokenBoulderKeys_.contains(bKey)) {
+                    continue;
+                }
+                const f32 fx = baseX + 2.5f + nextFloat() * static_cast<f32>(kChunkSize - 5);
+                const f32 fz = baseZ + 2.5f + nextFloat() * static_cast<f32>(kChunkSize - 5);
+                const auto hmY = world_->sampleHeightmapY(fx, fz);
+                if (!hmY.has_value() || *hmY < seaY + 0.55f) {
+                    continue;
+                }
+                // Skip overly steep vertical cliffs
+                const auto hE = world_->sampleHeightmapY(fx + 1.0f, fz);
+                const auto hN = world_->sampleHeightmapY(fx, fz + 1.0f);
+                if (hE && hN && (std::abs(*hE - *hmY) > 1.25f || std::abs(*hN - *hmY) > 1.25f)) {
+                    continue;
+                }
+                // Avoid overlapping standing trees
+                bool nearTree = false;
+                for (const auto [te, tr] : registry_.view<const TreeEntity>().each()) {
+                    (void)te;
+                    const f32 tdx = tr.basePos.x - fx;
+                    const f32 tdz = tr.basePos.z - fz;
+                    if (tdx * tdx + tdz * tdz < 2.8f * 2.8f) {
+                        nearTree = true;
+                        break;
+                    }
+                }
+                if (nearTree) {
+                    continue;
+                }
+
+                const f32 radius = 0.85f + nextFloat() * 0.80f; // 0.85m .. 1.65m large boulders
+                const u32 bSeed = rng ^ (static_cast<u32>(i + 1) * 0x85EBCA6BU);
+                const f32 tone = 0.90f + nextFloat() * 0.22f;
+
+                // Surface Outcrop Signposting: check if a geological ore vein runs underneath!
+                const SurfaceSample surf = world_->sampleTerrainSurface(fx, fz);
+                const OreSample outcropOre = world_->sampleOreVein(fx, *hmY - 2.2f, fz, *hmY, surf.biome);
+                ResourceId dropRes = ResourceId::Stone;
+                glm::vec3 outerCol{0.42f, 0.44f, 0.47f};
+                glm::vec3 innerCol{0.68f, 0.70f, 0.73f};
+                if (surf.biome == BiomeId::Desert || surf.biome == BiomeId::Savanna) {
+                    outerCol = {0.62f, 0.48f, 0.36f};
+                    innerCol = {0.78f, 0.62f, 0.46f};
+                } else if (surf.biome == BiomeId::RedwoodForest || surf.biome == BiomeId::Swamp) {
+                    outerCol = {0.34f, 0.39f, 0.34f};
+                    innerCol = {0.58f, 0.62f, 0.56f};
+                }
+                if (outcropOre.ore != ResourceId::None) {
+                    dropRes = outcropOre.ore;
+                    switch (dropRes) {
+                        case ResourceId::Coal:
+                            outerCol = {0.22f, 0.23f, 0.25f};
+                            innerCol = {0.10f, 0.11f, 0.13f};
+                            break;
+                        case ResourceId::CopperOre:
+                            outerCol = {0.38f, 0.44f, 0.39f};
+                            innerCol = {0.88f, 0.48f, 0.22f};
+                            break;
+                        case ResourceId::TinOre:
+                            outerCol = {0.48f, 0.50f, 0.53f};
+                            innerCol = {0.68f, 0.72f, 0.76f};
+                            break;
+                        case ResourceId::IronOre:
+                            outerCol = {0.44f, 0.36f, 0.34f};
+                            innerCol = {0.72f, 0.76f, 0.82f};
+                            break;
+                        case ResourceId::SilverOre:
+                            outerCol = {0.58f, 0.64f, 0.72f};
+                            innerCol = {0.88f, 0.94f, 1.00f};
+                            break;
+                        case ResourceId::GoldOre:
+                            outerCol = {0.72f, 0.66f, 0.54f};
+                            innerCol = {0.98f, 0.80f, 0.24f};
+                            break;
+                        default:
+                            break;
+                    }
+                }
+
+                BoulderEntity boulder{};
+                boulder.key = bKey;
+                boulder.basePos = glm::vec3{fx, *hmY + radius * 0.38f, fz};
+                boulder.radius = radius;
+                boulder.seed = bSeed;
+                boulder.maxHp = (radius > 1.25f) ? 4 : 3;
+                boulder.hp = boulder.maxHp;
+                boulder.dropResource = dropRes;
+                boulder.outerColor = outerCol * tone;
+                boulder.innerColor = innerCol * tone;
+                boulder.cpuMesh = makeBoulderSliceMesh(radius, bSeed, 0U);
+                boulder.gpuMesh = renderer_->uploadSlicedMesh(boulder.cpuMesh);
+                if (!boulder.gpuMesh.empty()) {
+                    registry_.emplace<BoulderEntity>(registry_.create(), std::move(boulder));
+                }
+            }
+        }
+    }
+}
+
+void App::updateBoulders(f32 dt) {
+    for (const auto [e, b] : registry_.view<BoulderEntity>().each()) {
+        (void)e;
+        if (b.shakeTimer > 0.0f) {
+            b.shakeTimer = std::max(0.0f, b.shakeTimer - dt);
+        }
+    }
+}
+
+bool App::tryMineTargetedBoulder() {
+    if (activeLayer_.type != WorldLayerType::Overworld) {
+        return false;
+    }
+    const auto& camTransform = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 rayOrigin = camTransform.position;
+    const glm::vec3 rayDir = glm::normalize(camTransform.forward());
+
+    f32 bestDist = 5.8f;
+    entt::entity hitEnt{entt::null};
+    glm::vec3 hitPoint{0.0f};
+    for (const auto [e, b] : registry_.view<BoulderEntity>().each()) {
+        const glm::vec3 oc = rayOrigin - b.basePos;
+        const f32 halfB = glm::dot(oc, rayDir);
+        const f32 rHit = b.radius * 1.08f;
+        const f32 c = glm::dot(oc, oc) - rHit * rHit;
+        const f32 disc = halfB * halfB - c;
+        if (disc < 0.0f) {
+            continue;
+        }
+        const f32 t = -halfB - std::sqrt(disc);
+        if (t > 0.0f && t < bestDist) {
+            bestDist = t;
+            hitEnt = e;
+            hitPoint = rayOrigin + rayDir * t;
+        }
+    }
+    if (hitEnt == entt::null) {
+        return false;
+    }
+
+    auto& boulder = registry_.get<BoulderEntity>(hitEnt);
+    boulder.shakeTimer = 0.16f;
+
+    // Pre-fracture on first hit so every pickaxe swing pops off real Voronoi stone shards one-by-one!
+    if (!boulder.fractured) {
+        const i32 shardCount = (boulder.radius > 1.25f) ? 8 : 6;
+        const std::vector<VoronoiShard> shards =
+            voronoiFractureMesh(boulder.cpuMesh, shardCount, boulder.seed, 1U);
+        boulder.remainingShards.reserve(shards.size());
+        for (const VoronoiShard& sh : shards) {
+            if (sh.mesh.empty()) {
+                continue;
+            }
+            SlicedMeshGpu gpu = renderer_->uploadSlicedMesh(sh.mesh);
+            if (!gpu.empty()) {
+                boulder.remainingShards.push_back(BoulderShardSlot{
+                    sh.centroid, sh.boundingRadius, sh.mesh, std::move(gpu)});
+            }
+        }
+        boulder.fractured = true;
+    }
+
+    // Spawn crisp stone chips on every pickaxe impact
+    std::vector<glm::vec3> chips;
+    chips.reserve(8U);
+    for (i32 i = 0; i < 8; ++i) {
+        const f32 a = static_cast<f32>(i) * 0.785398f;
+        chips.push_back(hitPoint + glm::vec3{std::cos(a) * 0.14f, std::sin(a) * 0.12f, std::sin(a * 1.7f) * 0.14f});
+    }
+    spawnWoodDebrisChips(chips, hitPoint);
+
+    // Pop 1 shard (or 2 on larger boulders) closest to the pickaxe hit point right away!
+    const i32 popCount = (boulder.remainingShards.size() > 5U) ? 2 : 1;
+    u32 rng = boulder.seed ^ static_cast<u32>(boulder.remainingShards.size() * 2654435761U);
+    auto nextF = [&rng]() noexcept -> f32 {
+        rng = rng * 1664525U + 1013904223U;
+        return static_cast<f32>((rng >> 8U) & 0xFFFFU) / 65535.0f;
+    };
+    for (i32 pi = 0; pi < popCount && !boulder.remainingShards.empty(); ++pi) {
+        std::size_t bestIdx = 0U;
+        f32 bestD2 = 1e9f;
+        for (std::size_t si = 0; si < boulder.remainingShards.size(); ++si) {
+            const glm::vec3 wp = boulder.basePos + boulder.remainingShards[si].centroid;
+            const glm::vec3 d = wp - hitPoint;
+            const f32 d2 = glm::dot(d, d);
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                bestIdx = si;
+            }
+        }
+        BoulderShardSlot slot = std::move(boulder.remainingShards[bestIdx]);
+        boulder.remainingShards.erase(boulder.remainingShards.begin() + static_cast<std::ptrdiff_t>(bestIdx));
+
+        const glm::vec3 worldCenter = boulder.basePos + slot.centroid;
+        glm::vec3 outDir = slot.centroid;
+        if (glm::length(outDir) < 1e-4f) {
+            outDir = glm::vec3{nextF() - 0.5f, 0.5f, nextF() - 0.5f};
+        }
+        outDir = glm::normalize(outDir);
+
+        DroppedItem drop{};
+        drop.resource = boulder.dropResource;
+        drop.block = BlockId::Stone;
+        drop.amount = 1;
+        drop.position = worldCenter;
+        drop.velocity = outDir * (1.8f + nextF() * 1.4f) + glm::vec3{0.0f, 2.0f + nextF() * 1.2f, 0.0f};
+        drop.angularVel = glm::vec3{(nextF() - 0.5f) * 5.0f, (nextF() - 0.5f) * 5.0f, (nextF() - 0.5f) * 5.0f};
+        drop.scale = glm::vec3{slot.boundingRadius * 1.35f};
+        drop.halfHeight = std::max(0.10f, slot.boundingRadius * 0.62f);
+        drop.onGround = false;
+        drop.light = boulder.light;
+
+        const entt::entity shardEnt = registry_.create();
+        registry_.emplace<DroppedItem>(shardEnt, drop);
+        registry_.emplace<DroppedShardMesh>(
+            shardEnt,
+            DroppedShardMesh{std::move(slot.gpuMesh), boulder.outerColor, boulder.innerColor});
+    }
+
+    if (boulder.remainingShards.empty()) {
+        brokenBoulderKeys_.insert(boulder.key);
+        chat_.addMessage("Boulder cleared! Press [F] to pick up stone shards.", glm::vec3{0.82f, 0.86f, 0.92f}, elapsedSec_);
+        registry_.destroy(hitEnt);
+    }
+    return true;
+}
+
 void App::updateDroppedItems(f32 dt) {
-    const glm::vec3 playerPos = registry_.get<PlayerController>(playerEntity_).body.position +
-                                glm::vec3{0.0f, 0.9f, 0.0f};
-    std::vector<entt::entity> pickedUp;
+    const auto& camTransform = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 rayOrigin = camTransform.position;
+    const glm::vec3 rayDir = glm::normalize(camTransform.forward());
+    constexpr f32 kPickupReach = 5.2f;
+    f32 bestHitDist = kPickupReach;
+    entt::entity bestDrop = entt::null;
 
     auto view = registry_.view<DroppedItem>();
     for (const auto [e, drop] : view.each()) {
         drop.ageSec += dt;
-        drop.velocity.y = std::max(drop.velocity.y - 16.0f * dt, -18.0f);
-        drop.position += drop.velocity * dt;
+        drop.highlighted = false;
 
-        // Heightmap / Smooth terrain / Crisp block floor resting collision
+        drop.velocity.y = std::max(drop.velocity.y - 16.0f * dt, -18.0f);
+        bool inWater = false;
+        if (world_->isHeightmapMode()) {
+            const WaterFlowSample flow = world_->sampleWaterFlow(drop.position.x, drop.position.z);
+            if (flow.loaded && flow.waterDepth >= 0.14f && drop.position.y <= flow.surfaceY + 0.08f) {
+                inWater = true;
+                const f32 buoyTarget = flow.surfaceY - 0.05f;
+                const f32 sub = std::clamp(buoyTarget - drop.position.y, 0.0f, 0.8f);
+                drop.velocity.y = std::clamp(drop.velocity.y + (18.0f + sub * 24.0f) * dt, -2.5f, 2.5f);
+                const glm::vec2 targetVel = flow.velocityXZ * 0.85f;
+                const f32 drag = 1.0f - std::exp(-5.0f * dt);
+                drop.velocity.x += (targetVel.x - drop.velocity.x) * drag;
+                drop.velocity.z += (targetVel.y - drop.velocity.z) * drag;
+            }
+        }
+        drop.position += drop.velocity * dt;
+        drop.yawRad += drop.angularVel.y * dt;
+        drop.pitchRad += drop.angularVel.x * dt;
+        drop.rollRad += drop.angularVel.z * dt;
+        drop.onGround = false;
+
+        // Heightmap / Mine Dual Heightmap / Build floor / Crisp block floor resting collision
         if (drop.velocity.y <= 0.0f) {
-            if (world_->isHeightmapMode()) {
-                const auto hmFloor = world_->sampleHeightmapY(drop.position.x, drop.position.z);
-                if (hmFloor.has_value() && (drop.position.y - 0.16f) <= *hmFloor) {
-                    drop.position.y = *hmFloor + 0.16f;
-                    drop.velocity.y = 0.0f;
-                    drop.velocity.x *= 0.82f;
-                    drop.velocity.z *= 0.82f;
+            if (world_->isHeightmapMode() || world_->isDualHeightmapMode()) {
+                std::optional<f32> floorY = world_->isDualHeightmapMode()
+                    ? world_->sampleMineFloorY(drop.position.x, drop.position.z)
+                    : world_->sampleHeightmapY(drop.position.x, drop.position.z);
+                if (!buildPieces_.empty()) {
+                    if (const auto buildY = sampleBuildSupportY(
+                            drop.position.x, drop.position.y + 0.16f, drop.position.z, buildPieces_);
+                        buildY.has_value()) {
+                        floorY = floorY.has_value() ? std::max(*floorY, *buildY) : buildY;
+                    }
+                }
+                if (floorY.has_value() && (drop.position.y - drop.halfHeight) <= *floorY) {
+                    drop.position.y = *floorY + drop.halfHeight;
+                    drop.onGround = true;
+                    if (drop.velocity.y < -1.1f) {
+                        drop.velocity.y = -drop.velocity.y * 0.26f;
+                        drop.angularVel *= 0.55f;
+                    } else {
+                        drop.velocity.y = 0.0f;
+                        drop.angularVel *= 0.25f;
+                    }
+                    const f32 fric = inWater ? 0.92f : 0.72f;
+                    drop.velocity.x *= fric;
+                    drop.velocity.z *= fric;
                 }
             } else {
                 const auto smoothFloor = sampleSmoothSurfaceY(
                     drop.position.x,
-                    drop.position.y - 0.16f,
+                    drop.position.y - drop.halfHeight,
                     drop.position.z,
                     [this](i32 wx, i32 wy, i32 wz) noexcept {
                         return world_->getBlock(wx, wy, wz);
                     },
                     2);
-                if (smoothFloor.has_value() && (drop.position.y - 0.16f) <= *smoothFloor) {
-                    drop.position.y = *smoothFloor + 0.16f;
-                    drop.velocity.y = 0.0f;
-                    drop.velocity.x *= 0.82f;
-                    drop.velocity.z *= 0.82f;
+                if (smoothFloor.has_value() && (drop.position.y - drop.halfHeight) <= *smoothFloor) {
+                    drop.position.y = *smoothFloor + drop.halfHeight;
+                    drop.onGround = true;
+                    drop.velocity.y = (drop.velocity.y < -1.1f) ? (-drop.velocity.y * 0.26f) : 0.0f;
+                    drop.velocity.x *= 0.72f;
+                    drop.velocity.z *= 0.72f;
+                    drop.angularVel *= 0.35f;
                 } else {
                     const i32 bx = static_cast<i32>(std::floor(drop.position.x));
-                    const i32 by = static_cast<i32>(std::floor(drop.position.y - 0.16f));
+                    const i32 by = static_cast<i32>(std::floor(drop.position.y - drop.halfHeight));
                     const i32 bz = static_cast<i32>(std::floor(drop.position.z));
                     const BlockId floorBlock = world_->getBlock(bx, by, bz);
                     if (isCollidable(floorBlock) && !isSmoothTerrain(floorBlock)) {
                         const f32 topY = static_cast<f32>(by) + blockTopHeight(floorBlock);
-                        if ((drop.position.y - 0.16f) <= topY) {
-                            drop.position.y = topY + 0.16f;
-                            drop.velocity.y = 0.0f;
-                            drop.velocity.x *= 0.82f;
-                            drop.velocity.z *= 0.82f;
+                        if ((drop.position.y - drop.halfHeight) <= topY) {
+                            drop.position.y = topY + drop.halfHeight;
+                            drop.onGround = true;
+                            drop.velocity.y = (drop.velocity.y < -1.1f) ? (-drop.velocity.y * 0.26f) : 0.0f;
+                            drop.velocity.x *= 0.72f;
+                            drop.velocity.z *= 0.72f;
+                            drop.angularVel *= 0.35f;
                         }
                     }
                 }
             }
         }
 
-        // Auto-pickup magnet when player is close
-        const glm::vec3 toPlayer = playerPos - drop.position;
-        const f32 dist = glm::length(toPlayer);
-        if (dist < 2.8f && drop.ageSec > 0.25f) {
-            if (dist < 0.95f) {
-                materials_.add(ResourceId::Wood, drop.amount);
-                pickedUp.push_back(e);
-            } else {
-                drop.position += (toPlayer / dist) * (7.5f * dt);
+        // Settle logs flat onto the ground instead of hovering or spinning forever
+        if (drop.onGround) {
+            const f32 settle = 1.0f - std::exp(-10.0f * dt);
+            drop.pitchRad *= (1.0f - settle);
+            drop.rollRad *= (1.0f - settle);
+        }
+
+        // Ray-sphere test from crosshair to highlight physical item for [F] pickup
+        const glm::vec3 oc = drop.position - rayOrigin;
+        const f32 proj = glm::dot(oc, rayDir);
+        if (proj > 0.0f && proj < bestHitDist) {
+            const f32 perpSq = glm::dot(oc, oc) - proj * proj;
+            constexpr f32 kHitRadius = 0.44f;
+            if (perpSq <= kHitRadius * kHitRadius) {
+                bestHitDist = proj;
+                bestDrop = e;
             }
         }
     }
 
-    if (!pickedUp.empty()) {
-        for (const entt::entity e : pickedUp) {
-            registry_.destroy(e);
-        }
-        char buf[96]{};
-        std::snprintf(buf, sizeof(buf), "+%zu Wood (Total: %d)", pickedUp.size(), materials_.get(ResourceId::Wood));
-        chat_.addMessage(buf, glm::vec3{0.82f, 0.95f, 0.55f}, elapsedSec_);
+    targetedDrop_ = bestDrop;
+    if (targetedDrop_ != entt::null && registry_.valid(targetedDrop_)) {
+        registry_.get<DroppedItem>(targetedDrop_).highlighted = true;
     }
+}
+
+bool App::tryPickupTargetedDrop() {
+    if (targetedDrop_ == entt::null || !registry_.valid(targetedDrop_)) {
+        return false;
+    }
+    const auto& drop = registry_.get<DroppedItem>(targetedDrop_);
+    const i32 amt = drop.amount;
+    const ResourceId res = (drop.resource != ResourceId::None)
+        ? drop.resource
+        : ((drop.block == BlockId::Wood) ? ResourceId::Wood : blockToResource(drop.block));
+    const ResourceId targetRes = (res == ResourceId::None) ? ResourceId::Wood : res;
+    if (targetRes == ResourceId::WoodPlank && drop.hasSpeciesColor) {
+        hasLastPlankSpecies_ = true;
+        lastPlankSpecies_ = drop.species;
+        lastPlankSeed_ = drop.treeSeed;
+    }
+    materials_.add(targetRes, amt);
+    registry_.destroy(targetedDrop_);
+    targetedDrop_ = entt::null;
+
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "+%d %s (Total: %d)",
+                  amt, resourceName(targetRes), materials_.get(targetRes));
+    chat_.addMessage(buf, glm::vec3{0.82f, 0.95f, 0.55f}, elapsedSec_);
+    return true;
 }
 
 void App::handleBlockEditing(f32 dt) {
     const auto& transform = registry_.get<Transform>(playerEntity_);
     const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
 
+    const bool impactNow = std::exchange(swingImpactPending_, false);
+
+    if (world_->isDualHeightmapMode()) {
+        targetedHit_.reset();
+        terrainHit_.reset();
+        buildPreview_.reset();
+        breakCooldown_ = std::max(0.0f, breakCooldown_ - dt);
+        placeCooldown_ = std::max(0.0f, placeCooldown_ - dt);
+        const bool canMine = mouseCaptured_ && !mainMenuUi_.isOpen() && !chat_.isOpen() &&
+                             !worldGenUi_.isOpen() && !craftUi_.isOpen() && !colonyUi_.isOpen() &&
+                             !storageUi_.isOpen() && !buildWheelUi_.isOpen();
+        const ToolType activeTool = toolForHotbarSlot(ctrl.hotbarIndex);
+        if (canMine && impactNow && activeTool != ToolType::Torch) {
+            tryMineCavernWall();
+        }
+        return;
+    }
+
     if (world_->isHeightmapMode()) {
         targetedHit_.reset();
-        terrainHit_ = raycastHeightmap(
-            transform.position,
-            transform.forward(),
-            std::max(ctrl.reachDistance, 14.0f),
-            [this](f32 wx, f32 wz) noexcept {
-                return world_->sampleHeightmapY(wx, wz);
-            });
+        if (const auto ch = world_->raycastCarveOrHeightmap(
+                transform.position,
+                transform.forward(),
+                std::max(ctrl.reachDistance, 14.0f))) {
+            terrainHit_ = TerrainRaycastHit{ch->point, ch->normal, ch->distance};
+        } else {
+            terrainHit_.reset();
+        }
 
         breakCooldown_ = std::max(0.0f, breakCooldown_ - dt);
         placeCooldown_ = std::max(0.0f, placeCooldown_ - dt);
 
+        // Highlight whichever Blueprint the player is aiming at (for [E] deposit / [X] remove)
+        for (const auto [be, bp] : registry_.view<BuildBlueprintEntity>().each()) {
+            (void)be;
+            bp.highlighted = false;
+        }
+        if (const auto bpHit = raycastBlueprints(transform.position, transform.forward(), 7.5f); bpHit.has_value()) {
+            registry_.get<BuildBlueprintEntity>(*bpHit).highlighted = true;
+        }
+
         if (buildMode_) {
+            // Merge placed pieces + any legacy pending blueprints
+            std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> combined = buildPieces_;
+            for (const auto [be, bp] : registry_.view<const BuildBlueprintEntity>().each()) {
+                (void)be;
+                BuildPieceData stub{};
+                stub.key = bp.key;
+                stub.material = bp.material;
+                stub.worldCenter = bp.worldCenter;
+                stub.yawRad = bp.yawRad;
+                stub.woodCost = bp.requiredCount;
+                combined.emplace(bp.key, stub);
+            }
+            // Carrying a log in Build Mode automatically places vertical Pillars
+            // and snaps horizontal Beams when aiming at a Pillar corner (with dashed white arrow)!
+            const BuildPieceType previewType = (ctrl.carriedLogCount > 0)
+                ? BuildPieceType::Pillar
+                : activeBuildType_;
             buildPreview_ = computeBuildPlacement(
                 transform.position,
                 transform.forward(),
                 14.0f,
-                activeBuildType_,
+                previewType,
                 buildRotOffset_,
                 [this](f32 wx, f32 wz) noexcept {
                     return world_->sampleHeightmapY(wx, wz);
                 },
-                buildPieces_);
+                combined);
         } else {
             buildPreview_.reset();
         }
@@ -3079,19 +5335,68 @@ void App::handleBlockEditing(f32 dt) {
         const ToolType activeTool = toolForHotbarSlot(ctrl.hotbarIndex);
         if (mouseCaptured_ && !buildMode_) {
             if (activeTool == ToolType::Axe) {
-                if (leftMouseHeld_ && breakCooldown_ <= 0.0f) {
+                if (impactNow) {
                     static_cast<void>(tryChopTargetedTree());
                 }
-            } else if (activeTool == ToolType::Pickaxe || activeTool == ToolType::Shovel) {
-                if (leftMouseHeld_ && breakCooldown_ <= 0.0f) {
+            } else if (activeTool == ToolType::Chisel) {
+                if (impactNow) {
+                    tryDemolishBuildPiece(true);
+                }
+            } else if (activeTool == ToolType::Pickaxe) {
+                if (impactNow) {
+                    if (!tryMineTargetedBoulder() && !tryChopTargetedTree() && terrainHit_.has_value()) {
+                        static constexpr std::array<f32, 4> kPickaxeRadii{0.50f, 0.75f, 1.00f, 1.50f};
+                        const f32 radius = kPickaxeRadii[static_cast<std::size_t>(std::clamp(pickaxeRadiusIndex_, 0, 3))];
+                        const glm::vec3 carveCenter = terrainHit_->point - terrainHit_->normal * (radius * 0.35f);
+
+                        // Prevent carving directly underneath placed build pieces or storage crates (1m guard)
+                        bool blockedByStructure = false;
+                        for (const auto& [bKey, bPiece] : buildPieces_) {
+                            (void)bKey;
+                            const glm::vec3 bp = bPiece.worldCenter;
+                            const f32 dx = carveCenter.x - bp.x;
+                            const f32 dz = carveCenter.z - bp.z;
+                            const f32 dy = bp.y - carveCenter.y;
+                            if (dx * dx + dz * dz < (radius + 2.2f) * (radius + 2.2f) && dy >= -0.5f && dy <= 1.2f) {
+                                blockedByStructure = true;
+                                break;
+                            }
+                        }
+                        if (!blockedByStructure) {
+                            const auto res = world_->applyCarveBrush(carveCenter, radius, registry_, *renderer_);
+                            if (res.removedVoxels > 0U) {
+                                mapDirty_ = true;
+                                const i32 amount = std::max(1, static_cast<i32>(res.removedVoxels / 16U));
+                                materials_.add(res.dominantMaterial, amount);
+                                if (res.dominantMaterial != ResourceId::Dirt &&
+                                    res.dominantMaterial != ResourceId::Stone) {
+                                    char oreBuf[64]{};
+                                    std::snprintf(oreBuf, sizeof(oreBuf), "Mined %s vein! (+%d)",
+                                                  resourceName(res.dominantMaterial), amount);
+                                    chat_.addMessage(oreBuf, glm::vec3{0.96f, 0.84f, 0.44f}, elapsedSec_);
+                                }
+                                std::vector<glm::vec3> chipPos;
+                                chipPos.reserve(6);
+                                for (i32 ci = 0; ci < 6; ++ci) {
+                                    const f32 a = static_cast<f32>(ci) * 1.0472f;
+                                    chipPos.push_back(terrainHit_->point + glm::vec3{
+                                        std::cos(a) * radius * 0.35f,
+                                        0.15f + static_cast<f32>(ci % 2) * 0.18f,
+                                        std::sin(a) * radius * 0.35f,
+                                    });
+                                }
+                                spawnWoodDebrisChips(chipPos, terrainHit_->point);
+                            }
+                        }
+                    }
+                }
+            } else if (activeTool == ToolType::Shovel) {
+                if (impactNow) {
                     if (!tryChopTargetedTree() && terrainHit_.has_value()) {
-                        const TerraformMode mode =
-                            (activeTool == ToolType::Shovel && shovelFlattenMode_)
-                                ? TerraformMode::Flatten
-                                : TerraformMode::Lower;
-                        const f32 strength = (mode == TerraformMode::Flatten)
-                            ? 0.35f
-                            : ((activeTool == ToolType::Pickaxe) ? 0.32f : 0.28f);
+                        const TerraformMode mode = shovelFlattenMode_
+                            ? TerraformMode::Flatten
+                            : TerraformMode::Lower;
+                        const f32 strength = (mode == TerraformMode::Flatten) ? 0.58f : 0.55f;
                         if (world_->applyTerraformBrush(
                                 terrainHit_->point.x,
                                 terrainHit_->point.z,
@@ -3101,24 +5406,15 @@ void App::handleBlockEditing(f32 dt) {
                                 ctrl.body.position.y,
                                 registry_,
                                 *renderer_,
-                                activeTool == ToolType::Shovel ? kSoilDigDepth : kMaxDigDepth)) {
+                                kSoilDigDepth)) {
                             mapDirty_ = true;
-                            breakCooldown_ = 0.06f;
                             if (mode == TerraformMode::Lower) {
-                                digYieldAccum_ += 0.34f;
-                                if (digYieldAccum_ >= 1.0f) {
-                                    digYieldAccum_ -= 1.0f;
-                                    const ResourceId gain = (activeTool == ToolType::Pickaxe)
-                                        ? ResourceId::Stone
-                                        : ResourceId::Dirt;
-                                    materials_.add(gain, 1);
-                                }
+                                materials_.add(ResourceId::Dirt, 1);
                             }
                         }
                     }
                 }
-                if (rightMouseHeld_ && placeCooldown_ <= 0.0f &&
-                    activeTool == ToolType::Shovel && terrainHit_.has_value()) {
+                if (rightMouseHeld_ && placeCooldown_ <= 0.0f && terrainHit_.has_value()) {
                     if (world_->applyTerraformBrush(
                             terrainHit_->point.x,
                             terrainHit_->point.z,
@@ -3175,12 +5471,14 @@ void App::updateWindowTitle(
     dayNight_.formatClock(clockBuf, sizeof(clockBuf));
     char title[288]{};
     if (activeLayer_.type == WorldLayerType::Mine) {
+        const MineBiome biome = mineBiomeForFloor(activeLayer_.floor);
         std::snprintf(
             title,
             sizeof(title),
-            "Voxel Game | %.0f FPS | [MINE F%d | %s] | %s | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u | Tris %u",
+            "Voxel Game | %.0f FPS | [MINE LAYER %d • %s | %s] | %s | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u | Tris %u",
             static_cast<f64>(fps),
             activeLayer_.floor,
+            mineBiomeName(biome),
             modeStr,
             clockBuf,
             static_cast<f64>(pos.x),
@@ -3197,13 +5495,15 @@ void App::updateWindowTitle(
         std::snprintf(
             title,
             sizeof(title),
-            "Voxel Game | %.0f FPS | [%s Lv.%d-%d | %s/%s] | %s | Wood:%d | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u | Tris %u",
+            "Voxel Game | %.0f FPS | [%s Lv.%d-%d | %s/%s%s%s] | %s | Wood:%d | Pos (%.1f, %.1f, %.1f) | Chunks %u/%u | Tris %u",
             static_cast<f64>(fps),
             reg.name,
             reg.levelMin,
             reg.levelMax,
             modeStr,
             dayNight_.phaseName(),
+            weather_.isRaining() ? "/" : "",
+            weather_.isRaining() ? weather_.modeName() : "",
             clockBuf,
             materials_.get(ResourceId::Wood),
             static_cast<f64>(pos.x),
@@ -3216,7 +5516,498 @@ void App::updateWindowTitle(
     SDL_SetWindowTitle(window_.get(), title);
 }
 
+i32 App::runAnimPreview() {
+    std::error_code ec;
+    std::filesystem::create_directories(config_.previewAnimDir, ec);
+    config_.world.horizontalRadius = 4;
+    beginWorldSession(GameMode::Overworld, false);
+    screen_ = AppScreen::Playing;
+    mainMenuUi_.setOpen(false);
+    setMouseCaptured(false);
+
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    auto& cam = registry_.get<Transform>(playerEntity_);
+    cam.yawDeg = 0.0f;
+    cam.pitchDeg = -8.0f;
+
+    // Pump world loading briefly so grass terrain & sky render cleanly behind the arms
+    for (int i = 0; i < 12; ++i) {
+        (void)world_->update(cam.position, registry_, *renderer_, cam.forward());
+    }
+    if (const auto fy = world_->sampleHeightmapY(ctrl.body.position.x, ctrl.body.position.z); fy.has_value()) {
+        ctrl.body.position.y = *fy + 0.05f;
+        cam.position = ctrl.body.eyePosition();
+    }
+
+    // Spawn a resting felled tree with attached foliage canopy right in front of the player
+    {
+        const glm::vec3 treeBase = ctrl.body.position + glm::vec3{0.0f, 0.0f, -5.5f};
+        FelledLogEntity fle{};
+        fle.log = makeFelledTrunkFromTree(
+            treeBase, 4.6f, 0.28f, glm::vec2{1.0f, 0.2f}, 4, TreeSpecies::Oak, 1, true);
+        fle.hasCanopy = true;
+        fle.canopySkeleton = buildDynamicTreeSkeleton(TreeSpecies::Oak, 1337U, 1.0f, 1.0f);
+        fle.canopyYawRad = 0.4f;
+        fle.canopyGrowth = 1.0f;
+        for (int s = 0; s < 140; ++s) {
+            stepFelledLogPhysics(fle.log, 0.016f,
+                [this](f32 wx, f32 wz) noexcept { return world_->sampleHeightmapY(wx, wz); });
+        }
+        registry_.emplace<FelledLogEntity>(registry_.create(), std::move(fle));
+    }
+
+    auto captureShot = [&](const char* filename, u32 hotbarSlot, SwingPhase phase, f32 progress, bool thirdPerson) {
+        ctrl.hotbarIndex = hotbarSlot;
+        ctrl.thirdPerson = thirdPerson;
+        ctrl.holdStyle = toolHoldStyle(toolForHotbarSlot(hotbarSlot));
+        ctrl.swing = SwingState{};
+        ctrl.swing.phase = phase;
+        ctrl.swing.phaseProgress = progress;
+        ctrl.actionBlend = (phase != SwingPhase::Idle) ? 1.0f : 0.0f;
+        ctrl.actionPhase = 0.0f;
+
+        DaylightState dl{};
+        dl.skyColor = glm::vec3{0.56f, 0.78f, 0.96f};
+        dl.sunDir = glm::normalize(glm::vec3{0.45f, 0.82f, 0.35f});
+        dl.sunIntensity = 1.0f;
+        dl.waterLevel = world_->waterLevelY();
+        dl.snowLevel = static_cast<f32>(world_->snowLevel());
+        dl.fogStart = 120.0f;
+        dl.fogEnd = 240.0f;
+        const HotbarHudState hud{
+            materials_, true, false, false, chiselSizeIndex_, mineShaftCount_, torchCount_,
+            activeBuildType_, activeBuildMaterial_, &inventory_, cursorHeldItem_,
+        };
+        (void)renderer_->renderFrame(
+            registry_, playerEntity_, viewportWidth_, viewportHeight_,
+            false, std::nullopt, true, false, dl, nullptr, 1.2, false,
+            nullptr, std::nullopt, nullptr, std::nullopt, &hud);
+        glFinish();
+
+        const i32 w = viewportWidth_;
+        const i32 h = viewportHeight_;
+        std::vector<u8> raw(static_cast<std::size_t>(w * h * 4));
+        std::vector<u8> flipped(raw.size());
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+        for (i32 y = 0; y < h; ++y) {
+            const std::size_t srcRow = static_cast<std::size_t>(h - 1 - y) * static_cast<std::size_t>(w * 4);
+            const std::size_t dstRow = static_cast<std::size_t>(y) * static_cast<std::size_t>(w * 4);
+            std::copy_n(raw.data() + srcRow, static_cast<std::size_t>(w * 4), flipped.data() + dstRow);
+        }
+        UniqueSdlSurface surf(SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, flipped.data(), w * 4));
+        if (surf) {
+            const std::filesystem::path outPath = config_.previewAnimDir / filename;
+            if (!SDL_SavePNG(surf.get(), outPath.string().c_str())) {
+                std::filesystem::path bmpPath = outPath;
+                bmpPath.replace_extension(".bmp");
+                if (!SDL_SaveBMP(surf.get(), bmpPath.string().c_str())) {
+                    std::fprintf(stderr, "Failed to save %s: %s\n", outPath.string().c_str(), SDL_GetError());
+                }
+            }
+        } else {
+            std::fprintf(stderr, "SDL_CreateSurfaceFrom failed: %s\n", SDL_GetError());
+        }
+        SDL_GL_SwapWindow(window_.get());
+    };
+
+    captureShot("01_2h_axe_idle.png",        0U, SwingPhase::Idle,   0.0f, false);
+    captureShot("02_2h_axe_windup.png",      0U, SwingPhase::WindUp, 0.95f, false);
+    captureShot("03_2h_axe_strike.png",      0U, SwingPhase::Strike, 0.85f, false);
+    captureShot("04_2h_pickaxe_idle.png",    1U, SwingPhase::Idle,   0.0f, false);
+    captureShot("05_chisel_hammer_idle.png", 3U, SwingPhase::Idle,   0.0f, false);
+    captureShot("06_chisel_hammer_strike.png", 3U, SwingPhase::Strike, 0.85f, false);
+    captureShot("07_1h_torch_idle.png",      7U, SwingPhase::Idle,   0.0f, false);
+    captureShot("08_3p_2h_windup.png",       0U, SwingPhase::WindUp, 0.90f, true);
+    std::printf("Saved 8 animation preview PNGs to %s\n", config_.previewAnimDir.string().c_str());
+    return (glGetError() == GL_NO_ERROR) ? 0 : 1;
+}
+
+i32 App::runCarvePreview() {
+    std::error_code ec;
+    std::filesystem::create_directories(config_.previewCarveDir, ec);
+    config_.world.horizontalRadius = 4;
+    beginWorldSession(GameMode::Overworld, false);
+    screen_ = AppScreen::Playing;
+    mainMenuUi_.setOpen(false);
+    setMouseCaptured(false);
+
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    auto& cam = registry_.get<Transform>(playerEntity_);
+
+    // Pump world loading so heightmap chunks around spawn are loaded & meshed
+    for (int i = 0; i < 24; ++i) {
+        (void)world_->update(cam.position, registry_, *renderer_, cam.forward());
+    }
+
+    // Use a guaranteed dry inland spot well above water level by scanning around spawn
+    f32 hillX = ctrl.body.position.x;
+    f32 hillZ = ctrl.body.position.z;
+    f32 bestH = -1e9f;
+    for (f32 dz = -18.0f; dz <= 18.0f; dz += 6.0f) {
+        for (f32 dx = -18.0f; dx <= 18.0f; dx += 6.0f) {
+            const f32 tx = ctrl.body.position.x + dx;
+            const f32 tz = ctrl.body.position.z + dz;
+            if (const auto h = world_->sampleHeightmapY(tx, tz); h.has_value() && *h > bestH) {
+                bestH = *h;
+                hillX = tx;
+                hillZ = tz;
+            }
+        }
+    }
+    const f32 baseSurf = std::max(bestH, world_->waterLevelY() + 3.0f);
+
+    // Build a clean steep mound centered at (hillX, hillZ) for a dramatic horizontal tunnel
+    static_cast<void>(world_->applyTerraformBrush(
+        hillX, hillZ, 10.0f, TerraformMode::Raise, 7.5f, baseSurf + 7.5f, registry_, *renderer_));
+    static_cast<void>(world_->applyTerraformBrush(
+        hillX, hillZ, 7.0f, TerraformMode::Raise, 5.5f, baseSurf + 9.0f, registry_, *renderer_));
+    for (int i = 0; i < 6; ++i) {
+        (void)world_->update(cam.position, registry_, *renderer_, cam.forward());
+    }
+
+    // 1. Carve a wide horizontal tunnel straight through the mound along X (hillX - 10 .. hillX + 10)
+    const f32 tunnelZ = hillZ;
+    const f32 tunnelY = baseSurf + 2.2f;
+    u32 tunnelRemoved = 0;
+    for (i32 step = -10; step <= 10; ++step) {
+        const glm::vec3 p{hillX + static_cast<f32>(step), tunnelY, tunnelZ};
+        tunnelRemoved += world_->applyCarveBrush(p, 1.50f, registry_, *renderer_).removedVoxels;
+    }
+
+    // 2. Carve a crisp vertical shaft right in front of the hill
+    const f32 shaftX = hillX - 11.5f;
+    const f32 shaftZ = hillZ + 6.5f;
+    const f32 shaftTop = world_->sampleHeightmapY(shaftX, shaftZ).value_or(baseSurf);
+    u32 shaftRemoved = 0;
+    for (i32 step = 0; step <= 6; ++step) {
+        const glm::vec3 p{shaftX, shaftTop - static_cast<f32>(step) * 0.85f, shaftZ};
+        shaftRemoved += world_->applyCarveBrush(p, 1.25f, registry_, *renderer_).removedVoxels;
+    }
+
+    // Spawn a freshwater spring right at the tunnel entrance and step dynamic water so we visually verify tunnel flooding!
+    const glm::vec3 springPos{hillX - 10.0f, tunnelY - 0.6f, tunnelZ};
+    static_cast<void>(world_->spawnWaterSpring(springPos.x, springPos.z, tunnelY + 0.15f));
+    const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash> emptyBuilds{};
+    for (int wStep = 0; wStep < 80; ++wStep) {
+        world_->stepDynamicWater(0.05f, registry_, *renderer_, emptyBuilds, nullptr, &springPos);
+    }
+
+    // Finish remeshing any adjacent dirty carved chunks
+    for (int i = 0; i < 8; ++i) {
+        (void)world_->update(cam.position, registry_, *renderer_, cam.forward());
+    }
+
+    std::printf("Carve preview: hill=(%.1f, %.1f, %.1f) tunnelRemoved=%u, shaftRemoved=%u\n",
+        static_cast<double>(hillX), static_cast<double>(baseSurf), static_cast<double>(hillZ),
+        tunnelRemoved, shaftRemoved);
+
+    auto captureView = [&](const char* filename, const glm::vec3& eye, const glm::vec3& lookTarget) {
+        cam.position = eye;
+        const glm::vec3 d = glm::normalize(lookTarget - eye);
+        cam.pitchDeg = glm::degrees(std::asin(std::clamp(d.y, -0.99f, 0.99f)));
+        // Engine forward: (cos(yaw)*cos(pitch), sin(pitch), sin(yaw)*cos(pitch))
+        cam.yawDeg = glm::degrees(std::atan2(d.z, d.x));
+        ctrl.thirdPerson = false;
+        ctrl.hotbarIndex = 1U; // Pickaxe
+        ctrl.holdStyle = toolHoldStyle(ToolType::Pickaxe);
+        ctrl.swing = SwingState{};
+
+        DaylightState dl{};
+        dl.skyColor = glm::vec3{0.56f, 0.78f, 0.96f};
+        dl.sunDir = glm::normalize(glm::vec3{0.45f, 0.82f, 0.35f});
+        dl.sunIntensity = 1.0f;
+        dl.waterLevel = world_->waterLevelY();
+        dl.snowLevel = static_cast<f32>(world_->snowLevel());
+        dl.fogStart = 140.0f;
+        dl.fogEnd = 280.0f;
+        const HotbarHudState hud{
+            materials_, true, false, false, chiselSizeIndex_, mineShaftCount_, torchCount_,
+            activeBuildType_, activeBuildMaterial_, &inventory_, cursorHeldItem_,
+        };
+        (void)renderer_->renderFrame(
+            registry_, playerEntity_, viewportWidth_, viewportHeight_,
+            false, std::nullopt, false, false, dl, nullptr, 1.2, false,
+            nullptr, std::nullopt, nullptr, std::nullopt, &hud);
+        glFinish();
+
+        const i32 w = viewportWidth_;
+        const i32 h = viewportHeight_;
+        std::vector<u8> raw(static_cast<std::size_t>(w * h * 4));
+        std::vector<u8> flipped(raw.size());
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+        for (i32 y = 0; y < h; ++y) {
+            const std::size_t srcRow = static_cast<std::size_t>(h - 1 - y) * static_cast<std::size_t>(w * 4);
+            const std::size_t dstRow = static_cast<std::size_t>(y) * static_cast<std::size_t>(w * 4);
+            std::copy_n(raw.data() + srcRow, static_cast<std::size_t>(w * 4), flipped.data() + dstRow);
+        }
+        UniqueSdlSurface surf(SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, flipped.data(), w * 4));
+        if (surf) {
+            const std::filesystem::path outPath = config_.previewCarveDir / filename;
+            if (!SDL_SavePNG(surf.get(), outPath.string().c_str())) {
+                std::filesystem::path bmpPath = outPath;
+                bmpPath.replace_extension(".bmp");
+                if (!SDL_SaveBMP(surf.get(), bmpPath.string().c_str())) {
+                    std::fprintf(stderr, "Failed to save %s: %s\n", outPath.string().c_str(), SDL_GetError());
+                }
+            }
+        }
+        SDL_GL_SwapWindow(window_.get());
+    };
+
+    captureView("01_tunnel_entrance.png",
+        {hillX - 14.5f, tunnelY + 0.6f, tunnelZ},
+        {hillX + 4.0f, tunnelY, tunnelZ});
+    captureView("02_tunnel_inside.png",
+        {hillX - 2.0f, tunnelY - 0.1f, tunnelZ},
+        {hillX + 14.0f, tunnelY + 0.1f, tunnelZ});
+    captureView("03_vertical_shaft.png",
+        {shaftX + 2.2f, shaftTop + 3.2f, shaftZ + 2.2f},
+        {shaftX, shaftTop - 2.8f, shaftZ});
+    captureView("04_hillside_chunk_seam.png",
+        {hillX - 9.0f, baseSurf + 11.5f, tunnelZ + 18.0f},
+        {hillX, baseSurf + 2.5f, tunnelZ});
+
+    std::printf("Saved 4 carve preview images to %s\n", config_.previewCarveDir.string().c_str());
+    return (glGetError() == GL_NO_ERROR) ? 0 : 1;
+}
+
+i32 App::runTreesPreview() {
+    std::error_code ec;
+    std::filesystem::create_directories(config_.previewTreesDir, ec);
+    config_.world.horizontalRadius = 4;
+    beginWorldSession(GameMode::PrefabSuperflat, false);
+    screen_ = AppScreen::Playing;
+    mainMenuUi_.setOpen(false);
+    setMouseCaptured(false);
+
+    // Clear auto-generated trees and place all 10 species side-by-side in 2 clean rows!
+    for (const entt::entity e : registry_.view<TreeEntity>()) {
+        registry_.destroy(e);
+    }
+
+    auto& ctrl = registry_.get<PlayerController>(playerEntity_);
+    auto& cam = registry_.get<Transform>(playerEntity_);
+    for (int i = 0; i < 16; ++i) {
+        (void)world_->update(cam.position, registry_, *renderer_, cam.forward());
+    }
+    const f32 baseX = ctrl.body.position.x;
+    const f32 baseZ = ctrl.body.position.z;
+    const f32 groundY = world_->sampleHeightmapY(baseX, baseZ).value_or(15.0f);
+
+    const std::array<std::pair<TreeSpecies, u32>, 10> lineup{{
+        {TreeSpecies::Oak,      101U},
+        {TreeSpecies::Pine,     202U},
+        {TreeSpecies::Birch,    3U},    // Golden Birch
+        {TreeSpecies::Maple,    1U},    // Crimson Maple
+        {TreeSpecies::Sakura,   5U},    // Soft Pink Sakura
+        {TreeSpecies::Acacia,   606U},
+        {TreeSpecies::Willow,   707U},
+        {TreeSpecies::Redwood,  808U},
+        {TreeSpecies::Cypress,  909U},
+        {TreeSpecies::Deadwood, 1010U},
+    }};
+    for (std::size_t i = 0; i < lineup.size(); ++i) {
+        const i32 row = static_cast<i32>(i / 5U);
+        const i32 col = static_cast<i32>(i % 5U);
+        const f32 tx = baseX + static_cast<f32>(col - 2) * 8.5f;
+        const f32 tz = baseZ - 14.0f - static_cast<f32>(row) * 10.5f;
+        const f32 ty = world_->sampleHeightmapY(tx, tz).value_or(groundY);
+        TreeEntity te{};
+        te.species = lineup[i].first;
+        te.treeSeed = lineup[i].second;
+        te.basePos = glm::vec3{tx, ty, tz};
+        te.scale = 1.0f;
+        te.growth = 1.0f;
+        te.yawRad = static_cast<f32>(i) * 0.7f;
+        te.skeleton = buildDynamicTreeSkeleton(te.species, static_cast<u32>(te.treeSeed), 1.0f, 1.0f);
+        te.light = packLight(0, 0, 0, 15);
+        registry_.emplace<TreeEntity>(registry_.create(), std::move(te));
+    }
+
+    auto captureView = [&](const char* filename, const glm::vec3& eye, const glm::vec3& lookTarget) {
+        cam.position = eye;
+        const glm::vec3 d = glm::normalize(lookTarget - eye);
+        cam.pitchDeg = glm::degrees(std::asin(std::clamp(d.y, -0.99f, 0.99f)));
+        cam.yawDeg = glm::degrees(std::atan2(d.z, d.x));
+        ctrl.thirdPerson = false;
+
+        DaylightState dl{};
+        dl.skyColor = glm::vec3{0.56f, 0.78f, 0.96f};
+        dl.sunDir = glm::normalize(glm::vec3{0.45f, 0.82f, 0.35f});
+        dl.sunIntensity = 1.0f;
+        dl.waterLevel = world_->waterLevelY();
+        dl.snowLevel = static_cast<f32>(world_->snowLevel());
+        dl.fogStart = 180.0f;
+        dl.fogEnd = 360.0f;
+        (void)renderer_->renderFrame(
+            registry_, playerEntity_, viewportWidth_, viewportHeight_,
+            false, std::nullopt, false, false, dl, nullptr, 1.2, false,
+            nullptr, std::nullopt, nullptr, std::nullopt, nullptr);
+        glFinish();
+
+        const i32 w = viewportWidth_;
+        const i32 h = viewportHeight_;
+        std::vector<u8> raw(static_cast<std::size_t>(w * h * 4));
+        std::vector<u8> flipped(raw.size());
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+        for (i32 y = 0; y < h; ++y) {
+            const std::size_t srcRow = static_cast<std::size_t>(h - 1 - y) * static_cast<std::size_t>(w * 4);
+            const std::size_t dstRow = static_cast<std::size_t>(y) * static_cast<std::size_t>(w * 4);
+            std::copy_n(raw.data() + srcRow, static_cast<std::size_t>(w * 4), flipped.data() + dstRow);
+        }
+        UniqueSdlSurface surf(SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, flipped.data(), w * 4));
+        if (surf) {
+            const std::filesystem::path outPath = config_.previewTreesDir / filename;
+            if (!SDL_SavePNG(surf.get(), outPath.string().c_str())) {
+                std::filesystem::path bmpPath = outPath;
+                bmpPath.replace_extension(".bmp");
+                static_cast<void>(SDL_SaveBMP(surf.get(), bmpPath.string().c_str()));
+            }
+        }
+        SDL_GL_SwapWindow(window_.get());
+    };
+
+    captureView("01_front_row.png",
+        {baseX, groundY + 6.5f, baseZ + 11.0f},
+        {baseX, groundY + 4.5f, baseZ - 14.0f});
+    captureView("02_overview_all_10.png",
+        {baseX + 24.0f, groundY + 14.5f, baseZ + 10.0f},
+        {baseX, groundY + 3.5f, baseZ - 18.0f});
+    captureView("03_back_row_closeup.png",
+        {baseX, groundY + 5.5f, baseZ - 4.0f},
+        {baseX, groundY + 4.0f, baseZ - 24.5f});
+
+    // 4. Close-up verification of real shader-carved V-notch on the ORIGINAL Oak trunk!
+    {
+        auto treeView = registry_.view<TreeEntity>();
+        for (const auto [e, tr] : treeView.each()) {
+            if (tr.species != TreeSpecies::Oak) continue;
+            // 4. Close-up verification of REAL 3D CSG solid multi-angle carved Oak trunk!
+            tr.hasChopNotch = true;
+            tr.maxHp = 6;
+            tr.hp = 2;
+            tr.chopDirXZ = glm::vec2{0.25f, 0.968f};
+            tr.chopHeightLocal = 0.80f;
+            tr.chopNotches[0] = TreeEntity::ChopNotchSlot{true, glm::vec2{0.25f, 0.968f}, 0.80f, 3};
+            tr.chopNotches[1] = TreeEntity::ChopNotchSlot{true, glm::vec2{-0.968f, 0.25f}, 0.52f, 2};
+            {
+                glm::vec3 segStart{0.0f};
+                glm::vec3 segEnd{0.0f, 3.0f, 0.0f};
+                f32 rBot = 0.40f;
+                f32 rTop = 0.34f;
+                for (const TreeBranchSegment& br : tr.skeleton.branches) {
+                    if (br.depth == 0U) {
+                        segStart = br.start;
+                        segEnd = br.end;
+                        rBot = br.radiusStart;
+                        rTop = br.radiusEnd;
+                        break;
+                    }
+                }
+                const f32 segH = std::max(1.2f, glm::length(segEnd - segStart));
+                SliceMesh prism = makeTaperedPrismSliceMesh(rBot, rTop, segH, 4);
+                translateSliceMesh(prism, segStart);
+                std::vector<WedgeNotch> notches{
+                    WedgeNotch{tr.chopNotches[0].dirXZ, tr.chopNotches[0].heightLocal, rBot * 0.72f, 0.34f},
+                    WedgeNotch{tr.chopNotches[1].dirXZ, tr.chopNotches[1].heightLocal, rBot * 0.56f, 0.32f},
+                };
+                const SliceMesh carved = carveWedgeNotches(prism, rBot, notches, 1U);
+                tr.slicedTrunkMesh = renderer_->uploadSlicedMesh(carved);
+                tr.hasSlicedTrunk = !tr.slicedTrunkMesh.empty();
+            }
+            captureView("04_chop_notch_closeup.png",
+                tr.basePos + glm::vec3{-1.15f, 1.38f, 2.05f},
+                tr.basePos + glm::vec3{0.0f, 1.10f, 0.0f});
+
+            // 5. Close-up verification of angled Mesh-Sliced Stump + Matching Sliced Log!
+            const f32 stumpH = 0.85f;
+            const f32 r = std::max(0.28f, tr.skeleton.trunkColliderRadius);
+            const SliceMesh prism = makeTaperedPrismSliceMesh(r * 1.14f, r * 0.94f, 2.8f, 4);
+            const glm::vec3 cutN = glm::normalize(glm::vec3{0.42f, 0.907f, 0.0f}); // ~25° diagonal cut visible in profile
+            const SliceResult sr = sliceMeshByPlane(prism, SlicePlane{{0.0f, stumpH, 0.0f}, cutN}, 1U);
+            const glm::vec3 sp = tr.basePos + glm::vec3{2.4f, 0.0f, 2.0f};
+            TreeStumpEntity stump{};
+            stump.basePos = sp;
+            stump.radius = r;
+            stump.height = stumpH;
+            stump.species = TreeSpecies::Oak;
+            stump.treeSeed = 101U;
+            stump.slicedMesh = renderer_->uploadSlicedMesh(sr.below);
+            stump.hasSlicedMesh = !stump.slicedMesh.empty();
+            registry_.emplace<TreeStumpEntity>(registry_.create(), std::move(stump));
+
+            FelledLogEntity slicedLog{};
+            slicedLog.log = makeFelledTrunkFromTree(sp + glm::vec3{1.9f, r * 0.88f, 0.25f}, 2.0f, r, {0.35f, 0.94f}, 2, TreeSpecies::Oak, 0, false);
+            slicedLog.log.orientation = glm::angleAxis(0.35f, glm::vec3{0.0f, 1.0f, 0.0f}) *
+                                        glm::angleAxis(1.5708f, glm::vec3{1.0f, 0.0f, 0.0f});
+            slicedLog.log.centerPos = sp + glm::vec3{1.9f, r * 0.88f, 0.25f};
+            slicedLog.log.syncEndpoints();
+            SliceMesh upper = sr.above;
+            translateSliceMesh(upper, glm::vec3{0.0f, -1.75f, 0.0f});
+            slicedLog.slicedMesh = renderer_->uploadSlicedMesh(upper);
+            slicedLog.hasSlicedMesh = !slicedLog.slicedMesh.empty();
+            registry_.emplace<FelledLogEntity>(registry_.create(), std::move(slicedLog));
+
+            captureView("05_sliced_stump_and_log.png",
+                sp + glm::vec3{1.0f, 1.45f, 3.1f},
+                sp + glm::vec3{0.95f, 0.55f, 0.05f});
+
+            // 6. Close-up verification of a large Boulder + its 3D Voronoi-fractured stone shards!
+            const glm::vec3 bp = tr.basePos + glm::vec3{-2.6f, 0.0f, 2.2f};
+            const f32 bRad = 1.05f;
+            const u32 bSeed = 4242U;
+            BoulderEntity previewBoulder{};
+            previewBoulder.key = 999999U;
+            previewBoulder.basePos = bp + glm::vec3{-1.15f, bRad * 0.42f, 0.0f};
+            previewBoulder.radius = bRad;
+            previewBoulder.seed = bSeed;
+            previewBoulder.cpuMesh = makeBoulderSliceMesh(bRad, bSeed, 0U);
+            previewBoulder.gpuMesh = renderer_->uploadSlicedMesh(previewBoulder.cpuMesh);
+            const auto shards = voronoiFractureMesh(previewBoulder.cpuMesh, 7, bSeed, 1U);
+            registry_.emplace<BoulderEntity>(registry_.create(), std::move(previewBoulder));
+
+            for (const VoronoiShard& shard : shards) {
+                SlicedMeshGpu sg = renderer_->uploadSlicedMesh(shard.mesh);
+                if (sg.empty()) continue;
+                DroppedItem d{};
+                d.resource = ResourceId::Stone;
+                d.block = BlockId::Stone;
+                d.amount = 1;
+                d.halfHeight = std::max(0.10f, shard.boundingRadius * 0.6f);
+                d.position = bp + glm::vec3{1.35f, d.halfHeight, 0.0f} + shard.centroid * 1.45f;
+                d.position.y = std::max(d.position.y, bp.y + d.halfHeight * 0.7f);
+                d.onGround = true;
+                const entt::entity se = registry_.create();
+                registry_.emplace<DroppedItem>(se, d);
+                registry_.emplace<DroppedShardMesh>(
+                    se,
+                    DroppedShardMesh{std::move(sg), {0.42f, 0.44f, 0.47f}, {0.72f, 0.74f, 0.77f}});
+            }
+
+            captureView("06_boulder_voronoi_fracture.png",
+                bp + glm::vec3{0.1f, 1.55f, 3.8f},
+                bp + glm::vec3{0.1f, 0.45f, 0.0f});
+            break;
+        }
+    }
+
+    std::printf("Saved 3 tree preview images to %s\n", config_.previewTreesDir.string().c_str());
+    return (glGetError() == GL_NO_ERROR) ? 0 : 1;
+}
+
 int App::run() {
+    if (!config_.previewAnimDir.empty()) {
+        return runAnimPreview();
+    }
+    if (!config_.previewCarveDir.empty()) {
+        return runCarvePreview();
+    }
+    if (!config_.previewTreesDir.empty()) {
+        return runTreesPreview();
+    }
     if (config_.smokeTest) {
         renderer_->renderAnimationEditor(animationEditor_, viewportWidth_, viewportHeight_, "");
         skinEditor_.open(playerSkin_);
@@ -3372,7 +6163,7 @@ int App::run() {
         const glm::vec3 camFwd = camTransform.forward();
         [[maybe_unused]] const WorldStats worldStats = world_->update(camPos, registry_, *renderer_, camFwd);
         world_->stepSoilSlump(dt, registry_, *renderer_);
-        world_->stepDynamicWater(dt, registry_, *renderer_, buildPieces_);
+        world_->stepDynamicWater(dt, registry_, *renderer_, buildPieces_, &weather_, &camPos);
 
         if (mapOpen_ || (config_.smokeTest && smokeRenderedFrames == 5)) {
             mapRefreshTimer_ -= dt;
@@ -3392,10 +6183,10 @@ int App::run() {
             worldGenUi_.setOpen(false);
         }
 
-        const bool anyUiOpen = mainMenuUi_.isOpen() || mapOpen_ || chat_.isOpen() ||
+        const bool anyUiOpen = mainMenuUi_.isOpen() || mapOpen_ || isoMapOpen_ || chat_.isOpen() ||
                                worldGenUi_.isOpen() || craftUi_.isOpen() ||
                                colonyUi_.isOpen() || storageUi_.isOpen() || buildWheelUi_.isOpen() ||
-                               springSettingsUi_.isOpen();
+                               springSettingsUi_.isOpen() || waterwheelUi_.isOpen();
 
         std::optional<glm::ivec3> selectedBlock;
         if (targetedHit_.has_value() && !anyUiOpen) {
@@ -3411,50 +6202,105 @@ int App::run() {
         daylight.night = dayNight_.isNight();
         daylight.waterLevel = world_->waterLevelY();
         daylight.snowLevel = static_cast<f32>(world_->snowLevel());
+        daylight.moistureDebug = moistureDebug_ && world_->isHeightmapMode() && activeLayer_.type == WorldLayerType::Overworld;
+        daylight.rainIntensity = (activeLayer_.type == WorldLayerType::Overworld) ? weather_.intensity : 0.0f;
+        daylight.isMineLayer = (activeLayer_.type == WorldLayerType::Mine);
+        daylight.mineFloor = activeLayer_.floor;
+        daylight.mineBiomeLabel = mineBiomeName(mineBiomeForFloor(activeLayer_.floor));
+        daylight.mineShafts = (activeLayer_.type == WorldLayerType::Mine) ? &mineExitPositions_ : &mineShafts_;
+        if (activeLayer_.type == WorldLayerType::Mine) {
+            const auto tIt = mineTorchesByFloor_.find(activeLayer_.floor);
+            daylight.mineTorches = (tIt != mineTorchesByFloor_.end()) ? &tIt->second : nullptr;
+        } else {
+            daylight.mineTorches = nullptr;
+        }
+        daylight.targetedMineShaft = targetedMineShaft_;
+        if (daylight.moistureDebug) {
+            const glm::vec3 probe = terrainHit_.has_value()
+                ? terrainHit_->point
+                : registry_.get<PlayerController>(playerEntity_).body.position;
+            const WaterFlowSample wf = world_->sampleWaterFlow(probe.x, probe.z);
+            daylight.probedMoisture = wf.loaded ? wf.moisture : -1.0f;
+        }
         const f32 nearEdge = static_cast<f32>(world_->config().horizontalRadius * kChunkSize);
         if (activeLayer_.type == WorldLayerType::Mine) {
             daylight.showSky = false;
-            daylight.skyColor = glm::vec3{0.02f, 0.02f, 0.03f};
-            daylight.sunIntensity = 0.04f;
-            daylight.fogStart = nearEdge * 0.25f;
-            daylight.fogEnd = nearEdge * 0.75f;
+            daylight.skyColor = glm::vec3{0.05f, 0.06f, 0.08f};
+            daylight.sunIntensity = 0.34f;
+            daylight.fogStart = nearEdge * 0.14f;
+            daylight.fogEnd = nearEdge * 0.42f;
         } else {
+            if (weather_.isRaining()) {
+                const f32 rainDim = std::clamp(weather_.intensity, 0.0f, 1.0f);
+                const glm::vec3 stormTint{0.28f, 0.34f, 0.42f};
+                daylight.skyColor = glm::mix(daylight.skyColor, stormTint, rainDim * 0.62f);
+                daylight.sunIntensity *= (1.0f - rainDim * 0.50f);
+            }
             daylight.fogStart = nearEdge * 0.58f;
             daylight.fogEnd = nearEdge * 0.96f;
         }
 
         std::optional<BrushRingOverlay> brushRing;
         std::optional<BuildGhostOverlay> buildGhost;
+        std::optional<WaterwheelState> waterwheelGhost;
         if (world_->isHeightmapMode() && !anyUiOpen) {
             const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
             const ToolType activeTool = toolForHotbarSlot(ctrl.hotbarIndex);
             if (buildMode_ && buildPreview_.has_value()) {
-                const ResourceId matRes = buildMaterialToResource(activeBuildMaterial_);
-                const bool canAffordPiece = materials_.has(matRes, buildPieceWoodCost(activeBuildType_));
+                const BuildPieceType previewType = buildPreview_->piece.key.type;
+                const bool logFrame = isLogFramePiece(previewType);
+                bool canAffordPiece = false;
+                if (logFrame && (ctrl.carriedLogCount > 0 || activeBuildMaterial_ == BuildMaterial::Wood)) {
+                    canAffordPiece = (ctrl.carriedLogCount > 0);
+                } else if (activeBuildMaterial_ == BuildMaterial::Wood) {
+                    canAffordPiece = materials_.has(ResourceId::WoodPlank, buildPieceWoodCost(previewType));
+                } else {
+                    canAffordPiece = materials_.has(buildMaterialToResource(activeBuildMaterial_), buildPieceWoodCost(previewType));
+                }
                 BuildPieceData ghostPiece = buildPreview_->piece;
-                ghostPiece.material = activeBuildMaterial_;
+                ghostPiece.material = (logFrame && ctrl.carriedLogCount > 0) ? BuildMaterial::Wood : activeBuildMaterial_;
                 buildGhost = BuildGhostOverlay{
                     ghostPiece,
                     buildPreview_->valid && canAffordPiece,
+                    buildPreview_->hasArrowGuide,
+                    buildPreview_->arrowStart,
+                    buildPreview_->arrowEnd,
                 };
+            } else if (activeTool == ToolType::Waterwheel && activeLayer_.type == WorldLayerType::Overworld &&
+                       terrainHit_.has_value()) {
+                WaterwheelState ghost{};
+                ghost.worldPos = terrainHit_->point;
+                ghost.yawRad = static_cast<f32>(buildRotOffset_ & 7U) * 0.78539816f;
+                waterwheelGhost = ghost;
             } else if ((activeTool == ToolType::Pickaxe || activeTool == ToolType::Shovel) && terrainHit_.has_value()) {
+                static constexpr std::array<f32, 4> kPickaxeRadii{0.50f, 0.75f, 1.00f, 1.50f};
+                const f32 ringRadius = (activeTool == ToolType::Pickaxe)
+                    ? kPickaxeRadii[static_cast<std::size_t>(std::clamp(pickaxeRadiusIndex_, 0, 3))]
+                    : terraformBrushRadius_;
                 const glm::vec3 ringCol = (activeTool == ToolType::Shovel && shovelFlattenMode_)
                     ? glm::vec3{0.35f, 0.88f, 1.0f}
                     : ((activeTool == ToolType::Pickaxe)
                            ? glm::vec3{0.82f, 0.86f, 0.92f}
                            : glm::vec3{0.96f, 0.68f, 0.36f});
-                brushRing = BrushRingOverlay{terrainHit_->point, terraformBrushRadius_, ringCol};
+                brushRing = BrushRingOverlay{terrainHit_->point, ringRadius, ringCol};
             }
         }
 
+        if (craftUi_.isOpen() && cursorHeldItem_.empty()) {
+            syncInventoryFromState();
+        }
         const HotbarHudState hotbarHud{
             materials_,
-            world_->isHeightmapMode(),
+            world_->isHeightmapMode() || world_->isDualHeightmapMode(),
             buildMode_,
             shovelFlattenMode_,
             chiselSizeIndex_,
+            mineShaftCount_,
+            torchCount_,
             activeBuildType_,
             activeBuildMaterial_,
+            &inventory_,
+            cursorHeldItem_,
         };
 
         std::optional<PrefabBoundsOverlay> prefabBounds;
@@ -3495,7 +6341,28 @@ int App::run() {
             targetedCrate_.has_value() ? std::optional<u32>(targetedCrate_->crateId) : std::nullopt,
             clockBuf,
             &buildWheelUi_,
-            &springSettingsUi_);
+            &springSettingsUi_,
+            &waterwheels_,
+            &waterwheelUi_,
+            waterwheelGhost);
+        if (isoMapOpen_) {
+            stepIsoMapPreview(dt);
+            const auto& tr = registry_.get<Transform>(playerEntity_);
+            const i32 side = isoMapGridRadius_ * 2 + 1;
+            const IsoMapView isoView{
+                isoMapCenterX_,
+                isoMapCenterZ_,
+                tr.position.x,
+                tr.position.z,
+                isoMapCellStep_,
+                static_cast<f32>(world_->waterLevel()),
+                isoMapGridRadius_,
+                isoMapLoadedTiles_,
+                side * side,
+                &isoMapDrawList_,
+            };
+            renderer_->renderIsoMapPreview(isoView, viewportWidth_, viewportHeight_);
+        }
         SDL_GL_SwapWindow(window_.get());
 
         ++fpsFrames;

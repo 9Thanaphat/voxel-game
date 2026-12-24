@@ -46,6 +46,10 @@ enum class BlockId : u8 {
     MineShaft = 18,
     OreCopper = 19,
     OreIron = 20,
+    OreCoal = 21,
+    OreTin = 22,
+    OreSilver = 23,
+    OreGold = 24,
 };
 
 /// BlockId (u8) bit layout:
@@ -57,7 +61,7 @@ constexpr u8 kBaseBlockMask = 0x1FU;
 constexpr u8 kSmoothTerrainBit = 0x80U;
 
 static_assert(
-    static_cast<u8>(BlockId::OreIron) <= kBaseBlockMask,
+    static_cast<u8>(BlockId::OreGold) <= kBaseBlockMask,
     "Base BlockId values must fit within kBaseBlockMask (0..31)");
 
 [[nodiscard]] constexpr BlockId baseBlock(BlockId id) noexcept {
@@ -230,6 +234,10 @@ struct LightChannels {
         case BlockId::MineShaft:  return "Mine Shaft [E]";
         case BlockId::OreCopper:  return "Copper Ore";
         case BlockId::OreIron:    return "Iron Ore";
+        case BlockId::OreCoal:    return "Coal";
+        case BlockId::OreTin:     return "Tin Ore";
+        case BlockId::OreSilver:  return "Silver Ore";
+        case BlockId::OreGold:    return "Gold Ore";
     }
     return "Unknown";
 }

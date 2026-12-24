@@ -15,6 +15,7 @@ layout(location = 4) in vec4 a_I1;
 layout(location = 5) in vec4 a_I2;
 layout(location = 6) in vec4 a_I3;
 layout(location = 7) in vec4 a_I4;
+layout(location = 8) in vec4 a_I5;
 
 uniform mat4 u_ViewProj;
 uniform float u_TimeSec;
@@ -28,6 +29,9 @@ out float v_SkyLight;
 out vec2 v_Uv;
 out float v_Shade;
 out float v_Layer;
+flat out vec4 v_Chop;
+flat out vec4 v_Chop2;
+flat out vec3 v_TrunkXZR;
 
 void main() {
     vec3 worldPos;
@@ -68,6 +72,9 @@ void main() {
         v_Uv = vec2(a_Pos.x, a_Pos.y);
         v_Shade = clamp(0.78 + 0.22 * tAxis, 0.75, 1.0);
         v_Layer = 0.0;
+        v_Chop = a_I4;
+        v_Chop2 = a_I5;
+        v_TrunkXZR = vec3(0.5 * (rawStart.x + end.x), 0.5 * (rawStart.z + end.z), max(0.5 * (a_I0.w + a_I1.w), 0.08));
     } else {
         vec3 center = a_I0.xyz;
         float radius = max(a_I0.w, 1e-4);
@@ -115,6 +122,8 @@ void main() {
         v_Uv = uv;
         v_Shade = a_I2.a;
         v_Layer = a_I4.y;
+        v_Chop = vec4(0.0);
+        v_TrunkXZR = vec3(0.0);
     }
 
     v_WorldPos = worldPos;

@@ -10,6 +10,7 @@
 #include "core/AssetBrowser.hpp"
 #include "core/StorageUi.hpp"
 #include "core/SpringSettingsUi.hpp"
+#include "core/WaterwheelUi.hpp"
 #include "core/WorldGenUi.hpp"
 #include "ecs/Components.hpp"
 #include "gfx/GlHandle.hpp"
@@ -19,6 +20,7 @@
 #include "world/ColonySystem.hpp"
 #include "world/HeightmapMesher.hpp"
 #include "world/RiverSystem.hpp"
+#include "world/WaterwheelSystem.hpp"
 #include "world/ToolSystem.hpp"
 #include "world/PlayerSkin.hpp"
 
@@ -48,6 +50,15 @@ struct DaylightState {
     f32 snowLevel = 106.0f;
     bool night = false;
     bool showSky = true;
+    bool moistureDebug = false;
+    f32 probedMoisture = -1.0f;
+    f32 rainIntensity = 0.0f;
+    bool isMineLayer = false;
+    i32 mineFloor = 1;
+    const std::vector<glm::vec3>* mineShafts = nullptr;
+    const std::vector<glm::vec3>* mineTorches = nullptr;
+    std::optional<std::size_t> targetedMineShaft = std::nullopt;
+    const char* mineBiomeLabel = nullptr;
 };
 
 struct BrushRingOverlay {
@@ -59,6 +70,30 @@ struct BrushRingOverlay {
 struct BuildGhostOverlay {
     BuildPieceData piece{};
     bool valid = false;
+    bool hasArrowGuide = false;
+    glm::vec3 arrowStart{0.0f};
+    glm::vec3 arrowEnd{0.0f};
+};
+
+struct IsoMapTile {
+    i32 gx = 0;
+    i32 gz = 0;
+    f32 height = 0.0f;
+    f32 shade = 1.0f;
+    BiomeId biome = BiomeId::Plains;
+};
+
+struct IsoMapView {
+    f32 centerX = 0.0f;
+    f32 centerZ = 0.0f;
+    f32 playerX = 0.0f;
+    f32 playerZ = 0.0f;
+    f32 cellStepMeters = 8.0f;
+    f32 seaLevel = 8.0f;
+    i32 gridRadius = 24;
+    i32 loadedTiles = 0;
+    i32 totalTiles = 0;
+    const std::vector<IsoMapTile>* tiles = nullptr;
 };
 
 struct HotbarHudState {
@@ -67,8 +102,12 @@ struct HotbarHudState {
     bool buildMode = false;
     bool shovelFlattenMode = false;
     i32 chiselSizeIndex = 2; // 0..3 -> 1x, 2x, 3x, 4x
+    i32 mineShaftCount = 0;
+    i32 torchCount = 0;
     BuildPieceType buildType = BuildPieceType::Floor;
     BuildMaterial buildMaterial = BuildMaterial::Wood;
+    const PlayerInventory* inventory = nullptr;
+    InventorySlot cursorHeld{};
 };
 
 struct PrefabBoundsOverlay {
@@ -93,6 +132,7 @@ public:
     void renderSkinEditor(const SkinEditor& editor,i32 width,i32 height) const;
     void renderAnimationEditor(const AnimationEditor& editor, i32 width, i32 height, const std::string& number,
         std::optional<std::size_t> imported = std::nullopt) const;
+    void renderIsoMapPreview(const IsoMapView& view, i32 width, i32 height) const;
 
     /// Re-reads assets/textures/foliage_*.png and re-uploads the texture array (F5).
     void reloadFoliageTextures();
@@ -108,6 +148,7 @@ public:
 
     /// Uploads a carved 0.125m micro-voxel build piece mesh into GPU buffers (DSA).
     [[nodiscard]] BuildPieceGpuMesh uploadBuildPieceMesh(const BuildPieceMeshData& meshData) const;
+    [[nodiscard]] SlicedMeshGpu uploadSlicedMesh(const SliceMesh& meshData) const;
 
     /// Uploads or updates the 2D RGBA8 top-down map texture on the main thread.
     void updateMapTexture(i32 width, i32 height, const u8* rgbaPixels);
@@ -142,12 +183,15 @@ public:
         std::optional<u32> targetedCrateId = std::nullopt,
         const char* clockText = nullptr,
         const BuildWheelUi* buildWheelUi = nullptr,
-        const SpringSettingsUi* springSettingsUi = nullptr) const;
+        const SpringSettingsUi* springSettingsUi = nullptr,
+        const std::vector<WaterwheelState>* waterwheels = nullptr,
+        const WaterwheelUi* waterwheelUi = nullptr,
+        std::optional<WaterwheelState> waterwheelGhost = std::nullopt) const;
 
 private:
     void setSkinNode(i32 node) const;
     gl::Texture playerSkinTexture_;
-    GLint locUsePlayerSkin_=-1, locSkinNode_=-1;
+    GLint locUsePlayerSkin_=-1, locSkinNode_=-1, locEntitySurfacePattern_=-1;
     const AnimationLibrary* animations_ = nullptr;
     const AssetCatalog* assetCatalog_ = nullptr;
     struct WaterDraw {
@@ -161,6 +205,8 @@ private:
         glm::vec4 endRadius{0.0f};   // xyz = world end, w = end radius
         glm::vec4 colorPhase{1.0f};  // rgb = bark color, a = wind phase
         glm::vec4 light{0.0f};       // rgb = block light, a = sky light
+        glm::vec4 chop{0.0f};        // notch 1: x,z = cut dir XZ, y = cut world Y, w = notch progress [0..1]
+        glm::vec4 chop2{0.0f};       // notch 2: second angle chop for multi-side chopping!
     };
 
     struct FoliageInstanceData {
@@ -274,6 +320,11 @@ private:
     GLint locTerrainLightSpace_ = -1;
     GLint locTerrainShadowsEnabled_ = -1;
     GLint locTerrainLowPolyAmount_ = -1;
+    GLint locTerrainMoistureDebug_ = -1;
+    GLint locTerrainIsMinePass_ = -1;
+    GLint locTerrainPointLightCount_ = -1;
+    GLint locTerrainPointLights_ = -1;
+    GLint locTerrainPointLightColors_ = -1;
 
     gl::Program shadowTerrainProgram_;
     GLint locShadowTerrainLightSpace_ = -1;
@@ -288,7 +339,7 @@ private:
         gl::Buffer vbo;
         u32 vertexCount = 0;
     };
-    std::array<BuildUnitMesh, 4> buildMeshes_;
+    std::array<BuildUnitMesh, 8> buildMeshes_;
     std::array<std::array<BuildUnitMesh, 5>, 4> toolMeshes_;
     std::vector<BuildUnitMesh> importedMeshes_;
     [[nodiscard]] const BuildUnitMesh* importedTool(ToolType tool) const noexcept;

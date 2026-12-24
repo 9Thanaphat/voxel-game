@@ -12,7 +12,7 @@ struct BuildWheelLayout {
     f32 centerX = 0.0f;
     f32 centerY = 0.0f;
     f32 radius = 128.0f;
-    std::array<UiRect, 4> pieceRects{};    // 0:Floor (Top), 1:Wall (Right), 2:Ramp (Bottom), 3:Roof (Left)
+    std::array<UiRect, 7> pieceRects{};    // 0:Floor, 1:Wall, 2:Ramp, 3:Roof, 4:Pillar, 5:Door, 6:Window
     std::array<UiRect, 3> materialRects{}; // 0:Wood, 1:Stone, 2:Dirt
     UiRect panelBackdropRect{};
 };

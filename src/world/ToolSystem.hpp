@@ -15,7 +15,36 @@ enum class ToolType : u8 {
     Shovel = 3,
     Chisel = 4,
     CratePlacer = 5,
+    Waterwheel = 6,
+    MineShaft = 7,
+    Torch = 8,
 };
+
+enum class HoldStyle : u8 {
+    Empty = 0,
+    OneHanded = 1,        // Right hand holds item (Torch, Crate, Waterwheel, MineShaft)
+    TwoHanded = 2,        // Both hands grip long tool shaft (Axe, Pickaxe, Shovel)
+    DualChiselHammer = 3, // Left hand holds Chisel, Right hand swings Hammer
+};
+
+[[nodiscard]] constexpr HoldStyle toolHoldStyle(ToolType tool) noexcept {
+    switch (tool) {
+        case ToolType::Axe:
+        case ToolType::Pickaxe:
+        case ToolType::Shovel:
+            return HoldStyle::TwoHanded;
+        case ToolType::Chisel:
+            return HoldStyle::DualChiselHammer;
+        case ToolType::CratePlacer:
+        case ToolType::Waterwheel:
+        case ToolType::MineShaft:
+        case ToolType::Torch:
+            return HoldStyle::OneHanded;
+        case ToolType::None:
+            return HoldStyle::Empty;
+    }
+    return HoldStyle::Empty;
+}
 
 [[nodiscard]] constexpr ToolType toolForHotbarSlot(u32 slotIndex) noexcept {
     switch (slotIndex) {
@@ -24,6 +53,9 @@ enum class ToolType : u8 {
         case 2U: return ToolType::Shovel;
         case 3U: return ToolType::Chisel;
         case 4U: return ToolType::CratePlacer;
+        case 5U: return ToolType::Waterwheel;
+        case 6U: return ToolType::MineShaft;
+        case 7U: return ToolType::Torch;
         default: return ToolType::None;
     }
 }
@@ -35,6 +67,9 @@ enum class ToolType : u8 {
         case ToolType::Shovel:      return "SHV";
         case ToolType::Chisel:      return "CSL";
         case ToolType::CratePlacer: return "BOX";
+        case ToolType::Waterwheel:  return "WHL";
+        case ToolType::MineShaft:   return "SHF";
+        case ToolType::Torch:       return "TRC";
         case ToolType::None:        return "";
     }
     return "";
@@ -47,6 +82,9 @@ enum class ToolType : u8 {
         case ToolType::Shovel:      return "Shovel";
         case ToolType::Chisel:      return "Chisel";
         case ToolType::CratePlacer: return "Storage Crate";
+        case ToolType::Waterwheel:  return "Waterwheel";
+        case ToolType::MineShaft:   return "Mine Shaft";
+        case ToolType::Torch:       return "Torch";
         case ToolType::None:        return "Empty";
     }
     return "Empty";
@@ -79,7 +117,7 @@ enum class ToolType : u8 {
 
 /// Pure-CPU material bag carried by the player (used directly by Build Mode & Storage Crates).
 struct PlayerMaterials {
-    static constexpr std::size_t kResourceCount = 7;
+    static constexpr std::size_t kResourceCount = 14;
     std::array<i32, kResourceCount> counts{};
 
     [[nodiscard]] i32 get(ResourceId id) const noexcept {
@@ -126,10 +164,15 @@ struct PlayerMaterials {
     void setInfiniteForPrefab() noexcept {
         counts.fill(0);
         set(ResourceId::Wood, 999);
+        set(ResourceId::WoodPlank, 999);
         set(ResourceId::Stone, 999);
         set(ResourceId::Dirt, 999);
         set(ResourceId::CopperOre, 999);
         set(ResourceId::IronOre, 999);
+        set(ResourceId::Coal, 999);
+        set(ResourceId::TinOre, 999);
+        set(ResourceId::SilverOre, 999);
+        set(ResourceId::GoldOre, 999);
         set(ResourceId::Food, 999);
     }
 };

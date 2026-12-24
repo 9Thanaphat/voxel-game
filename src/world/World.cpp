@@ -2,6 +2,7 @@
 #include "ecs/Components.hpp"
 #include "world/HeightmapMesher.hpp"
 #include "world/VoxelLight.hpp"
+#include "world/VoxelSurfaceMesher.hpp"
 #include "world/WaterSolver.hpp"
 
 #include <algorithm>
@@ -303,12 +304,80 @@ void World::buildTopDownMapPixels(
     i32 centerZ,
     i32 mapSize,
     i32 blocksPerPixel,
-    std::vector<u8>& outRgba) const {
+    std::vector<u8>& outRgba,
+    const std::unordered_set<u64>* exploredMineCells) const {
     const i32 step = std::max(blocksPerPixel, 1);
     const i32 half = mapSize / 2;
     const auto pixelCount = static_cast<std::size_t>(mapSize) * static_cast<std::size_t>(mapSize);
 
     outRgba.resize(pixelCount * 4U);
+
+    // Fog-of-War Cave Map for 2.5D Dual Heightmap Mine
+    if (isDualHeightmapMode()) {
+        for (i32 py = 0; py < mapSize; ++py) {
+            const i32 wz = centerZ - (py - half) * step;
+            for (i32 px = 0; px < mapSize; ++px) {
+                const i32 wx = centerX + (px - half) * step;
+                const std::size_t outIdx =
+                    (static_cast<std::size_t>(px) + static_cast<std::size_t>(py) * static_cast<std::size_t>(mapSize)) * 4U;
+
+                // Fog-of-War: keep unexplored cave cells shrouded in deep darkness
+                if (exploredMineCells != nullptr) {
+                    const i32 qx = (wx >= 0) ? (wx / 2) : ((wx - 1) / 2);
+                    const i32 qz = (wz >= 0) ? (wz / 2) : ((wz - 1) / 2);
+                    if (!exploredMineCells->contains(makeTerrainGridKey(qx, qz))) {
+                        outRgba[outIdx + 0U] = 9;
+                        outRgba[outIdx + 1U] = 10;
+                        outRgba[outIdx + 2U] = 13;
+                        outRgba[outIdx + 3U] = 248;
+                        continue;
+                    }
+                }
+
+                const ColumnCoord col{floorDivChunk(wx), floorDivChunk(wz)};
+                const auto it = mineDualSlots_.find(col);
+                if (it == mineDualSlots_.end() || !it->second.data) {
+                    // Explored previously but chunk currently unloaded: show dim memory tint
+                    outRgba[outIdx + 0U] = 24;
+                    outRgba[outIdx + 1U] = 22;
+                    outRgba[outIdx + 2U] = 24;
+                    outRgba[outIdx + 3U] = 245;
+                    continue;
+                }
+                const i32 lx = std::clamp(wx - col.x * kChunkSize, 0, kChunkSize);
+                const i32 lz = std::clamp(wz - col.z * kChunkSize, 0, kChunkSize);
+                const DualHeightCell& c = it->second.data->at(lx, lz);
+                const bool open = !c.isSolid();
+
+                std::array<u8, 3> rgb{44, 34, 26};
+                switch (static_cast<MineBiome>(c.biome)) {
+                    case MineBiome::DirtCavern:
+                        rgb = open ? std::array<u8, 3>{136, 106, 76} : std::array<u8, 3>{44, 31, 22};
+                        break;
+                    case MineBiome::ClayRuins:
+                        rgb = open ? std::array<u8, 3>{128, 126, 134} : std::array<u8, 3>{46, 40, 44};
+                        break;
+                    case MineBiome::CrystalCavern:
+                        rgb = open ? std::array<u8, 3>{78, 140, 148} : std::array<u8, 3>{24, 46, 54};
+                        break;
+                    case MineBiome::DeepBasalt:
+                        rgb = open ? std::array<u8, 3>{104, 82, 80} : std::array<u8, 3>{30, 22, 24};
+                        break;
+                }
+                if (!open && c.oreType > 0U) {
+                    if (c.oreType == 1U) rgb = {228, 134, 62};       // Copper
+                    else if (c.oreType == 2U) rgb = {184, 212, 232}; // Iron
+                    else rgb = {104, 242, 255};                      // Gold / Crystal
+                }
+                outRgba[outIdx + 0U] = rgb[0];
+                outRgba[outIdx + 1U] = rgb[1];
+                outRgba[outIdx + 2U] = rgb[2];
+                outRgba[outIdx + 3U] = 245;
+            }
+        }
+        return;
+    }
+
     std::vector<i16> heights(pixelCount, static_cast<i16>(-32000));
     std::vector<BlockId> blocks(pixelCount, BlockId::Air);
 
@@ -323,19 +392,27 @@ void World::buildTopDownMapPixels(
 
             if (heightmapMode) {
                 const auto hOpt = sampleHeightmapY(static_cast<f32>(wx), static_cast<f32>(wz));
+                f32 h = 0.0f;
+                BiomeId biome = BiomeId::Plains;
                 if (hOpt.has_value()) {
-                    const f32 h = *hOpt;
-                    heights[idx] = static_cast<i16>(std::floor(h));
-                    const f32 waterY = waterLevelY();
-                    if (h < waterY) {
-                        blocks[idx] = BlockId::Water;
-                    } else if (h < waterY + 2.0f) {
-                        blocks[idx] = BlockId::Sand;
-                    } else if (h >= static_cast<f32>(snowLevel()) - 4.0f) {
-                        blocks[idx] = BlockId::Snow;
-                    } else {
-                        blocks[idx] = BlockId::Grass;
-                    }
+                    h = *hOpt;
+                } else {
+                    const SurfaceSample surf = generator_->sampleSurface(static_cast<f32>(wx), static_cast<f32>(wz));
+                    h = surf.baseHeight;
+                    biome = surf.biome;
+                }
+                heights[idx] = static_cast<i16>(std::floor(h));
+                const f32 waterY = waterLevelY();
+                if (h < waterY) {
+                    blocks[idx] = BlockId::Water;
+                } else if (h < waterY + 2.0f || biome == BiomeId::Desert || biome == BiomeId::Beach) {
+                    blocks[idx] = BlockId::Sand;
+                } else if (h >= static_cast<f32>(snowLevel()) - 4.0f) {
+                    blocks[idx] = BlockId::Snow;
+                } else if (biome == BiomeId::Alpine) {
+                    blocks[idx] = BlockId::Stone;
+                } else {
+                    blocks[idx] = BlockId::Grass;
                 }
             } else {
                 const auto hit = sampleTopBlock(wx, wz);
@@ -369,6 +446,10 @@ void World::buildTopDownMapPixels(
             case BlockId::MineShaft:  return {242, 184, 64};
             case BlockId::OreCopper:  return {194, 112, 62};
             case BlockId::OreIron:    return {198, 184, 168};
+            case BlockId::OreCoal:    return {46, 48, 54};
+            case BlockId::OreTin:     return {164, 170, 178};
+            case BlockId::OreSilver:  return {212, 224, 240};
+            case BlockId::OreGold:    return {240, 198, 66};
             case BlockId::Air:        return {18, 22, 30};
         }
         return {255, 0, 255};
@@ -989,15 +1070,302 @@ void World::uploadReadyMeshes(entt::registry& registry, const Renderer& renderer
 }
 
 bool World::isHeightmapLoaded(f32 wx, f32 wz) const noexcept {
-    if (!isHeightmapMode()) {
-        return false;
-    }
     const ColumnCoord col{
         floorDivChunk(static_cast<i32>(std::floor(wx))),
         floorDivChunk(static_cast<i32>(std::floor(wz))),
     };
+    if (isDualHeightmapMode()) {
+        const auto it = mineDualSlots_.find(col);
+        return it != mineDualSlots_.end() && it->second.data != nullptr;
+    }
+    if (!isHeightmapMode()) {
+        return false;
+    }
     const auto it = heightmapSlots_.find(col);
     return it != heightmapSlots_.end() && it->second.data != nullptr;
+}
+
+std::optional<f32> World::sampleMineFloorY(f32 wx, f32 wz) const noexcept {
+    if (!isDualHeightmapMode()) return std::nullopt;
+    const i32 ix = static_cast<i32>(std::floor(wx));
+    const i32 iz = static_cast<i32>(std::floor(wz));
+    const ColumnCoord col{floorDivChunk(ix), floorDivChunk(iz)};
+    const auto it = mineDualSlots_.find(col);
+    if (it == mineDualSlots_.end() || !it->second.data) return std::nullopt;
+    const i32 lx = std::clamp(ix - col.x * kChunkSize, 0, kChunkSize - 1);
+    const i32 lz = std::clamp(iz - col.z * kChunkSize, 0, kChunkSize - 1);
+    const f32 fx = std::clamp(wx - static_cast<f32>(ix), 0.0f, 1.0f);
+    const f32 fz = std::clamp(wz - static_cast<f32>(iz), 0.0f, 1.0f);
+    const auto& c = *it->second.data;
+    const f32 a = c.at(lx, lz).floorY * (1.0f - fx) + c.at(lx + 1, lz).floorY * fx;
+    const f32 b = c.at(lx, lz + 1).floorY * (1.0f - fx) + c.at(lx + 1, lz + 1).floorY * fx;
+    return a * (1.0f - fz) + b * fz;
+}
+
+std::optional<f32> World::sampleMineCeilingY(f32 wx, f32 wz) const noexcept {
+    if (!isDualHeightmapMode()) return std::nullopt;
+    const i32 ix = static_cast<i32>(std::floor(wx));
+    const i32 iz = static_cast<i32>(std::floor(wz));
+    const ColumnCoord col{floorDivChunk(ix), floorDivChunk(iz)};
+    const auto it = mineDualSlots_.find(col);
+    if (it == mineDualSlots_.end() || !it->second.data) return std::nullopt;
+    const i32 lx = std::clamp(ix - col.x * kChunkSize, 0, kChunkSize - 1);
+    const i32 lz = std::clamp(iz - col.z * kChunkSize, 0, kChunkSize - 1);
+    const f32 fx = std::clamp(wx - static_cast<f32>(ix), 0.0f, 1.0f);
+    const f32 fz = std::clamp(wz - static_cast<f32>(iz), 0.0f, 1.0f);
+    const auto& c = *it->second.data;
+    const f32 a = c.at(lx, lz).ceilingY * (1.0f - fx) + c.at(lx + 1, lz).ceilingY * fx;
+    const f32 b = c.at(lx, lz + 1).ceilingY * (1.0f - fx) + c.at(lx + 1, lz + 1).ceilingY * fx;
+    return a * (1.0f - fz) + b * fz;
+}
+
+void World::importMineCellEdits(const std::unordered_map<u64, DualHeightCell>& edits) {
+    mineCellEdits_ = edits;
+    for (auto& [col, slot] : mineDualSlots_) {
+        if (!slot.data) continue;
+        const i32 baseX = col.x * kChunkSize;
+        const i32 baseZ = col.z * kChunkSize;
+        bool changed = false;
+        for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+            for (i32 lx = 0; lx < kTerrainSamplesPerSide; ++lx) {
+                const u64 key = makeTerrainGridKey(baseX + lx, baseZ + lz);
+                if (const auto it = mineCellEdits_.find(key); it != mineCellEdits_.end()) {
+                    slot.data->at(lx, lz) = it->second;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            slot.data->recomputeBounds();
+            slot.meshDirty = true;
+        }
+    }
+}
+
+void World::ensureMineShaftChamber(
+    f32 wx, f32 wz, f32 radius,
+    entt::registry* registry, const Renderer* renderer) {
+    if (radius <= 0.5f) return;
+    const i32 minX = static_cast<i32>(std::floor(wx - radius));
+    const i32 maxX = static_cast<i32>(std::ceil(wx + radius));
+    const i32 minZ = static_cast<i32>(std::floor(wz - radius));
+    const i32 maxZ = static_cast<i32>(std::ceil(wz + radius));
+
+    std::unordered_set<ColumnCoord, ColumnCoordHash> touched;
+    for (i32 gz = minZ; gz <= maxZ; ++gz) {
+        for (i32 gx = minX; gx <= maxX; ++gx) {
+            const f32 d = std::hypot(static_cast<f32>(gx) - wx, static_cast<f32>(gz) - wz);
+            if (d > radius) continue;
+            const f32 t = 1.0f - std::clamp((d - radius * 0.45f) / (radius * 0.55f), 0.0f, 1.0f);
+            const f32 smooth = t * t * (3.0f - 2.0f * t);
+            const f32 archH = 3.2f + smooth * 2.6f;
+
+            const u64 key = makeTerrainGridKey(gx, gz);
+            DualHeightCell cell{};
+            if (const auto editIt = mineCellEdits_.find(key); editIt != mineCellEdits_.end()) {
+                cell = editIt->second;
+            } else {
+                const ColumnCoord col{floorDivChunk(gx), floorDivChunk(gz)};
+                if (const auto slotIt = mineDualSlots_.find(col);
+                    slotIt != mineDualSlots_.end() && slotIt->second.data) {
+                    cell = slotIt->second.data->at(gx - col.x * kChunkSize, gz - col.z * kChunkSize);
+                } else {
+                    cell.floorY = kMineBaseFloorY;
+                    cell.biome = static_cast<u8>(mineBiomeForFloor(config_.layer.floor));
+                }
+            }
+            cell.ceilingY = std::max(cell.ceilingY, cell.floorY + archH);
+            cell.wallHp = 0U;
+            cell.maxWallHp = 0U;
+            cell.oreType = 0U;
+            mineCellEdits_[key] = cell;
+
+            for (i32 dz = 0; dz >= -1; --dz) {
+                for (i32 dx = 0; dx >= -1; --dx) {
+                    const ColumnCoord col{floorDivChunk(gx + dx), floorDivChunk(gz + dz)};
+                    const auto it = mineDualSlots_.find(col);
+                    if (it == mineDualSlots_.end() || !it->second.data) continue;
+                    const i32 lx = gx - col.x * kChunkSize;
+                    const i32 lz = gz - col.z * kChunkSize;
+                    if (lx < 0 || lx > kChunkSize || lz < 0 || lz > kChunkSize) continue;
+                    it->second.data->at(lx, lz) = cell;
+                    touched.insert(col);
+                }
+            }
+        }
+    }
+
+    if (registry && renderer) {
+        for (const ColumnCoord& col : touched) {
+            auto it = mineDualSlots_.find(col);
+            if (it == mineDualSlots_.end() || !it->second.data) continue;
+            it->second.data->recomputeBounds();
+            const TerrainMeshData mesh = buildMineDualHeightmapMesh(*it->second.data);
+            TerrainChunkGpuMesh gpuMesh = renderer->uploadTerrainMesh(mesh);
+            TerrainChunkTag tag{col, it->second.data->minY(), it->second.data->maxY(), {}};
+            if (it->second.entity == entt::null || !registry->valid(it->second.entity)) {
+                it->second.entity = registry->create();
+                registry->emplace<TerrainChunkTag>(it->second.entity, tag);
+                registry->emplace<TerrainChunkGpuMesh>(it->second.entity, std::move(gpuMesh));
+            } else {
+                registry->replace<TerrainChunkTag>(it->second.entity, tag);
+                registry->replace<TerrainChunkGpuMesh>(it->second.entity, std::move(gpuMesh));
+            }
+            it->second.meshDirty = false;
+        }
+    }
+}
+
+World::MineCarveResult World::carveMineDualHeightmap(
+    f32 wx, f32 wz, f32 radius, u8 damage,
+    entt::registry& registry, const Renderer& renderer) {
+    MineCarveResult res{};
+    if (!isDualHeightmapMode() || radius <= 0.1f || damage == 0U) return res;
+    const i32 minX = static_cast<i32>(std::floor(wx - radius));
+    const i32 maxX = static_cast<i32>(std::ceil(wx + radius));
+    const i32 minZ = static_cast<i32>(std::floor(wz - radius));
+    const i32 maxZ = static_cast<i32>(std::ceil(wz + radius));
+
+    std::unordered_set<ColumnCoord, ColumnCoordHash> touched;
+    for (i32 gz = minZ; gz <= maxZ; ++gz) {
+        for (i32 gx = minX; gx <= maxX; ++gx) {
+            const f32 d = std::hypot(static_cast<f32>(gx) - wx, static_cast<f32>(gz) - wz);
+            if (d > radius) continue;
+            const f32 w = softBrushFalloff(d, radius);
+            if (w <= 0.05f) continue;
+
+            const ColumnCoord ownerCol{floorDivChunk(gx), floorDivChunk(gz)};
+            const auto ownerIt = mineDualSlots_.find(ownerCol);
+            if (ownerIt == mineDualSlots_.end() || !ownerIt->second.data) continue;
+            const i32 olx = gx - ownerCol.x * kChunkSize;
+            const i32 olz = gz - ownerCol.z * kChunkSize;
+            DualHeightCell updated = ownerIt->second.data->at(olx, olz);
+            if (!updated.isSolid() && updated.wallHp == 0U) {
+                continue;
+            }
+
+            res.hitWall = true;
+            res.biome = static_cast<MineBiome>(updated.biome);
+            if (updated.maxWallHp == 0U) {
+                updated.maxWallHp = mineBiomeBaseWallHp(res.biome);
+                updated.wallHp = updated.maxWallHp;
+            }
+
+            if (updated.wallHp > damage) {
+                updated.wallHp = static_cast<u8>(updated.wallHp - damage);
+                res.remainingWallHp = std::max(res.remainingWallHp, updated.wallHp);
+            } else {
+                updated.wallHp = 0U;
+                const f32 archHeight = 3.6f + 1.4f * w;
+                updated.ceilingY = std::max(updated.ceilingY, updated.floorY + archHeight);
+                res.brokeThrough = true;
+                res.brokenOreType = std::max(res.brokenOreType, updated.oreType);
+                updated.oreType = 0U;
+            }
+
+            mineCellEdits_[makeTerrainGridKey(gx, gz)] = updated;
+
+            for (i32 dz = 0; dz >= -1; --dz) {
+                for (i32 dx = 0; dx >= -1; --dx) {
+                    const ColumnCoord col{floorDivChunk(gx + dx), floorDivChunk(gz + dz)};
+                    const auto it = mineDualSlots_.find(col);
+                    if (it == mineDualSlots_.end() || !it->second.data) continue;
+                    const i32 lx = gx - col.x * kChunkSize;
+                    const i32 lz = gz - col.z * kChunkSize;
+                    if (lx < 0 || lx > kChunkSize || lz < 0 || lz > kChunkSize) continue;
+                    it->second.data->at(lx, lz) = updated;
+                    touched.insert(col);
+                }
+            }
+        }
+    }
+    for (const ColumnCoord& col : touched) {
+        auto it = mineDualSlots_.find(col);
+        if (it == mineDualSlots_.end() || !it->second.data) continue;
+        it->second.data->recomputeBounds();
+        const TerrainMeshData mesh = buildMineDualHeightmapMesh(*it->second.data);
+        TerrainChunkGpuMesh gpuMesh = renderer.uploadTerrainMesh(mesh);
+        TerrainChunkTag tag{col, it->second.data->minY(), it->second.data->maxY(), {}};
+        if (it->second.entity == entt::null || !registry.valid(it->second.entity)) {
+            it->second.entity = registry.create();
+            registry.emplace<TerrainChunkTag>(it->second.entity, tag);
+            registry.emplace<TerrainChunkGpuMesh>(it->second.entity, std::move(gpuMesh));
+        } else {
+            registry.replace<TerrainChunkTag>(it->second.entity, tag);
+            registry.replace<TerrainChunkGpuMesh>(it->second.entity, std::move(gpuMesh));
+        }
+        it->second.meshDirty = false;
+    }
+    return res;
+}
+
+void World::updateDualHeightmapMine(
+    ChunkCoord center,
+    entt::registry& registry,
+    const Renderer& renderer) {
+    const i32 rx = std::min(config_.horizontalRadius, 6);
+    const i32 unloadRx = rx + 1;
+    for (auto it = mineDualSlots_.begin(); it != mineDualSlots_.end();) {
+        if (std::abs(it->first.x - center.x) > unloadRx ||
+            std::abs(it->first.z - center.z) > unloadRx) {
+            if (it->second.entity != entt::null && registry.valid(it->second.entity)) {
+                registry.destroy(it->second.entity);
+            }
+            it = mineDualSlots_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    u32 builtThisFrame = 0;
+    for (i32 dz = -rx; dz <= rx && builtThisFrame < 12U; ++dz) {
+        for (i32 dx = -rx; dx <= rx && builtThisFrame < 12U; ++dx) {
+            const ColumnCoord col{center.x + dx, center.z + dz};
+            const auto existingIt = mineDualSlots_.find(col);
+            if (existingIt != mineDualSlots_.end()) {
+                if (existingIt->second.meshDirty && existingIt->second.data) {
+                    const TerrainMeshData mesh = buildMineDualHeightmapMesh(*existingIt->second.data);
+                    TerrainChunkGpuMesh gpuMesh = renderer.uploadTerrainMesh(mesh);
+                    TerrainChunkTag tag{col, existingIt->second.data->minY(), existingIt->second.data->maxY(), {}};
+                    if (existingIt->second.entity == entt::null || !registry.valid(existingIt->second.entity)) {
+                        existingIt->second.entity = registry.create();
+                        registry.emplace<TerrainChunkTag>(existingIt->second.entity, tag);
+                        registry.emplace<TerrainChunkGpuMesh>(existingIt->second.entity, std::move(gpuMesh));
+                    } else {
+                        registry.replace<TerrainChunkTag>(existingIt->second.entity, tag);
+                        registry.replace<TerrainChunkGpuMesh>(existingIt->second.entity, std::move(gpuMesh));
+                    }
+                    existingIt->second.meshDirty = false;
+                    ++builtThisFrame;
+                }
+                continue;
+            }
+            auto data = generateMineDualHeightmapChunk(col, config_.seed, config_.layer.floor);
+            if (!mineCellEdits_.empty()) {
+                const i32 baseX = col.x * kChunkSize;
+                const i32 baseZ = col.z * kChunkSize;
+                for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
+                    for (i32 lx = 0; lx < kTerrainSamplesPerSide; ++lx) {
+                        if (const auto editIt = mineCellEdits_.find(makeTerrainGridKey(baseX + lx, baseZ + lz));
+                            editIt != mineCellEdits_.end()) {
+                            data->at(lx, lz) = editIt->second;
+                        }
+                    }
+                }
+                data->recomputeBounds();
+            }
+            const TerrainMeshData mesh = buildMineDualHeightmapMesh(*data);
+            MineDualSlot slot{};
+            TerrainChunkGpuMesh gpuMesh = renderer.uploadTerrainMesh(mesh);
+            TerrainChunkTag tag{col, data->minY(), data->maxY(), {}};
+            slot.entity = registry.create();
+            registry.emplace<TerrainChunkTag>(slot.entity, tag);
+            registry.emplace<TerrainChunkGpuMesh>(slot.entity, std::move(gpuMesh));
+            slot.data = std::move(data);
+            slot.meshDirty = false;
+            mineDualSlots_.emplace(col, std::move(slot));
+            ++builtThisFrame;
+        }
+    }
 }
 
 std::optional<f32> World::sampleHeightmapY(f32 wx, f32 wz) const noexcept {
@@ -1014,6 +1382,273 @@ std::optional<f32> World::sampleHeightmapY(f32 wx, f32 wz) const noexcept {
     const f32 fx = wx - static_cast<f32>(col.x * kChunkSize);
     const f32 fz = wz - static_cast<f32>(col.z * kChunkSize);
     return it->second.data->sampleLocalTriangleHeight(fx, fz, config_.terrain.meshCellSize);
+}
+
+bool World::isChunkCarved(ColumnCoord col) const noexcept {
+    const auto it = carveVolumes_.find(col);
+    return (it != carveVolumes_.end() && !it->second.empty());
+}
+
+const CarveVolume* World::carveVolumeAt(ColumnCoord col) const noexcept {
+    const auto it = carveVolumes_.find(col);
+    if (it == carveVolumes_.end() || it->second.empty()) {
+        return nullptr;
+    }
+    return &it->second;
+}
+
+bool World::isCarvedCell(f32 wx, f32 wy, f32 wz) const noexcept {
+    const ColumnCoord col{
+        floorDivChunk(static_cast<i32>(std::floor(wx))),
+        floorDivChunk(static_cast<i32>(std::floor(wz))),
+    };
+    const CarveVolume* cv = carveVolumeAt(col);
+    if (!cv) {
+        return false;
+    }
+    return cv->isCarved(
+        cv->worldToLocalX(wx),
+        CarveVolume::worldToVoxelY(wy),
+        cv->worldToLocalZ(wz));
+}
+
+bool World::isCarveSolidWorld(f32 wx, f32 wy, f32 wz) const noexcept {
+    if (!isHeightmapMode()) {
+        return false;
+    }
+    const auto surf = sampleHeightmapY(wx, wz);
+    if (!surf.has_value()) {
+        return false;
+    }
+    const ColumnCoord col{
+        floorDivChunk(static_cast<i32>(std::floor(wx))),
+        floorDivChunk(static_cast<i32>(std::floor(wz))),
+    };
+    const CarveVolume* cv = carveVolumeAt(col);
+    if (!cv) {
+        return wy < *surf;
+    }
+    const i32 vy = CarveVolume::worldToVoxelY(wy);
+    const i32 topVy = CarveVolume::worldToVoxelY(*surf - 0.001f);
+    if (vy > topVy) {
+        return false;
+    }
+    return !cv->isCarved(cv->worldToLocalX(wx), vy, cv->worldToLocalZ(wz));
+}
+
+std::optional<World::CarveSupport> World::sampleCarveSupport(
+    f32 wx, f32 yFeet, f32 wz, f32 headroom) const noexcept {
+    if (!isHeightmapMode()) {
+        return std::nullopt;
+    }
+    const auto surfOpt = sampleHeightmapY(wx, wz);
+    if (!surfOpt.has_value()) {
+        return std::nullopt;
+    }
+    const f32 surfY = *surfOpt;
+    const ColumnCoord col{
+        floorDivChunk(static_cast<i32>(std::floor(wx))),
+        floorDivChunk(static_cast<i32>(std::floor(wz))),
+    };
+    const CarveVolume* cv = carveVolumeAt(col);
+    if (!cv) {
+        return CarveSupport{surfY, 1e9f, false, false};
+    }
+
+    const i32 ix = cv->worldToLocalX(wx);
+    const i32 iz = cv->worldToLocalZ(wz);
+    const i32 topVy = CarveVolume::worldToVoxelY(surfY - 0.001f);
+
+    // Search downward from just above feet (allow step-up up to 0.55m) to find solid floor.
+    const i32 startVy = std::min(topVy, CarveVolume::worldToVoxelY(yFeet + 0.55f));
+    const i32 minSearchVy = std::min(startVy, cv->minVy()) - 2;
+    f32 floorY = static_cast<f32>(minSearchVy) * kCarveVoxel;
+    bool foundFloor = false;
+    for (i32 vy = startVy; vy >= minSearchVy; --vy) {
+        if (!cv->isCarved(ix, vy, iz)) {
+            floorY = static_cast<f32>(vy + 1) * kCarveVoxel;
+            foundFloor = true;
+            break;
+        }
+    }
+    if (!foundFloor) {
+        floorY = kCarveBedrockY;
+    }
+
+    // Search upward from feet + 0.3m to find any overhanging solid rock ceiling.
+    const i32 ceilStartVy = CarveVolume::worldToVoxelY(std::max(floorY, yFeet) + 0.30f);
+    const i32 ceilEndVy = std::min(topVy, CarveVolume::worldToVoxelY(std::max(floorY, yFeet) + headroom + 1.5f));
+    f32 ceilingY = 1e9f;
+    bool hasCeiling = false;
+    for (i32 vy = ceilStartVy; vy <= ceilEndVy; ++vy) {
+        if (vy >= 0 || vy <= topVy) {
+            if (!cv->isCarved(ix, vy, iz)) {
+                ceilingY = static_cast<f32>(vy) * kCarveVoxel;
+                hasCeiling = true;
+                break;
+            }
+        }
+    }
+    return CarveSupport{floorY, ceilingY, hasCeiling, true};
+}
+
+std::optional<World::CarveRaycastHit> World::raycastCarveOrHeightmap(
+    const glm::vec3& origin, const glm::vec3& dir, f32 maxDist) const noexcept {
+    if (!isHeightmapMode()) {
+        return std::nullopt;
+    }
+    const f32 len = glm::length(dir);
+    if (len < 1e-5f || maxDist <= 0.0f) {
+        return std::nullopt;
+    }
+    const glm::vec3 d = dir / len;
+    constexpr f32 kStep = 0.125f;
+    const i32 steps = static_cast<i32>(std::ceil(maxDist / kStep));
+    glm::vec3 prevPos = origin;
+    for (i32 i = 1; i <= steps; ++i) {
+        const f32 t = std::min(maxDist, static_cast<f32>(i) * kStep);
+        const glm::vec3 p = origin + d * t;
+        const auto surfOpt = sampleHeightmapY(p.x, p.z);
+        if (!surfOpt.has_value()) {
+            prevPos = p;
+            continue;
+        }
+        const ColumnCoord col{
+            floorDivChunk(static_cast<i32>(std::floor(p.x))),
+            floorDivChunk(static_cast<i32>(std::floor(p.z))),
+        };
+        const CarveVolume* cv = carveVolumeAt(col);
+        if (cv) {
+            const i32 vy = CarveVolume::worldToVoxelY(p.y);
+            const i32 topVy = CarveVolume::worldToVoxelY(*surfOpt - 0.001f);
+            if (vy <= topVy && !cv->isCarved(cv->worldToLocalX(p.x), vy, cv->worldToLocalZ(p.z))) {
+                // Determine axis-aligned voxel hit normal from entry face
+                const i32 px = cv->worldToLocalX(prevPos.x);
+                const i32 py = CarveVolume::worldToVoxelY(prevPos.y);
+                const i32 pz = cv->worldToLocalZ(prevPos.z);
+                const i32 hx = cv->worldToLocalX(p.x);
+                const i32 hz = cv->worldToLocalZ(p.z);
+                glm::vec3 n{0.0f, 1.0f, 0.0f};
+                if (hx != px) {
+                    n = glm::vec3{(px < hx) ? -1.0f : 1.0f, 0.0f, 0.0f};
+                } else if (hz != pz) {
+                    n = glm::vec3{0.0f, 0.0f, (pz < hz) ? -1.0f : 1.0f};
+                } else if (vy != py) {
+                    n = glm::vec3{0.0f, (py < vy) ? -1.0f : 1.0f, 0.0f};
+                } else {
+                    n = -d;
+                }
+                return CarveRaycastHit{p, n, t, true};
+            }
+        } else if (p.y <= *surfOpt) {
+            const auto hmIt = heightmapSlots_.find(col);
+            glm::vec3 n{0.0f, 1.0f, 0.0f};
+            if (hmIt != heightmapSlots_.end() && hmIt->second.data) {
+                n = hmIt->second.data->sampleLocalNormal(
+                    p.x - static_cast<f32>(col.x * kChunkSize),
+                    p.z - static_cast<f32>(col.z * kChunkSize));
+            }
+            return CarveRaycastHit{glm::vec3{p.x, *surfOpt, p.z}, n, t, false};
+        }
+        prevPos = p;
+    }
+    return std::nullopt;
+}
+
+World::CarveResult World::applyCarveBrush(
+    const glm::vec3& centerWorld,
+    f32 radius,
+    entt::registry& registry,
+    const Renderer& renderer) {
+    CarveResult result{};
+    if (!isHeightmapMode()) {
+        return result;
+    }
+    const f32 clampedR = std::clamp(radius, kCarveVoxel * 0.5f, kCarveMaxRadius);
+    const i32 minCx = floorDivChunk(static_cast<i32>(std::floor(centerWorld.x - clampedR)));
+    const i32 maxCx = floorDivChunk(static_cast<i32>(std::floor(centerWorld.x + clampedR)));
+    const i32 minCz = floorDivChunk(static_cast<i32>(std::floor(centerWorld.z - clampedR)));
+    const i32 maxCz = floorDivChunk(static_cast<i32>(std::floor(centerWorld.z + clampedR)));
+
+    auto sampleSurf = [this](f32 wx, f32 wz) -> f32 {
+        if (const auto h = sampleHeightmapY(wx, wz)) {
+            return *h;
+        }
+            return generator_->sampleSurface(wx, wz).baseHeight;
+    };
+
+    std::unordered_set<ColumnCoord, ColumnCoordHash> dirtyCols;
+    f64 weightedDepth = 0.0;
+
+    for (i32 cz = minCz; cz <= maxCz; ++cz) {
+        for (i32 cx = minCx; cx <= maxCx; ++cx) {
+            const ColumnCoord col{cx, cz};
+            if (!heightmapSlots_.contains(col)) {
+                continue;
+            }
+            auto& vol = carveVolumes_[col];
+            if (vol.empty()) {
+                vol = CarveVolume(col);
+            }
+            const CarveSphereStats st = vol.carveSphere(centerWorld, clampedR, sampleSurf, kCarveBedrockY);
+            if (st.removedVoxels > 0U) {
+                result.removedVoxels += st.removedVoxels;
+                weightedDepth += static_cast<f64>(st.averageDepthBelowSurface) * static_cast<f64>(st.removedVoxels);
+                if (st.brokeThroughSurface) {
+                    result.brokeThroughSurface = true;
+                }
+                dirtyCols.insert(col);
+                // Neighbor carved chunks also need updating when tunnel crosses a chunk border
+                dirtyCols.insert(ColumnCoord{cx - 1, cz});
+                dirtyCols.insert(ColumnCoord{cx + 1, cz});
+                dirtyCols.insert(ColumnCoord{cx, cz - 1});
+                dirtyCols.insert(ColumnCoord{cx, cz + 1});
+            } else if (vol.empty()) {
+                carveVolumes_.erase(col);
+            }
+        }
+    }
+
+    if (result.removedVoxels > 0U) {
+        const f32 avgDepth = static_cast<f32>(weightedDepth / static_cast<f64>(result.removedVoxels));
+        result.dominantMaterial = (avgDepth < 2.2f) ? ResourceId::Dirt : ResourceId::Stone;
+        if (avgDepth >= 1.5f) {
+            const SurfaceSample surf = generator_->sampleSurface(centerWorld.x, centerWorld.z);
+            const OreSample vein = generator_->sampleOreVein(
+                centerWorld.x, centerWorld.y, centerWorld.z, surf.baseHeight + 1.0f, surf.biome);
+            if (vein.ore != ResourceId::None) {
+                result.dominantMaterial = vein.ore;
+            }
+        }
+
+        // Rebuild subsurface cave water topology & wake dynamic water around carved area
+        for (const ColumnCoord& col : dirtyCols) {
+            if (const auto cvIt = carveVolumes_.find(col); cvIt != carveVolumes_.end() && !cvIt->second.empty()) {
+                caveWater_.rebuildColumn(col, cvIt->second, sampleSurf);
+            } else {
+                caveWater_.clearColumn(col);
+            }
+            if (heightmapSlots_.contains(col)) {
+                activeWaterCols_.insert(col);
+            }
+        }
+
+        // Immediately remesh directly carved chunks (neighbors will catch up cleanly)
+        for (const ColumnCoord& col : dirtyCols) {
+            const auto it = heightmapSlots_.find(col);
+            if (it == heightmapSlots_.end() || !it->second.data) {
+                continue;
+            }
+            const bool directHit = (col.x >= minCx && col.x <= maxCx && col.z >= minCz && col.z <= maxCz);
+            if (directHit) {
+                remeshHeightmapSlot(col, it->second, registry, renderer);
+                it->second.meshDirty = false;
+            } else if (isChunkCarved(col)) {
+                it->second.meshDirty = true;
+            }
+        }
+    }
+    return result;
 }
 
 void World::setTerrainMeshCellSize(i32 meters) noexcept {
@@ -1047,14 +1682,14 @@ void World::remeshHeightmapSlot(
         if (lx < 0) {
             dx = -1;
             nlx = kChunkSize + lx;
-        } else if (lx >= kTerrainSamplesPerSide) {
+        } else if (lx >= kChunkSize) {
             dx = 1;
             nlx = lx - kChunkSize;
         }
         if (lz < 0) {
             dz = -1;
             nlz = kChunkSize + lz;
-        } else if (lz >= kTerrainSamplesPerSide) {
+        } else if (lz >= kChunkSize) {
             dz = 1;
             nlz = lz - kChunkSize;
         }
@@ -1065,8 +1700,25 @@ void World::remeshHeightmapSlot(
         return nbIt->second.data->at(nlx, nlz).height;
     };
 
-    const TerrainMeshData cpuMesh = buildHeightmapMesh(
-        *slot.data, waterLevelY(), neighborSampler, config_.terrain.meshCellSize, true);
+    TerrainMeshData cpuMesh{};
+    if (const CarveVolume* cv = carveVolumeAt(colCoord); cv != nullptr && !cv->empty()) {
+        CarveNeighbors cnb{};
+        cnb.negX = carveVolumeAt(ColumnCoord{colCoord.x - 1, colCoord.z});
+        cnb.posX = carveVolumeAt(ColumnCoord{colCoord.x + 1, colCoord.z});
+        cnb.negZ = carveVolumeAt(ColumnCoord{colCoord.x, colCoord.z - 1});
+        cnb.posZ = carveVolumeAt(ColumnCoord{colCoord.x, colCoord.z + 1});
+        auto worldHeightFn = [this](f32 wx, f32 wz) -> f32 {
+            if (const auto h = sampleHeightmapY(wx, wz)) {
+                return *h;
+            }
+            return generator_->sampleSurface(wx, wz).baseHeight;
+        };
+        cpuMesh = buildCarvedVoxelMesh(
+            *slot.data, *cv, cnb, waterLevelY(), worldHeightFn, caveWater_.cellsInColumn(colCoord));
+    } else {
+        cpuMesh = buildHeightmapMesh(
+            *slot.data, waterLevelY(), neighborSampler, config_.terrain.meshCellSize, true);
+    }
     TerrainChunkGpuMesh gpuMesh = renderer.uploadTerrainMesh(cpuMesh);
     TerrainChunkTag tag{colCoord, slot.data->minHeight(), slot.data->maxHeight(), {}};
     // Collect visible mountain spring heads inside this chunk (deduplicated slightly for clean visuals)
@@ -1084,16 +1736,16 @@ void World::remeshHeightmapSlot(
                 originZ + static_cast<f32>(lz),
             };
             bool tooClose = false;
-            for (const glm::vec3& existing : tag.springHeads) {
-                const f32 dx = existing.x - wPos.x;
-                const f32 dz = existing.z - wPos.z;
+            for (const SpringHeadVisual& existing : tag.springHeads) {
+                const f32 dx = existing.position.x - wPos.x;
+                const f32 dz = existing.position.z - wPos.z;
                 if (dx * dx + dz * dz < 6.0f) {
                     tooClose = true;
                     break;
                 }
             }
             if (!tooClose) {
-                tag.springHeads.push_back(wPos);
+                tag.springHeads.push_back({wPos, sp.springEnabled && !sp.springStopped && sp.springFlowRate > 0.0f});
             }
         }
     }
@@ -1247,12 +1899,142 @@ bool World::setWaterSpringSettings(i32 wx, i32 wz, const WaterSpringSettings& se
     return true;
 }
 
+WaterFlowSample World::sampleWaterFlow(f32 wx, f32 wz) const noexcept {
+    WaterFlowSample out{};
+    if (!isHeightmapMode()) {
+        return out;
+    }
+
+    const i32 ix = static_cast<i32>(std::floor(wx));
+    const i32 iz = static_cast<i32>(std::floor(wz));
+    const f32 fx = wx - static_cast<f32>(ix);
+    const f32 fz = wz - static_cast<f32>(iz);
+    const f32 seaY = waterLevelY();
+
+    auto fetchVertex = [&](i32 gx, i32 gz) noexcept -> const TerrainVertexSample* {
+        const ColumnCoord col{floorDivChunk(gx), floorDivChunk(gz)};
+        const auto it = heightmapSlots_.find(col);
+        if (it == heightmapSlots_.end() || !it->second.data) {
+            return nullptr;
+        }
+        const i32 lx = gx - col.x * kChunkSize;
+        const i32 lz = gz - col.z * kChunkSize;
+        return &it->second.data->at(lx, lz);
+    };
+
+    const TerrainVertexSample* s00 = fetchVertex(ix, iz);
+    const TerrainVertexSample* s10 = fetchVertex(ix + 1, iz);
+    const TerrainVertexSample* s01 = fetchVertex(ix, iz + 1);
+    const TerrainVertexSample* s11 = fetchVertex(ix + 1, iz + 1);
+    if (!s00 || !s10 || !s01 || !s11) {
+        return out;
+    }
+
+    auto bilerpF = [&](f32 v00, f32 v10, f32 v01, f32 v11) noexcept -> f32 {
+        const f32 x0 = v00 + (v10 - v00) * fx;
+        const f32 x1 = v01 + (v11 - v01) * fx;
+        return x0 + (x1 - x0) * fz;
+    };
+    auto effectiveDepth = [seaY](const TerrainVertexSample& s) noexcept -> f32 {
+        const f32 seaD = s.isOceanSource ? std::max(0.0f, seaY - s.height) : 0.0f;
+        return std::max(s.waterDepth, seaD);
+    };
+
+    out.loaded = true;
+    out.terrainY = bilerpF(s00->height, s10->height, s01->height, s11->height);
+    out.waterDepth = bilerpF(
+        effectiveDepth(*s00), effectiveDepth(*s10), effectiveDepth(*s01), effectiveDepth(*s11));
+    out.surfaceY = (out.waterDepth > 0.01f) ? (out.terrainY + out.waterDepth) : -1e9f;
+    out.moisture = bilerpF(s00->moisture, s10->moisture, s01->moisture, s11->moisture);
+    out.dischargeXZ = glm::vec2{
+        bilerpF(s00->flowDischarge.x, s10->flowDischarge.x, s01->flowDischarge.x, s11->flowDischarge.x),
+        bilerpF(s00->flowDischarge.y, s10->flowDischarge.y, s01->flowDischarge.y, s11->flowDischarge.y),
+    };
+    out.velocityXZ = glm::vec2{
+        bilerpF(s00->flowVel.x, s10->flowVel.x, s01->flowVel.x, s11->flowVel.x),
+        bilerpF(s00->flowVel.y, s10->flowVel.y, s01->flowVel.y, s11->flowVel.y),
+    };
+    return out;
+}
+
+WaterFlowSample World::sampleWaterFlowAt(f32 wx, f32 wy, f32 wz) const noexcept {
+    // 1. Check subsurface cave/tunnel water at the player's actual vertical elevation first
+    const CaveWaterSample cw = caveWater_.sampleAt(wx, wy, wz);
+    if (cw.hit) {
+        WaterFlowSample out{};
+        out.loaded = true;
+        out.terrainY = cw.floorY;
+        out.waterDepth = cw.depth;
+        out.surfaceY = cw.surfaceY;
+        out.moisture = 1.0f;
+        out.velocityXZ = cw.flowVelXZ;
+        return out;
+    }
+
+    // 2. Otherwise fall back to surface water (using open-pit effective bed if inside a carved shaft)
+    WaterFlowSample surf = sampleWaterFlow(wx, wz);
+    if (!surf.loaded) {
+        return surf;
+    }
+    const i32 ix = static_cast<i32>(std::floor(wx));
+    const i32 iz = static_cast<i32>(std::floor(wz));
+    const ColumnCoord col{floorDivChunk(ix), floorDivChunk(iz)};
+    if (const CarveVolume* cv = carveVolumeAt(col); cv != nullptr) {
+        const f32 pitFloor = cv->sampleOpenPitFloorY(cv->worldToLocalX(wx), cv->worldToLocalZ(wz), surf.terrainY);
+        if (pitFloor < surf.terrainY - 0.05f) {
+            surf.terrainY = pitFloor;
+            surf.surfaceY = (surf.waterDepth > 0.01f) ? (pitFloor + surf.waterDepth) : -1e9f;
+        }
+    }
+    // Never return surface water if the player is safely inside a dry cave far below the surface
+    if (wy < surf.terrainY - 1.25f) {
+        surf.waterDepth = 0.0f;
+        surf.surfaceY = -1e9f;
+        surf.velocityXZ = glm::vec2{0.0f};
+    }
+    return surf;
+}
+
+bool World::isColumnInActiveWaterWindow(ColumnCoord col) const noexcept {
+    if (lastWaterMaxCx_ < lastWaterMinCx_ || lastWaterMaxCz_ < lastWaterMinCz_) {
+        return false;
+    }
+    return col.x >= lastWaterMinCx_ && col.x <= lastWaterMaxCx_ &&
+           col.z >= lastWaterMinCz_ && col.z <= lastWaterMaxCz_;
+}
+
 void World::stepDynamicWater(
     f32 dt,
     entt::registry& registry,
     const Renderer& renderer,
-    const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& buildPieces) {
-    if (!isHeightmapMode() || activeWaterCols_.empty()) {
+    const std::unordered_map<BuildCellKey, BuildPieceData, BuildCellKeyHash>& buildPieces,
+    const WeatherState* weather,
+    const glm::vec3* focusWorldPos) {
+    if (!isHeightmapMode()) {
+        return;
+    }
+
+    const f32 rainRateMps = (weather != nullptr) ? weather->currentRainRateMps() : 0.0f;
+    const bool raining = (rainRateMps > 1e-4f);
+    if (raining && focusWorldPos != nullptr) {
+        // Wake a compact 5x5 chunk patch around the player for responsive rain runoff
+        const ColumnCoord fc{
+            floorDivChunk(static_cast<i32>(std::floor(focusWorldPos->x))),
+            floorDivChunk(static_cast<i32>(std::floor(focusWorldPos->z))),
+        };
+        for (i32 dz = -2; dz <= 2; ++dz) {
+            for (i32 dx = -2; dx <= 2; ++dx) {
+                const ColumnCoord c{fc.x + dx, fc.z + dz};
+                if (heightmapSlots_.contains(c)) {
+                    activeWaterCols_.insert(c);
+                }
+            }
+        }
+    }
+
+    if (activeWaterCols_.empty()) {
+        lastWaterMinCx_ = 0;
+        lastWaterMaxCx_ = -1;
         return;
     }
 
@@ -1281,13 +2063,22 @@ void World::stepDynamicWater(
     const i32 spanX = maxCx - minCx + 1;
     const i32 spanZ = maxCz - minCz + 1;
     if (spanX > 9 || spanZ > 9) {
-        // Trim to the 9x9 window around the first active column
-        const ColumnCoord anchor = *activeWaterCols_.begin();
+        const ColumnCoord anchor = (focusWorldPos != nullptr)
+            ? ColumnCoord{
+                  floorDivChunk(static_cast<i32>(std::floor(focusWorldPos->x))),
+                  floorDivChunk(static_cast<i32>(std::floor(focusWorldPos->z))),
+              }
+            : *activeWaterCols_.begin();
         minCx = anchor.x - 4;
         maxCx = anchor.x + 4;
         minCz = anchor.z - 4;
         maxCz = anchor.z + 4;
     }
+
+    lastWaterMinCx_ = minCx;
+    lastWaterMaxCx_ = maxCx;
+    lastWaterMinCz_ = minCz;
+    lastWaterMaxCz_ = maxCz;
 
     const i32 baseX = minCx * kChunkSize;
     const i32 baseZ = minCz * kChunkSize;
@@ -1302,14 +2093,70 @@ void World::stepDynamicWater(
     barriers.zEdges.assign(static_cast<std::size_t>(gridW * (gridH - 1)),
         -std::numeric_limits<f32>::infinity());
 
-    // Walls are vertical hydraulic barriers. Project each intact wall onto the matching
-    // X/Z pipe edges; the solver lets water pass once its surface rises above the crest.
+    // Helper: computes actual lowest open sluice crest for a wall slice around local X position `along`
+    // so chiseling a hole/gate through a dam wall lets water burst through to power waterwheels!
+    auto wallSliceCrestY = [](const BuildPieceData& piece, f32 along) noexcept -> f32 {
+        const BuildVoxelVolume& vol = piece.volume;
+        if (vol.voxels.empty() || vol.solidCount <= 0) {
+            return -std::numeric_limits<f32>::infinity();
+        }
+        const i32 vxCenter = static_cast<i32>(std::floor((along - vol.localMin.x) / kBuildVoxelSize));
+        const i32 vx0 = std::clamp(vxCenter - 2, 0, vol.sizeX - 1);
+        const i32 vx1 = std::clamp(vxCenter + 2, 0, vol.sizeX - 1);
+
+        // Scan up from bottom of wall: if a low sluice gap exists (open hole), let water flow
+        // through the bottom opening by returning its floor crest; otherwise return solid top crest.
+        bool sawSolid = false;
+        i32 lowestSolidY = vol.sizeY;
+        i32 highestSolidY = -1;
+        for (i32 vx = vx0; vx <= vx1; ++vx) {
+            for (i32 vy = 0; vy < vol.sizeY; ++vy) {
+                bool colSolid = false;
+                for (i32 vz = 0; vz < vol.sizeZ; ++vz) {
+                    if (vol.get(vx, vy, vz) != 0U) {
+                        colSolid = true;
+                        break;
+                    }
+                }
+                if (colSolid) {
+                    sawSolid = true;
+                    lowestSolidY = std::min(lowestSolidY, vy);
+                    highestSolidY = std::max(highestSolidY, vy);
+                }
+            }
+        }
+        if (!sawSolid) {
+            return -std::numeric_limits<f32>::infinity();
+        }
+        // Check if bottom 0.75m (6 voxels) has an open carved sluice gate
+        i32 openBottomCols = 0;
+        for (i32 vx = vx0; vx <= vx1; ++vx) {
+            bool anyLowSolid = false;
+            const i32 maxCheckY = std::min(6, vol.sizeY);
+            for (i32 vy = 0; vy < maxCheckY && !anyLowSolid; ++vy) {
+                for (i32 vz = 0; vz < vol.sizeZ; ++vz) {
+                    if (vol.get(vx, vy, vz) != 0U) {
+                        anyLowSolid = true;
+                        break;
+                    }
+                }
+            }
+            if (!anyLowSolid) {
+                ++openBottomCols;
+            }
+        }
+        if (openBottomCols >= 2 || lowestSolidY >= 3) {
+            return -std::numeric_limits<f32>::infinity();
+        }
+        return piece.worldCenter.y + static_cast<f32>(highestSolidY + 1) * kBuildVoxelSize;
+    };
+
+    // Walls are vertical hydraulic barriers (chisel-aware!).
     for (const auto& [key, piece] : buildPieces) {
         if (key.type != BuildPieceType::Wall || piece.volume.solidCount <= 0) continue;
         const f32 c = std::cos(piece.yawRad);
         const f32 s = std::sin(piece.yawRad);
         const bool normalAlongX = std::abs(s) > 0.7f;
-        const f32 crestY = piece.worldCenter.y + static_cast<f32>(piece.volume.sizeY) * kBuildVoxelSize;
         const f32 minX = piece.worldCenter.x - 2.5f;
         const f32 maxX = piece.worldCenter.x + 2.5f;
         const f32 minZ = piece.worldCenter.z - 2.5f;
@@ -1327,11 +2174,12 @@ void World::stepDynamicWater(
                     const f32 dz = wz - piece.worldCenter.z;
                     const f32 along = c * dx + s * dz;
                     const f32 across = -s * dx + c * dz;
-                    // Water pipe edges sit halfway between integer terrain samples;
-                    // include that half-cell offset when matching a snapped wall plane.
                     if (std::abs(along) <= 2.05f && std::abs(across) <= 0.55f) {
-                        f32& edge = barriers.xEdges[static_cast<std::size_t>(x + z * (gridW - 1))];
-                        edge = std::max(edge, crestY);
+                        const f32 crestY = wallSliceCrestY(piece, along);
+                        if (std::isfinite(crestY)) {
+                            f32& edge = barriers.xEdges[static_cast<std::size_t>(x + z * (gridW - 1))];
+                            edge = std::max(edge, crestY);
+                        }
                     }
                 } else if (!normalAlongX && z + 1 < gridH) {
                     const f32 wx = static_cast<f32>(baseX + x);
@@ -1341,21 +2189,74 @@ void World::stepDynamicWater(
                     const f32 along = c * dx + s * dz;
                     const f32 across = -s * dx + c * dz;
                     if (std::abs(along) <= 2.05f && std::abs(across) <= 0.55f) {
-                        f32& edge = barriers.zEdges[static_cast<std::size_t>(x + z * gridW)];
-                        edge = std::max(edge, crestY);
+                        const f32 crestY = wallSliceCrestY(piece, along);
+                        if (std::isfinite(crestY)) {
+                            f32& edge = barriers.zEdges[static_cast<std::size_t>(x + z * gridW)];
+                            edge = std::max(edge, crestY);
+                        }
                     }
                 }
             }
         }
     }
 
+    // Lightweight rain shelter mask (only populated while raining)
+    std::vector<f32> shelter;
+    RainStepInput rainInput{};
+    rainInput.rainRateMps = rainRateMps;
+    rainInput.drainOpenBorders = true;
+    if (raining) {
+        shelter.assign(grid.size(), 0.0f);
+        // Roofs & Floors shelter the ground beneath completely (1.0)
+        for (const auto& [key, piece] : buildPieces) {
+            if (key.type != BuildPieceType::Floor && key.type != BuildPieceType::Roof) continue;
+            const i32 sx0 = std::max(0, static_cast<i32>(std::floor(piece.worldCenter.x - 2.0f)) - baseX);
+            const i32 sx1 = std::min(gridW - 1, static_cast<i32>(std::ceil(piece.worldCenter.x + 2.0f)) - baseX);
+            const i32 sz0 = std::max(0, static_cast<i32>(std::floor(piece.worldCenter.z - 2.0f)) - baseZ);
+            const i32 sz1 = std::min(gridH - 1, static_cast<i32>(std::ceil(piece.worldCenter.z + 2.0f)) - baseZ);
+            for (i32 gz = sz0; gz <= sz1; ++gz) {
+                for (i32 gx = sx0; gx <= sx1; ++gx) {
+                    shelter[static_cast<std::size_t>(gx + gz * gridW)] = 1.0f;
+                }
+            }
+        }
+        // Tree canopies gently intercept ~55% of rainfall
+        const auto treeView = registry.view<const TreeEntity>();
+        for (const auto [e, tree] : treeView.each()) {
+            (void)e;
+            if (tree.falling) continue;
+            const f32 r = 2.0f * tree.scale * std::max(0.4f, tree.growth);
+            const i32 tx0 = std::max(0, static_cast<i32>(std::floor(tree.basePos.x - r)) - baseX);
+            const i32 tx1 = std::min(gridW - 1, static_cast<i32>(std::ceil(tree.basePos.x + r)) - baseX);
+            const i32 tz0 = std::max(0, static_cast<i32>(std::floor(tree.basePos.z - r)) - baseZ);
+            const i32 tz1 = std::min(gridH - 1, static_cast<i32>(std::ceil(tree.basePos.z + r)) - baseZ);
+            const f32 rSq = r * r;
+            for (i32 gz = tz0; gz <= tz1; ++gz) {
+                for (i32 gx = tx0; gx <= tx1; ++gx) {
+                    const f32 dx = static_cast<f32>(baseX + gx) - tree.basePos.x;
+                    const f32 dz = static_cast<f32>(baseZ + gz) - tree.basePos.z;
+                    if (dx * dx + dz * dz <= rSq) {
+                        f32& sh = shelter[static_cast<std::size_t>(gx + gz * gridW)];
+                        sh = std::max(sh, 0.55f);
+                    }
+                }
+            }
+        }
+        rainInput.shelter = &shelter;
+    }
+
     // 1. Gather current heightmap + pipe water state into contiguous solve grid
+    //    For carved chunks, substitute open-sky pit floor into the temporary solver grid
+    //    (NEVER mutating the stored HeightmapChunk::height).
+    std::vector<bool> carvedPitMask(grid.size(), false);
     for (i32 cz = minCz; cz <= maxCz; ++cz) {
         for (i32 cx = minCx; cx <= maxCx; ++cx) {
-            const auto it = heightmapSlots_.find(ColumnCoord{cx, cz});
+            const ColumnCoord col{cx, cz};
+            const auto it = heightmapSlots_.find(col);
             if (it == heightmapSlots_.end() || !it->second.data) {
                 continue;
             }
+            const CarveVolume* cv = carveVolumeAt(col);
             const i32 ox = (cx - minCx) * kChunkSize;
             const i32 oz = (cz - minCz) * kChunkSize;
             for (i32 lz = 0; lz < kTerrainSamplesPerSide; ++lz) {
@@ -1363,25 +2264,80 @@ void World::stepDynamicWater(
                     const std::size_t gIdx =
                         static_cast<std::size_t>((ox + lx) + (oz + lz) * gridW);
                     grid[gIdx] = it->second.data->at(lx, lz);
+                    if (cv != nullptr) {
+                        const i32 sx = std::clamp(lx * 4, 0, kCarveCellsPerSide - 1);
+                        const i32 sz = std::clamp(lz * 4, 0, kCarveCellsPerSide - 1);
+                        const f32 pitY = cv->sampleOpenPitFloorY(sx, sz, grid[gIdx].height);
+                        if (pitY < grid[gIdx].height - 0.05f) {
+                            grid[gIdx].height = pitY;
+                            carvedPitMask[gIdx] = true;
+                        }
+                    }
                     loaded[gIdx] = true;
                 }
             }
         }
     }
 
-    // 2. Run Mei et al. (2007) Virtual-Pipe Shallow-Water Solver
+    // 2. Run Mei et al. (2007) Virtual-Pipe Shallow-Water Solver (+ Rain, Soil Moisture, & Carved Pits)
     const f32 seaY = waterLevelY();
     PipeWaterParams params{};
     bool anyMoved = false;
+    bool caveMoved = false;
+    SurfaceWaterPortalIO portalIO{};
+    portalIO.readSurface = [&](i32 wx, i32 wz) -> std::optional<std::pair<f32, f32>> {
+        const i32 gx = wx - baseX;
+        const i32 gz = wz - baseZ;
+        if (gx < 0 || gx >= gridW || gz < 0 || gz >= gridH) {
+            return std::nullopt;
+        }
+        const std::size_t gIdx = static_cast<std::size_t>(gx + gz * gridW);
+        if (!loaded[gIdx]) {
+            return std::nullopt;
+        }
+        const auto& cell = grid[gIdx];
+        const f32 d = cell.isOceanSource ? std::max(cell.waterDepth, seaY - cell.height) : cell.waterDepth;
+        return std::make_pair(cell.height, d);
+    };
+    portalIO.addSurfaceWater = [&](i32 wx, i32 wz, f32 deltaDepth) {
+        const i32 gx = wx - baseX;
+        const i32 gz = wz - baseZ;
+        if (gx < 0 || gx >= gridW || gz < 0 || gz >= gridH) {
+            return;
+        }
+        const std::size_t gIdx = static_cast<std::size_t>(gx + gz * gridW);
+        if (!loaded[gIdx]) {
+            return;
+        }
+        auto& cell = grid[gIdx];
+        if (cell.isOceanSource) {
+            return;
+        }
+        const f32 cap = carvedPitMask[gIdx] ? params.carvedMaxDepth : params.maxDepth;
+        cell.waterDepth = std::clamp(cell.waterDepth + deltaDepth, 0.0f, cap);
+    };
     for (i32 s = 0; s < steps; ++s) {
-        if (stepPipeWaterGrid(grid, gridW, gridH, kFixedStep, seaY, params, &barriers)) {
+        if (stepPipeWaterGrid(grid, gridW, gridH, kFixedStep, seaY, params, &barriers, &rainInput, &carvedPitMask)) {
+            anyMoved = true;
+        }
+        if (caveWater_.step(kFixedStep, portalIO)) {
+            caveMoved = true;
             anyMoved = true;
         }
     }
 
-    // 3. Scatter updated depth, flux, and velocity back into loaded chunks & remesh changed ones
+    // 3. Scatter updated depth, moisture, flux, discharge, and velocity back into loaded chunks
     std::unordered_set<ColumnCoord, ColumnCoordHash> dirtyCols;
     std::unordered_set<ColumnCoord, ColumnCoordHash> nextActive;
+    if (caveMoved) {
+        for (const auto& [col, cells] : caveWater_.columns()) {
+            (void)cells;
+            if (const auto it = heightmapSlots_.find(col); it != heightmapSlots_.end() && it->second.data) {
+                dirtyCols.insert(col);
+                nextActive.insert(col);
+            }
+        }
+    }
     for (i32 cz = minCz; cz <= maxCz; ++cz) {
         for (i32 cx = minCx; cx <= maxCx; ++cx) {
             const ColumnCoord col{cx, cz};
@@ -1391,6 +2347,7 @@ void World::stepDynamicWater(
             }
             const i32 ox = (cx - minCx) * kChunkSize;
             const i32 oz = (cz - minCz) * kChunkSize;
+            const bool isBorderChunk = (cx == minCx || cx == maxCx || cz == minCz || cz == maxCz);
             bool colChanged = false;
             bool colActive = false;
 
@@ -1406,20 +2363,39 @@ void World::stepDynamicWater(
 
                     if (std::abs(updated.waterDepth - dst.waterDepth) > 0.004f ||
                         std::abs(updated.flowVel.x - dst.flowVel.x) > 0.04f ||
-                        std::abs(updated.flowVel.y - dst.flowVel.y) > 0.04f) {
+                        std::abs(updated.flowVel.y - dst.flowVel.y) > 0.04f ||
+                        std::abs(updated.moisture - dst.moisture) > 0.02f) {
                         colChanged = true;
                     }
-                    if (updated.isSpring ||
+                    if (raining || updated.isSpring ||
                         std::abs(updated.waterDepth - dst.waterDepth) > 0.002f ||
                         (std::abs(updated.flowVel.x) + std::abs(updated.flowVel.y)) > 0.06f) {
                         colActive = true;
                     }
                     dst.waterDepth = updated.waterDepth;
+                    dst.moisture = updated.moisture;
                     dst.fluxL = updated.fluxL;
                     dst.fluxR = updated.fluxR;
                     dst.fluxD = updated.fluxD;
                     dst.fluxU = updated.fluxU;
-                    dst.flowVel = updated.flowVel;
+                    // Softly blend flow vector on outer 9x9 border ring so moving window feels smooth
+                    if (isBorderChunk && (lx == 0 || lx == kChunkSize || lz == 0 || lz == kChunkSize)) {
+                        dst.flowDischarge = glm::mix(dst.flowDischarge, updated.flowDischarge, 0.35f);
+                        dst.flowVel = glm::mix(dst.flowVel, updated.flowVel, 0.35f);
+                    } else {
+                        dst.flowDischarge = updated.flowDischarge;
+                        dst.flowVel = updated.flowVel;
+                    }
+                    if (dst.springStopped != updated.springStopped && registry.valid(it->second.entity)) {
+                        if (auto* tag = registry.try_get<TerrainChunkTag>(it->second.entity)) {
+                            const f32 wx = static_cast<f32>(col.x * kChunkSize + lx);
+                            const f32 wz = static_cast<f32>(col.z * kChunkSize + lz);
+                            for (auto& head : tag->springHeads) {
+                                if (head.position.x == wx && head.position.z == wz)
+                                    head.active = updated.springEnabled && !updated.springStopped && updated.springFlowRate > 0.0f;
+                            }
+                        }
+                    }
                     dst.springStopped = updated.springStopped;
                 }
             }
@@ -1728,10 +2704,15 @@ void World::updateHeightmapOverworld(
                         vs.baseHeight = carved;
                         vs.height = carved;
                         vs.paintDirt = std::max(vs.paintDirt, rInf.bankDirt);
+                        // Pre-seed natural riverbank moisture so rivers & banks look hydrated immediately
+                        vs.moisture = std::max(
+                            vs.moisture,
+                            std::clamp(0.45f + rInf.carveWeight * 0.55f, 0.0f, 1.0f));
                         if (rInf.inChannel) {
                             // Seed real physical water depth on the pipe solver!
                             // Digging beside this river immediately spills real water into your trench.
                             vs.waterDepth = std::clamp(rInf.waterSurfaceY - carved, 0.0f, 1.4f);
+                            vs.moisture = 1.0f;
                             colHasWater = true;
                         }
                     }
@@ -1741,6 +2722,17 @@ void World::updateHeightmapOverworld(
                     // that column an infinite water source.
                     hm->at(lx, lz).isOceanSource =
                         hm->at(lx, lz).baseHeight < waterLevelY();
+                    if (hm->at(lx, lz).isOceanSource) {
+                        hm->at(lx, lz).moisture = 1.0f;
+                    } else {
+                        const f32 aboveSea = hm->at(lx, lz).baseHeight - waterLevelY();
+                        if (aboveSea >= 0.0f && aboveSea < 4.5f) {
+                            const f32 t = 1.0f - (aboveSea / 4.5f);
+                            hm->at(lx, lz).moisture = std::max(
+                                hm->at(lx, lz).moisture,
+                                0.35f + t * t * 0.62f);
+                        }
+                    }
 
                     const u64 key = makeTerrainGridKey(baseX + lx, baseZ + lz);
                     if (const auto dIt = heightDeltas_.find(key); dIt != heightDeltas_.end()) {
@@ -1764,6 +2756,7 @@ void World::updateHeightmapOverworld(
                         sp.isSpring = true;
                         sp.springTargetY = sp.baseHeight + 0.72f;
                         sp.waterDepth = 0.72f;
+                        sp.moisture = 1.0f;
                         colHasWater = true;
                     }
                 }
@@ -1791,7 +2784,9 @@ void World::updateHeightmapOverworld(
 
     // 4. Upload dirty heightmap meshes (bounded per frame for silky smooth FPS)
     u32 uploaded = 0;
+    u32 uploadedCarved = 0;
     constexpr u32 kMaxUploadPerFrame = 24;
+    constexpr u32 kMaxCarvedUploadPerFrame = 2;
     for (const ColumnCoord& offset : columnOffsets_) {
         if (uploaded >= kMaxUploadPerFrame) {
             break;
@@ -1801,8 +2796,15 @@ void World::updateHeightmapOverworld(
         if (it == heightmapSlots_.end() || !it->second.meshDirty || !it->second.data) {
             continue;
         }
+        const bool isCarved = isChunkCarved(colCoord);
+        if (isCarved && uploadedCarved >= kMaxCarvedUploadPerFrame) {
+            continue;
+        }
         remeshHeightmapSlot(colCoord, it->second, registry, renderer);
         ++uploaded;
+        if (isCarved) {
+            ++uploadedCarved;
+        }
     }
 }
 
@@ -1815,6 +2817,14 @@ WorldStats World::update(
     workers_.setStreamingBounds(center, config_.horizontalRadius, config_.verticalRadius);
 
     drainCompletedColumns(center);
+
+    if (isDualHeightmapMode()) {
+        updateDualHeightmapMine(center, registry, renderer);
+        WorldStats stats{};
+        stats.loadedChunks = static_cast<u32>(mineDualSlots_.size());
+        stats.meshedChunks = stats.loadedChunks;
+        return stats;
+    }
 
     if (isHeightmapMode()) {
         pruneOutOfRangeColumns(center);
@@ -1870,6 +2880,10 @@ WorldLoadProgress World::loadProgress(const glm::vec3& centerPos) const noexcept
 
     u32 completed = 0U;
     f32 accum = 0.0f;
+
+    if (isDualHeightmapMode()) {
+        return WorldLoadProgress{1U, 1U, 1.0f, !mineDualSlots_.empty()};
+    }
 
     if (isHeightmapMode()) {
         for (const ColumnCoord& offset : columnOffsets_) {

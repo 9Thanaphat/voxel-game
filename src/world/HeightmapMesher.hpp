@@ -17,6 +17,7 @@ struct TerrainVertex {
     f32 paintDirt = 0.0f;     // [0..1] exposed soil weight from terraforming
     f32 waterDepth = 0.0f;    // Water surface depth above seabed (for water mesh pass)
     glm::vec2 flowVel{0.0f};  // Physical shallow-water flow vector for ripples/waterfalls
+    glm::vec2 climate{0.0f, 0.5f}; // Real CPU (temperature [-1..1], moisture [0..1])
 };
 
 /// Pure-CPU terrain + water mesh data ready to upload to OpenGL on the main thread.
