@@ -17,7 +17,12 @@
 #include "gfx/Renderer.hpp"
 #include "world/BuildSystem.hpp"
 #include "world/ColonySystem.hpp"
+#include "world/CubeSpherePlanet.hpp"
 #include "world/DayNightCycle.hpp"
+#include "world/EarthDemLoader.hpp"
+#include "world/Etopo15sTileStore.hpp"
+#include "world/PlanetFrame.hpp"
+#include "world/PlanetSurfacePatch.hpp"
 #include "world/PrefabSystem.hpp"
 #include "world/ToolSystem.hpp"
 #include "world/VoxelRaycast.hpp"
@@ -51,6 +56,7 @@ enum class AppScreen : u8 {
     AnimationEditor = 3,
     SkinEditor = 4,
     AssetBrowser = 5,
+    PlanetPreview = 6,
 };
 
 enum class GameMode : u8 {
@@ -82,6 +88,19 @@ private:
     void update(f32 dt);
     void updateMobs(f32 dt);
     void spawnCubeMob(const glm::vec3& feetPos);
+    void spawnWildAnimals();
+    void updateAnimals(f32 dt);
+    void updateClayAndKilns(f32 dt);
+    void updateFarmland(f32 dt);
+    [[nodiscard]] bool tryTillPlotAt(const glm::vec3& pt);
+    [[nodiscard]] bool tryInteractFarmland(const glm::vec3& pt);
+    [[nodiscard]] SoilChemistry sampleSoilAt(i32 gx, i32 gy, i32 gz, const char** outLabel = nullptr) const noexcept;
+    void tryPlaceFormingPlate();
+    void tryPlaceKiln();
+    [[nodiscard]] bool tryInteractClayPlate();
+    [[nodiscard]] bool tryInteractKiln();
+    [[nodiscard]] bool tryCancelClayWorkpiece();
+    [[nodiscard]] bool trySculptTargetedClay(f32 dt, bool carve);
     void syncTreesWithWorld();
     void syncForageWithWorld();
     void syncBouldersWithWorld();
@@ -118,6 +137,14 @@ private:
     void tryPlaceBlock();
     void refreshTopDownMap();
     void stepIsoMapPreview(f32 dt);
+    void togglePlanetOrbit();
+    void enterPlanetPreviewFromMenu();
+    void ensurePlanetDemLoaded();
+    void rebuildPlanetSurfacePatch(f64 latRad, f64 lonRad);
+    void enterPlanetGroundedMode();
+    void exitPlanetGroundedMode();
+    void updatePlanetOrbit(f32 dt);
+    void renderPlanetOrbitFrame();
     void openChat(std::string_view initialText);
     void closeChat();
     void toggleWorldGenUi();
@@ -146,8 +173,6 @@ private:
     [[nodiscard]] bool tryRemoveTorch();
     void tryMineCavernWall();
     void revealMineFogAround(f32 wx, f32 wz, f32 radius);
-    void syncInventoryFromState();
-    void syncStateFromInventory();
     void returnCursorHeldItem();
     i32 runAnimPreview();
     i32 runCarvePreview();
@@ -195,6 +220,9 @@ private:
     std::vector<IsoMapTile> isoMapDrawList_;
     bool mapDirty_ = true;
     i32 mapBlocksPerPixel_ = 1;
+    f32 mapPanX_ = 0.0f;
+    f32 mapPanZ_ = 0.0f;
+    i32 oreHeatmapMode_ = 0; // 0=OFF, 1=ALL, 2=Coal, 3=Copper, 4=Tin, 5=Iron, 6=Silver, 7=Gold
     f32 mapRefreshTimer_ = 0.0f;
     std::vector<u8> mapPixels_;
     i32 timePreset_ = 0; // 0: Day, 1: Sunset, 2: Night
@@ -241,6 +269,7 @@ private:
     bool restoreMouseAfterBuildWheel_ = false;
     bool buildMode_ = false;
     bool shovelFlattenMode_ = false;
+    bool shovelTillMode_ = false;
     bool bKeyHeld_ = false;
     f32 bKeyHoldSec_ = 0.0f;
     bool playerInColonyTerritory_ = false;
@@ -266,7 +295,6 @@ private:
     std::unordered_set<u64> boulderColumns_;
     std::unordered_set<u64> brokenBoulderKeys_;
     std::vector<PendingTreeRegrowth> pendingTreeRegrowth_;
-    PlayerMaterials materials_{};
     PlayerInventory inventory_{};
     InventorySlot cursorHeldItem_{};
     i32 chiselSizeIndex_ = 2;
@@ -290,22 +318,68 @@ private:
     std::optional<RaycastHit> targetedHit_;
     std::optional<TerrainRaycastHit> terrainHit_;
     f32 terraformBrushRadius_ = 2.8f;
+    i32 clayBrushSizeIndex_ = 1; // 0: S (0.045m), 1: M (0.068m), 2: L (0.095m)
+    i32 clayRecipeCursor_ = 0;
+    f32 claySculptCooldown_ = 0.0f;
+    bool noticedClayOnce_ = false;
+    u32 nextKilnId_ = 1U;
+    std::unordered_map<u64, SoilChemistry> soilOverrides_; // Sparse NPK/pH/Salinity overrides for any edited soil block
+
+    // Phase 2: Real-Earth scale (R = 6,371 km) Google Earth Preview [Menu: PREVIEW / In-game: F10]
+    bool planetOrbitMode_ = false;
+    bool planetWireframe_ = false;
+    bool planetRestoreMouse_ = false;
+    bool planetMeshDirty_ = true;
+    bool planetPanDragging_ = false;
+    bool planetTiltDragging_ = false;
+    f64 planetLatRad_ = 0.24;            // ~13.75 N (Thailand)
+    f64 planetLonRad_ = 1.75;            // ~100.3 E
+    f64 planetAltitudeM_ = 12000000.0;   // Smooth current height above target ground (m)
+    f64 planetTargetAltM_ = 12000000.0;  // Target height for smooth Google Earth wheel zoom
+    f64 planetTiltRad_ = 0.0;            // 0 = straight down, up to ~1.32 rad (75 deg) 3D terrain view
+    f64 planetHeadingRad_ = 0.0;         // 0 = North up
+    f64 planetGroundElevM_ = 0.0;        // Actual DEM ground elevation at focus point
+    f64 planetLastAltM_ = 0.0;
+    glm::dvec3 planetLastCamWorld_{0.0};
+    glm::dvec3 planetFloatingOrigin_{0.0};
+    EarthDemSource planetDem_{};
+    std::shared_ptr<Etopo15sTileStore> planetHiDemStore_{};
+    std::shared_ptr<const Etopo15sTile> planetActiveHiTile_{};
+    std::string planetActiveHiTileKey_{};
+    f64 planetHiTileScanTimer_ = 0.0;
+    f64 planetMeshRebuildCooldown_ = 0.0;
+    CubeSpherePlanet planetBuilder_{};
+    CubeSphereConfig planetConfig_{};
+    CubeSphereStats planetStats_{};
+
+    // Phase 3: Seamless < 2.2 km Surface Nets local patch & [ENTER] Ground-Walk mode
+    PlanetSurfacePatch planetSurfacePatch_{};
+    bool planetPatchBuilt_ = false;
+    bool planetGroundedMode_ = false;
+    bool planetGroundJumpQueued_ = false;
+    PlayerBody planetPlayerBody_{};
+    f32 planetGroundYawRad_ = 0.0f;
+    f32 planetGroundPitchRad_ = -0.10f;
 
     // -------------------------------------------------------------------------
     // CRITICAL RAII DECLARATION ORDER:
     // Destroyed in reverse order:
-    //   1. world_    (stops & joins ChunkWorkerPool std::jthreads first)
-    //   2. registry_ (frees ChunkGpuMesh GL handles while GL context is alive)
-    //   3. renderer_ (frees GL shader programs & VAOs while GL context is alive)
-    //   4. glContext_
-    //   5. window_
-    //   6. sdl_
+    //   1. world_             (stops & joins ChunkWorkerPool std::jthreads first)
+    //   2. planetPatchMeshGpu_/planetSkirtMeshGpu_/planetMeshGpu_ (GL handles alive)
+    //   3. registry_          (frees ChunkGpuMesh GL handles while GL context is alive)
+    //   4. renderer_          (frees GL shader programs & VAOs while GL context is alive)
+    //   5. glContext_
+    //   6. window_
+    //   7. sdl_
     // -------------------------------------------------------------------------
     SdlSession sdl_;
     UniqueWindow window_;
     UniqueGlContext glContext_;
 
     std::unique_ptr<Renderer> renderer_;
+    TerrainChunkGpuMesh planetMeshGpu_{};
+    TerrainChunkGpuMesh planetPatchMeshGpu_{};
+    TerrainChunkGpuMesh planetSkirtMeshGpu_{};
     entt::registry registry_;
     entt::entity playerEntity_{entt::null};
     std::unique_ptr<World> world_;

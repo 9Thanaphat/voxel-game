@@ -4,6 +4,8 @@
 #include "gfx/GlHandle.hpp"
 #include "world/AnimationSystem.hpp"
 #include "world/BuildSystem.hpp"
+#include "world/ClayFormingSystem.hpp"
+#include "world/KilnSystem.hpp"
 #include "world/MeshSlicer.hpp"
 #include "world/MobSystem.hpp"
 #include "world/Physics.hpp"
@@ -135,6 +137,11 @@ struct TerrainChunkTag {
     f32 minHeight = 0.0f;
     f32 maxHeight = 0.0f;
     std::vector<SpringHeadVisual> springHeads;
+};
+
+/// Tag for a 3D voxel chunk rendered as a smooth Surface Nets terrain mesh.
+struct TerrainChunk3DTag {
+    ChunkCoord coord{};
 };
 
 /// Move-only GPU buffers for one draw (VAO + VBO + EBO).
@@ -377,6 +384,92 @@ struct FallingBuildChunk {
 /// Tag linking a physical NPC capsule entity to its canonical NpcRecord in ColonyManager.
 struct ColonistTag {
     u32 npcId = 0U;
+};
+
+struct ClayMeshGpu {
+    gl::VertexArray vao;
+    gl::Buffer vbo;
+    gl::Buffer ebo;
+    u32 indexCount = 0;
+    [[nodiscard]] bool empty() const noexcept { return indexCount == 0U; }
+};
+
+struct ClayPlateEntity {
+    glm::vec3 basePos{0.0f};
+    f32 yawRad = 0.0f;
+    std::optional<ClayWorkpiece> work;
+    ClayMeshGpu workMesh{};
+    ClayMeshGpu layerGhostMesh{};
+    bool meshDirty = false;
+    LightSample light = packLight(0, 0, 0, 15);
+};
+
+struct KilnEntity {
+    KilnStation kiln{};
+    LightSample light = packLight(0, 0, 0, 15);
+};
+
+/// Compact 5-byte soil chemistry state (N, P, K, pH, Salinity).
+struct SoilChemistry {
+    u8 n        = 140; // Nitrogen (0..255): drives vegetative growth speed
+    u8 p        = 120; // Phosphorus (0..255): drives root/grain harvest yield
+    u8 k        = 130; // Potassium (0..255): drought resilience & recovery
+    u8 ph       = 128; // 0..255 mapped to pH 4.0..9.0 (128 ~= pH 6.5 neutral/ideal)
+    u8 salinity = 0;   // 0..255 coastal salt level (>90 severely slows normal crops)
+
+    [[nodiscard]] constexpr f32 phValue() const noexcept {
+        return 4.0f + (static_cast<f32>(ph) / 255.0f) * 5.0f;
+    }
+    [[nodiscard]] constexpr bool phIdeal() const noexcept {
+        const f32 v = phValue();
+        return v >= 5.5f && v <= 7.5f;
+    }
+    [[nodiscard]] constexpr bool isSaline() const noexcept {
+        return salinity >= 90U;
+    }
+    [[nodiscard]] constexpr f32 growthMultiplier() const noexcept {
+        const f32 nFactor = 0.45f + (static_cast<f32>(n) / 255.0f) * 0.95f;
+        const f32 phFactor = phIdeal() ? 1.0f : 0.50f;
+        const f32 saltFactor = (salinity >= 140U) ? 0.35f : (salinity >= 90U ? 0.60f : 1.0f);
+        return nFactor * phFactor * saltFactor;
+    }
+    [[nodiscard]] constexpr i32 harvestYield() const noexcept {
+        if (p >= 190U) return 4;
+        if (p >= 120U) return 3;
+        if (p >= 60U)  return 2;
+        return 1;
+    }
+};
+
+/// 1m x 1m grid-snapped tilled farmland plot (dry/wet soil + NPK/pH + crop stage 0..3).
+struct FarmlandPlotEntity {
+    i32 gx = 0;
+    i32 gz = 0;
+    glm::vec3 worldPos{0.0f}; // Center (gx + 0.5, groundY, gz + 0.5)
+    bool wet = false;
+    bool planted = false;
+    i32 growthStage = 0;      // 0 = bare/seed, 1 = sprout, 2 = growing, 3 = ripe wheat
+    f32 growthSec = 0.0f;
+    SoilChemistry soil{};
+};
+
+enum class AnimalSpecies : u8 {
+    Deer = 0,
+    Rabbit = 1,
+};
+
+struct AnimalEntity {
+    AnimalSpecies species = AnimalSpecies::Deer;
+    glm::vec3 position{0.0f};
+    glm::vec3 velocity{0.0f};
+    f32 yawRad = 0.0f;
+    f32 scale = 1.0f;
+    i32 animState = 0; // 0=idle, 1=walk, 2=run, 3=eat
+    f32 animTime = 0.0f;
+    f32 stateTimer = 0.0f;
+    glm::vec2 wanderTarget{0.0f};
+    f32 speed = 2.0f;
+    LightSample light = packLight(0, 0, 0, 15);
 };
 
 } // namespace voxel

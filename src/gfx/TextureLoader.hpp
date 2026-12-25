@@ -65,4 +65,9 @@ void ensureMockFoliageTexturesExist(const std::filesystem::path& textureDir);
     const std::filesystem::path& imagePath,
     bool pixelArtFilter);
 
+/// Decodes in-memory PNG bytes via SDL3 and uploads as an OpenGL 4.6 DSA GL_TEXTURE_2D.
+[[nodiscard]] gl::Texture loadRgbaTexture2DFromMemory(
+    const std::vector<u8>& pngBytes,
+    bool pixelArtFilter);
+
 } // namespace voxel

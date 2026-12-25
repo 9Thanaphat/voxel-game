@@ -19,7 +19,7 @@ MainMenuLayout MainMenuUi::computeLayout(i32 vw, i32 vh) const noexcept {
     const f32 fh = static_cast<f32>(std::max(vh, 1));
 
     constexpr f32 kPanelW = 340.0f;
-    constexpr f32 kPanelH = 468.0f;
+    constexpr f32 kPanelH = 526.0f;
     constexpr f32 kBtnW = 240.0f;
     constexpr f32 kBtnH = 44.0f;
     constexpr f32 kBtnGap = 14.0f;
@@ -31,11 +31,12 @@ MainMenuLayout MainMenuUi::computeLayout(i32 vw, i32 vh) const noexcept {
     const f32 bx = std::floor(px + (kPanelW - kBtnW) * 0.5f);
     const f32 playY = py + 104.0f;
     layout.playButtonRect = UiRect{bx, playY, kBtnW, kBtnH};
-    layout.prefabButtonRect = UiRect{bx, playY + kBtnH + kBtnGap, kBtnW, kBtnH};
-    layout.animationButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap) * 2.0f, kBtnW, kBtnH};
-    layout.skinButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap) * 3.0f, kBtnW, kBtnH};
-    layout.assetButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap) * 4.0f, kBtnW, kBtnH};
-    layout.exitButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap) * 5.0f, kBtnW, kBtnH};
+    layout.previewButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap), kBtnW, kBtnH};
+    layout.prefabButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap) * 2.0f, kBtnW, kBtnH};
+    layout.animationButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap) * 3.0f, kBtnW, kBtnH};
+    layout.skinButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap) * 4.0f, kBtnW, kBtnH};
+    layout.assetButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap) * 5.0f, kBtnW, kBtnH};
+    layout.exitButtonRect = UiRect{bx, playY + (kBtnH + kBtnGap) * 6.0f, kBtnW, kBtnH};
     return layout;
 }
 
@@ -46,6 +47,9 @@ MainMenuAction MainMenuUi::onMouseDown(f32 mx, f32 my, i32 vw, i32 vh) const noe
     const MainMenuLayout layout = computeLayout(vw, vh);
     if (containsPoint(layout.playButtonRect, mx, my)) {
         return MainMenuAction::Play;
+    }
+    if (containsPoint(layout.previewButtonRect, mx, my)) {
+        return MainMenuAction::PlanetPreview;
     }
     if (containsPoint(layout.prefabButtonRect, mx, my)) {
         return MainMenuAction::PrefabEditor;
@@ -67,6 +71,8 @@ void MainMenuUi::onMouseMove(f32 mx, f32 my, i32 vw, i32 vh) noexcept {
     const MainMenuLayout layout = computeLayout(vw, vh);
     if (containsPoint(layout.playButtonRect, mx, my)) {
         hoveredButton_ = 0;
+    } else if (containsPoint(layout.previewButtonRect, mx, my)) {
+        hoveredButton_ = 6;
     } else if (containsPoint(layout.prefabButtonRect, mx, my)) {
         hoveredButton_ = 1;
     } else if (containsPoint(layout.animationButtonRect, mx, my)) {

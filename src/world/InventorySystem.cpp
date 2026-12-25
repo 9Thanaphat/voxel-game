@@ -19,10 +19,26 @@ const char* inventoryItemName(InventoryItemId id) noexcept {
         case InventoryItemId::Waterwheel:   return "Waterwheel";
         case InventoryItemId::Stick:        return "Stick";
         case InventoryItemId::Flint:        return "Flint";
-        case InventoryItemId::Coal:         return "Coal";
-        case InventoryItemId::TinOre:       return "Tin Ore";
-        case InventoryItemId::SilverOre:    return "Silver Ore";
-        case InventoryItemId::None:         return "Empty";
+        case InventoryItemId::Coal:           return "Coal";
+        case InventoryItemId::TinOre:         return "Tin Ore";
+        case InventoryItemId::SilverOre:      return "Silver Ore";
+        case InventoryItemId::Clay:           return "Clay";
+        case InventoryItemId::FormingPlate:   return "Forming Plate";
+        case InventoryItemId::Kiln:           return "Kiln";
+        case InventoryItemId::RawPot:         return "Raw Clay Pot";
+        case InventoryItemId::RawBowl:        return "Raw Clay Bowl";
+        case InventoryItemId::RawJar:         return "Raw Storage Jar";
+        case InventoryItemId::RawCrucible:    return "Raw Crucible";
+        case InventoryItemId::RawIngotMold:   return "Raw Ingot Mold";
+        case InventoryItemId::RawBrick:       return "Raw Clay Brick";
+        case InventoryItemId::FiredPot:       return "Fired Clay Pot";
+        case InventoryItemId::FiredBowl:      return "Fired Clay Bowl";
+        case InventoryItemId::FiredJar:       return "Fired Storage Jar";
+        case InventoryItemId::FiredCrucible:  return "Fired Crucible";
+        case InventoryItemId::FiredIngotMold: return "Fired Ingot Mold";
+        case InventoryItemId::FiredBrick:     return "Clay Brick";
+        case InventoryItemId::WoodPlank:      return "Wood Plank";
+        case InventoryItemId::None:           return "Empty";
     }
     return "Empty";
 }
@@ -42,10 +58,26 @@ const char* inventoryItemShortCode(InventoryItemId id) noexcept {
         case InventoryItemId::Waterwheel:   return "WHL";
         case InventoryItemId::Stick:        return "STK";
         case InventoryItemId::Flint:        return "FLN";
-        case InventoryItemId::Coal:         return "COL";
-        case InventoryItemId::TinOre:       return "TIN";
-        case InventoryItemId::SilverOre:    return "SLV";
-        case InventoryItemId::None:         return "";
+        case InventoryItemId::Coal:           return "COL";
+        case InventoryItemId::TinOre:         return "TIN";
+        case InventoryItemId::SilverOre:      return "SLV";
+        case InventoryItemId::Clay:           return "CLY";
+        case InventoryItemId::FormingPlate:   return "PLT";
+        case InventoryItemId::Kiln:           return "KLN";
+        case InventoryItemId::RawPot:         return "RPT";
+        case InventoryItemId::RawBowl:        return "RBW";
+        case InventoryItemId::RawJar:         return "RJR";
+        case InventoryItemId::RawCrucible:    return "RCR";
+        case InventoryItemId::RawIngotMold:   return "RML";
+        case InventoryItemId::RawBrick:       return "RBK";
+        case InventoryItemId::FiredPot:       return "POT";
+        case InventoryItemId::FiredBowl:      return "BWL";
+        case InventoryItemId::FiredJar:       return "JAR";
+        case InventoryItemId::FiredCrucible:  return "CRC";
+        case InventoryItemId::FiredIngotMold: return "MLD";
+        case InventoryItemId::FiredBrick:     return "BRK";
+        case InventoryItemId::WoodPlank:      return "PLK";
+        case InventoryItemId::None:           return "";
     }
     return "";
 }
@@ -65,10 +97,26 @@ glm::vec3 inventoryItemSwatchColor(InventoryItemId id) noexcept {
         case InventoryItemId::Waterwheel:   return {0.74f, 0.56f, 0.32f};
         case InventoryItemId::Stick:        return {0.48f, 0.31f, 0.16f};
         case InventoryItemId::Flint:        return {0.22f, 0.24f, 0.29f};
-        case InventoryItemId::Coal:         return {0.14f, 0.15f, 0.17f};
-        case InventoryItemId::TinOre:       return {0.62f, 0.64f, 0.68f};
-        case InventoryItemId::SilverOre:    return {0.82f, 0.88f, 0.96f};
-        case InventoryItemId::None:         return {0.20f, 0.20f, 0.22f};
+        case InventoryItemId::Coal:           return {0.14f, 0.15f, 0.17f};
+        case InventoryItemId::TinOre:         return {0.62f, 0.64f, 0.68f};
+        case InventoryItemId::SilverOre:      return {0.82f, 0.88f, 0.96f};
+        case InventoryItemId::Clay:           return {0.56f, 0.45f, 0.37f};
+        case InventoryItemId::FormingPlate:   return {0.66f, 0.56f, 0.44f};
+        case InventoryItemId::Kiln:           return {0.52f, 0.34f, 0.24f};
+        case InventoryItemId::RawPot:
+        case InventoryItemId::RawBowl:
+        case InventoryItemId::RawJar:
+        case InventoryItemId::RawCrucible:
+        case InventoryItemId::RawIngotMold:
+        case InventoryItemId::RawBrick:       return {0.58f, 0.48f, 0.40f};
+        case InventoryItemId::FiredPot:
+        case InventoryItemId::FiredBowl:
+        case InventoryItemId::FiredJar:
+        case InventoryItemId::FiredCrucible:
+        case InventoryItemId::FiredIngotMold:
+        case InventoryItemId::FiredBrick:     return {0.76f, 0.39f, 0.24f};
+        case InventoryItemId::WoodPlank:      return {0.72f, 0.54f, 0.34f};
+        case InventoryItemId::None:           return {0.20f, 0.20f, 0.22f};
     }
     return {0.20f, 0.20f, 0.22f};
 }
@@ -84,18 +132,32 @@ InventoryItemId resourceToInventoryItem(ResourceId res) noexcept {
         case ResourceId::Food:      return InventoryItemId::Food;
         case ResourceId::Stick:     return InventoryItemId::Stick;
         case ResourceId::Flint:     return InventoryItemId::Flint;
-        case ResourceId::WoodPlank: return InventoryItemId::Wood;
-        case ResourceId::Coal:      return InventoryItemId::Coal;
-        case ResourceId::TinOre:    return InventoryItemId::TinOre;
-        case ResourceId::SilverOre: return InventoryItemId::SilverOre;
-        case ResourceId::None:      return InventoryItemId::None;
+        case ResourceId::WoodPlank: return InventoryItemId::WoodPlank;
+        case ResourceId::Coal:          return InventoryItemId::Coal;
+        case ResourceId::TinOre:        return InventoryItemId::TinOre;
+        case ResourceId::SilverOre:     return InventoryItemId::SilverOre;
+        case ResourceId::Clay:          return InventoryItemId::Clay;
+        case ResourceId::RawPot:        return InventoryItemId::RawPot;
+        case ResourceId::RawBowl:       return InventoryItemId::RawBowl;
+        case ResourceId::RawJar:        return InventoryItemId::RawJar;
+        case ResourceId::RawCrucible:   return InventoryItemId::RawCrucible;
+        case ResourceId::RawIngotMold:  return InventoryItemId::RawIngotMold;
+        case ResourceId::RawBrick:      return InventoryItemId::RawBrick;
+        case ResourceId::FiredPot:      return InventoryItemId::FiredPot;
+        case ResourceId::FiredBowl:     return InventoryItemId::FiredBowl;
+        case ResourceId::FiredJar:      return InventoryItemId::FiredJar;
+        case ResourceId::FiredCrucible: return InventoryItemId::FiredCrucible;
+        case ResourceId::FiredIngotMold:return InventoryItemId::FiredIngotMold;
+        case ResourceId::FiredBrick:    return InventoryItemId::FiredBrick;
+        case ResourceId::None:          return InventoryItemId::None;
     }
     return InventoryItemId::None;
 }
 
 ResourceId inventoryItemToResource(InventoryItemId id) noexcept {
     switch (id) {
-        case InventoryItemId::Wood:      return ResourceId::Wood;
+        case InventoryItemId::Wood:           return ResourceId::Wood;
+        case InventoryItemId::WoodPlank:      return ResourceId::WoodPlank;
         case InventoryItemId::Stone:     return ResourceId::Stone;
         case InventoryItemId::Dirt:      return ResourceId::Dirt;
         case InventoryItemId::CopperOre: return ResourceId::CopperOre;
@@ -104,10 +166,23 @@ ResourceId inventoryItemToResource(InventoryItemId id) noexcept {
         case InventoryItemId::Food:      return ResourceId::Food;
         case InventoryItemId::Stick:     return ResourceId::Stick;
         case InventoryItemId::Flint:     return ResourceId::Flint;
-        case InventoryItemId::Coal:      return ResourceId::Coal;
-        case InventoryItemId::TinOre:    return ResourceId::TinOre;
-        case InventoryItemId::SilverOre: return ResourceId::SilverOre;
-        default:                         return ResourceId::None;
+        case InventoryItemId::Coal:           return ResourceId::Coal;
+        case InventoryItemId::TinOre:         return ResourceId::TinOre;
+        case InventoryItemId::SilverOre:      return ResourceId::SilverOre;
+        case InventoryItemId::Clay:           return ResourceId::Clay;
+        case InventoryItemId::RawPot:         return ResourceId::RawPot;
+        case InventoryItemId::RawBowl:        return ResourceId::RawBowl;
+        case InventoryItemId::RawJar:         return ResourceId::RawJar;
+        case InventoryItemId::RawCrucible:    return ResourceId::RawCrucible;
+        case InventoryItemId::RawIngotMold:   return ResourceId::RawIngotMold;
+        case InventoryItemId::RawBrick:       return ResourceId::RawBrick;
+        case InventoryItemId::FiredPot:       return ResourceId::FiredPot;
+        case InventoryItemId::FiredBowl:      return ResourceId::FiredBowl;
+        case InventoryItemId::FiredJar:       return ResourceId::FiredJar;
+        case InventoryItemId::FiredCrucible:  return ResourceId::FiredCrucible;
+        case InventoryItemId::FiredIngotMold: return ResourceId::FiredIngotMold;
+        case InventoryItemId::FiredBrick:     return ResourceId::FiredBrick;
+        default:                              return ResourceId::None;
     }
 }
 
@@ -221,6 +296,32 @@ void PlayerInventory::clickSlot(std::size_t slotIndex, InventorySlot& cursorHeld
     std::swap(target, cursorHeld);
 }
 
+void PlayerInventory::setInfiniteForPrefab() noexcept {
+    clear();
+    setResource(ResourceId::Wood, 999);
+    setResource(ResourceId::WoodPlank, 999);
+    setResource(ResourceId::Stone, 999);
+    setResource(ResourceId::Dirt, 999);
+    setResource(ResourceId::CopperOre, 999);
+    setResource(ResourceId::IronOre, 999);
+    setResource(ResourceId::Coal, 999);
+    setResource(ResourceId::TinOre, 999);
+    setResource(ResourceId::SilverOre, 999);
+    setResource(ResourceId::GoldOre, 999);
+    setResource(ResourceId::Food, 999);
+    setResource(ResourceId::Clay, 999);
+    setResource(ResourceId::FiredBrick, 999);
+}
+
+PlayerMaterials PlayerInventory::toMaterialsSnapshot() const noexcept {
+    PlayerMaterials out{};
+    for (std::size_t i = 1U; i < PlayerMaterials::kResourceCount; ++i) {
+        const auto res = static_cast<ResourceId>(i);
+        out.set(res, getResource(res));
+    }
+    return out;
+}
+
 const std::vector<CraftRecipe>& defaultCraftRecipes() {
     static const std::vector<CraftRecipe> kRecipes = {
         CraftRecipe{
@@ -263,17 +364,30 @@ const std::vector<CraftRecipe>& defaultCraftRecipes() {
             "Slot [5] - 9-slot chest for items & colonists",
         },
         CraftRecipe{
-            "waterwheel",
-            "Waterwheel",
-            InventoryItemId::Waterwheel,
+            "forming_plate",
+            "Forming Plate",
+            InventoryItemId::FormingPlate,
             1,
             {{
-                CraftIngredient{InventoryItemId::Wood, 6},
+                CraftIngredient{InventoryItemId::Stone, 3},
                 CraftIngredient{},
                 CraftIngredient{},
             }},
             1U,
-            "Slot [6] - Place in flowing river/canal for torque",
+            "Place on ground [P] to sculpt smooth clay pottery",
+        },
+        CraftRecipe{
+            "kiln",
+            "Kiln",
+            InventoryItemId::Kiln,
+            1,
+            {{
+                CraftIngredient{InventoryItemId::Stone, 12},
+                CraftIngredient{InventoryItemId::Clay, 4},
+                CraftIngredient{},
+            }},
+            2U,
+            "Place on ground [K] - Fire raw clay items with fuel",
         },
     };
     return kRecipes;

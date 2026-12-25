@@ -1213,11 +1213,10 @@ std::vector<TreePlacement> generateColumnTrees(
             tree.key = makeTreeKey(wx, wz);
             tree.treeSeed = treeSeed;
             tree.species = species;
-            const u8 subStep = static_cast<u8>(column.halfStep[idx] & 3U);
-            const f32 surfaceOffset = 0.25f * static_cast<f32>(subStep + 1U);
+            // Terrain is full 1x1x1 blocks: trunks sit on top of the surface block.
             tree.basePos = glm::vec3{
                 static_cast<f32>(wx) + 0.5f,
-                static_cast<f32>(surfaceY) + surfaceOffset - 0.08f,
+                static_cast<f32>(surfaceY) + 1.0f - 0.08f,
                 static_cast<f32>(wz) + 0.5f,
             };
             tree.scale = scale;

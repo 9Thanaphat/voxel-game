@@ -65,6 +65,8 @@ struct CarveSupportInfo {
 
 using WorldBlockQuery = std::function<BlockId(i32, i32, i32)>;
 using HeightmapQuery = std::function<std::optional<f32>(f32, f32)>;
+using SolidityQuery = std::function<f32(f32, f32, f32)>; // 0 = air, 1 = solid
+using WaterPointQuery = std::function<bool(f32, f32, f32)>;
 using WaterFlowQuery = std::function<WadingWaterInfo(f32, f32)>;
 using CarveSupportQuery = std::function<std::optional<CarveSupportInfo>(f32, f32, f32, f32)>;
 
@@ -95,5 +97,39 @@ void stepPlayerPhysicsHeightmap(
     const PhysicsParams& params = {},
     const WaterFlowQuery& queryWater = nullptr,
     const CarveSupportQuery& queryCarveSupport = nullptr);
+
+/// Advances player physics against a smooth 3D Surface Nets density field
+/// (0 = air, 1 = solid, surface at 0.5). Full caves, overhangs, and walls.
+/// Pass `queryWater` to test actual water voxels instead of blind `y < waterLevelY`.
+void stepPlayerPhysicsSurfaceNets(
+    PlayerBody& body,
+    const MoveInput& input,
+    f32 dt,
+    const SolidityQuery& querySolidity,
+    const PhysicsParams& params = {},
+    f32 waterLevelY = -1e9f,
+    const WaterPointQuery& queryWater = nullptr);
+
+/// Phase 3: Double-precision spherical player body pulled radially toward planet center (0,0,0).
+struct SphericalBody {
+    glm::dvec3 worldPos{0.0, 6371000.0 + 10.0, 0.0};
+    glm::vec3 localVel{0.0f}; // Tangent velocity in {east, up, south} local ENU frame
+    f32 eyeHeight = 1.62f;
+    bool onGround = false;
+};
+
+using RadialGroundElevQuery = std::function<f64(const glm::dvec3& unitDir)>;
+
+/// Advances a player on a spherical planet using radial gravity (`-planetUp(worldPos)`),
+/// keeping `worldPos` in double precision for zero float32 jitter at R = 6,371 km.
+void stepPlayerPhysicsSpherical(
+    SphericalBody& body,
+    const glm::vec2& wishMoveEastSouth,
+    bool jumpPressed,
+    bool sprint,
+    f32 dt,
+    f64 planetRadius,
+    const RadialGroundElevQuery& queryGroundElevMeters,
+    const PhysicsParams& params = {});
 
 } // namespace voxel

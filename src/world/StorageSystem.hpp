@@ -27,6 +27,19 @@ enum class ResourceId : u8 {
     Coal = 11,
     TinOre = 12,
     SilverOre = 13,
+    Clay = 14,
+    RawPot = 15,
+    RawBowl = 16,
+    RawJar = 17,
+    RawCrucible = 18,
+    RawIngotMold = 19,
+    RawBrick = 20,
+    FiredPot = 21,
+    FiredBowl = 22,
+    FiredJar = 23,
+    FiredCrucible = 24,
+    FiredIngotMold = 25,
+    FiredBrick = 26,
 };
 
 [[nodiscard]] const char* resourceName(ResourceId id) noexcept;

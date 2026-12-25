@@ -19,10 +19,23 @@ const char* resourceName(ResourceId id) noexcept {
         case ResourceId::Stick:     return "Stick";
         case ResourceId::Flint:     return "Flint";
         case ResourceId::WoodPlank: return "Wood Plank";
-        case ResourceId::Coal:      return "Coal";
-        case ResourceId::TinOre:    return "Tin Ore";
-        case ResourceId::SilverOre: return "Silver Ore";
-        case ResourceId::None:      return "Empty";
+        case ResourceId::Coal:          return "Coal";
+        case ResourceId::TinOre:        return "Tin Ore";
+        case ResourceId::SilverOre:     return "Silver Ore";
+        case ResourceId::Clay:          return "Clay";
+        case ResourceId::RawPot:        return "Raw Clay Pot";
+        case ResourceId::RawBowl:       return "Raw Clay Bowl";
+        case ResourceId::RawJar:        return "Raw Storage Jar";
+        case ResourceId::RawCrucible:   return "Raw Crucible";
+        case ResourceId::RawIngotMold:  return "Raw Ingot Mold";
+        case ResourceId::RawBrick:      return "Raw Clay Brick";
+        case ResourceId::FiredPot:      return "Fired Clay Pot";
+        case ResourceId::FiredBowl:     return "Fired Clay Bowl";
+        case ResourceId::FiredJar:      return "Fired Storage Jar";
+        case ResourceId::FiredCrucible: return "Fired Crucible";
+        case ResourceId::FiredIngotMold:return "Fired Ingot Mold";
+        case ResourceId::FiredBrick:    return "Clay Brick";
+        case ResourceId::None:          return "Empty";
     }
     return "Empty";
 }

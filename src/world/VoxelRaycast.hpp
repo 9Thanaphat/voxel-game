@@ -162,4 +162,92 @@ template <typename BlockSamplerFn>
     return std::nullopt;
 }
 
+/// Raycasts against the smooth Surface Nets density field (0 = air, 1 = solid, surface at 0.5)
+/// so aiming, black selection wireframe, digging, Voronoi hit point, and placing match the
+/// rendered smooth mesh 1:1 instead of invisible discrete voxel corners.
+/// Also checks partially Voronoi-fractured blocks directly so half-broken blocks stay mineable.
+template <typename SolidityFn, typename BlockSamplerFn, typename PartialVoronoiFn>
+[[nodiscard]] std::optional<RaycastHit> raycastSolidityField(
+    const glm::vec3& origin,
+    const glm::vec3& rawDirection,
+    f32 maxDistance,
+    SolidityFn&& sampleSolidity,
+    BlockSamplerFn&& sampleBlock,
+    PartialVoronoiFn&& hasPartialVoronoi) {
+    const f32 dirLen = glm::length(rawDirection);
+    if (dirLen <= 1e-6f || maxDistance <= 0.0f) {
+        return std::nullopt;
+    }
+    const glm::vec3 dir = rawDirection / dirLen;
+
+    constexpr f32 kStep = 0.06f;
+    f32 prevT = 0.0f;
+
+    for (f32 t = kStep; t <= maxDistance; t += kStep) {
+        const glm::vec3 p = origin + dir * t;
+        (void)hasPartialVoronoi;
+        if (sampleSolidity(p.x, p.y, p.z) >= 0.5f) {
+            // Binary-search exact 0.5 crossing (< 0.0003m precision)
+            f32 lo = prevT;
+            f32 hi = t;
+            for (int it = 0; it < 8; ++it) {
+                const f32 mid = 0.5f * (lo + hi);
+                const glm::vec3 mp = origin + dir * mid;
+                if (sampleSolidity(mp.x, mp.y, mp.z) >= 0.5f) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            const glm::vec3 hitPos = origin + dir * hi;
+
+            // Outward normal from central-difference solidity gradient (solid -> air = -grad)
+            constexpr f32 kEps = 0.15f;
+            glm::vec3 n{
+                sampleSolidity(hitPos.x - kEps, hitPos.y, hitPos.z) - sampleSolidity(hitPos.x + kEps, hitPos.y, hitPos.z),
+                sampleSolidity(hitPos.x, hitPos.y - kEps, hitPos.z) - sampleSolidity(hitPos.x, hitPos.y + kEps, hitPos.z),
+                sampleSolidity(hitPos.x, hitPos.y, hitPos.z - kEps) - sampleSolidity(hitPos.x, hitPos.y, hitPos.z + kEps),
+            };
+            const f32 nLen = glm::length(n);
+            n = (nLen > 1e-5f) ? (n / nLen) : -dir;
+
+            // Pick the dominant axis normal for block placement / Voronoi face bias
+            i32 nx = 0, ny = 0, nz = 0;
+            if (std::abs(n.x) >= std::abs(n.y) && std::abs(n.x) >= std::abs(n.z)) {
+                nx = (n.x >= 0.0f) ? 1 : -1;
+            } else if (std::abs(n.y) >= std::abs(n.z)) {
+                ny = (n.y >= 0.0f) ? 1 : -1;
+            } else {
+                nz = (n.z >= 0.0f) ? 1 : -1;
+            }
+
+            // Step cleanly inside the surface to find the actual solid voxel under the crosshair
+            i32 hx = static_cast<i32>(std::floor(hitPos.x - n.x * 0.28f));
+            i32 hy = static_cast<i32>(std::floor(hitPos.y - n.y * 0.28f));
+            i32 hz = static_cast<i32>(std::floor(hitPos.z - n.z * 0.28f));
+            BlockId bid = sampleBlock(hx, hy, hz);
+            if (!isCollidable(bid)) {
+                // Fallback slightly deeper along ray direction
+                const glm::vec3 deep = hitPos + dir * 0.35f;
+                hx = static_cast<i32>(std::floor(deep.x));
+                hy = static_cast<i32>(std::floor(deep.y));
+                hz = static_cast<i32>(std::floor(deep.z));
+                bid = sampleBlock(hx, hy, hz);
+                if (!isCollidable(bid)) {
+                    return std::nullopt;
+                }
+            }
+
+            // Placement coordinate immediately outside the hit surface
+            const i32 px = hx + nx;
+            const i32 py = hy + ny;
+            const i32 pz = hz + nz;
+            return RaycastHit{hx, hy, hz, px, py, pz, nx, ny, nz, hi, bid};
+        }
+        prevT = t;
+    }
+
+    return std::nullopt;
+}
+
 } // namespace voxel

@@ -100,6 +100,48 @@ void openModelDialog(SDL_Window* window) {
     return localDir;
 }
 
+[[nodiscard]] std::filesystem::path resolveDemFile() {
+    const std::filesystem::path rel = std::filesystem::path("dem") / "earth_etopo2_3600x1800.r16";
+    const std::filesystem::path localPath = std::filesystem::current_path() / "assets" / rel;
+    if (std::filesystem::exists(localPath)) {
+        return localPath;
+    }
+    if (const char* basePath = SDL_GetBasePath()) {
+        const std::filesystem::path exePath = std::filesystem::path(basePath) / "assets" / rel;
+        if (std::filesystem::exists(exePath)) {
+            return exePath;
+        }
+    }
+#ifdef VOXEL_ASSETS_DIR
+    const std::filesystem::path srcPath = std::filesystem::path(VOXEL_ASSETS_DIR) / rel;
+    if (std::filesystem::exists(srcPath)) {
+        return srcPath;
+    }
+#endif
+    return {};
+}
+
+[[nodiscard]] std::filesystem::path resolveEtopo15sDir() {
+    const std::filesystem::path rel = std::filesystem::path("data") / "dem_etopo15s";
+    const std::filesystem::path localPath = std::filesystem::current_path() / rel;
+    if (std::filesystem::is_directory(localPath)) {
+        return localPath;
+    }
+    if (const char* basePath = SDL_GetBasePath()) {
+        const std::filesystem::path exePath = std::filesystem::path(basePath) / ".." / ".." / rel;
+        if (std::filesystem::is_directory(exePath)) {
+            return std::filesystem::weakly_canonical(exePath);
+        }
+    }
+#ifdef VOXEL_ASSETS_DIR
+    const std::filesystem::path rootPath = std::filesystem::path(VOXEL_ASSETS_DIR).parent_path() / rel;
+    if (std::filesystem::is_directory(rootPath)) {
+        return rootPath;
+    }
+#endif
+    return {};
+}
+
 /// Rebuilds the cached CPU skeleton when continuous growth crossed a small
 /// threshold. The renderer only reads the cache; no OpenGL is involved here.
 void refreshTreeGrowth(TreeEntity& tree, bool force = false) {
@@ -618,15 +660,32 @@ void App::tryBreakBlock() {
     if (!targetedHit_.has_value()) {
         return;
     }
+    const auto& controller = registry_.get<PlayerController>(playerEntity_);
+    const auto& camTr = registry_.get<Transform>(playerEntity_);
+    const ToolType tool = toolForHotbarSlot(controller.hotbarIndex);
     const BlockId oldBlock = world_->getBlock(targetedHit_->x, targetedHit_->y, targetedHit_->z);
-    if (world_->setBlock(targetedHit_->x, targetedHit_->y, targetedHit_->z, BlockId::Air)) {
+    const glm::vec3 hitWorld = camTr.position + camTr.forward() * targetedHit_->distance;
+    const glm::vec3 localHit = glm::clamp(
+        hitWorld - glm::vec3{
+            static_cast<f32>(targetedHit_->x),
+            static_cast<f32>(targetedHit_->y),
+            static_cast<f32>(targetedHit_->z),
+        },
+        glm::vec3{0.0f},
+        glm::vec3{1.0f});
+    const glm::vec3 hitNormal{
+        static_cast<f32>(targetedHit_->nx),
+        static_cast<f32>(targetedHit_->ny),
+        static_cast<f32>(targetedHit_->nz),
+    };
+    if (world_->carveVoxelAt(targetedHit_->x, targetedHit_->y, targetedHit_->z, tool, localHit, hitNormal)) {
         const ResourceId dropRes = blockToResource(oldBlock);
         if (dropRes != ResourceId::None) {
-            materials_.add(dropRes, 1);
+            inventory_.addResource(dropRes, 1);
         }
-        breakCooldown_ = 0.20f;
         mapDirty_ = true;
     }
+    breakCooldown_ = 0.18f;
 }
 
 void App::tryPlaceBlock() {
@@ -770,8 +829,8 @@ void App::stepIsoMapPreview(f32 dt) {
 void App::refreshTopDownMap() {
     constexpr i32 kMapResolution = 192;
     const auto& pos = registry_.get<PlayerController>(playerEntity_).body.position;
-    const i32 cx = static_cast<i32>(std::floor(pos.x));
-    const i32 cz = static_cast<i32>(std::floor(pos.z));
+    const i32 cx = static_cast<i32>(std::floor(pos.x + mapPanX_));
+    const i32 cz = static_cast<i32>(std::floor(pos.z + mapPanZ_));
 
     const std::unordered_set<u64>* mineFog = nullptr;
     if (activeLayer_.type == WorldLayerType::Mine) {
@@ -781,6 +840,72 @@ void App::refreshTopDownMap() {
         }
     }
     world_->buildTopDownMapPixels(cx, cz, kMapResolution, mapBlocksPerPixel_, mapPixels_, mineFog);
+
+    // Optional Debug Ore Heatmap Overlay ([O] to cycle modes on [M] top-down map)
+    if (oreHeatmapMode_ > 0 && activeLayer_.type == WorldLayerType::Overworld) {
+        static constexpr std::array<ResourceId, 6> kOreFilterOrder = {{
+            ResourceId::Coal, ResourceId::CopperOre, ResourceId::TinOre,
+            ResourceId::IronOre, ResourceId::SilverOre, ResourceId::GoldOre,
+        }};
+        const ResourceId onlyOre = (oreHeatmapMode_ >= 2 && oreHeatmapMode_ <= 7)
+            ? kOreFilterOrder[static_cast<std::size_t>(oreHeatmapMode_ - 2)]
+            : ResourceId::None;
+
+        const auto oreColor = [](ResourceId id) noexcept -> glm::vec3 {
+            switch (id) {
+                case ResourceId::Coal:      return {0.62f, 0.44f, 0.88f}; // Purple-slate
+                case ResourceId::CopperOre: return {1.00f, 0.55f, 0.18f}; // Orange
+                case ResourceId::TinOre:    return {0.32f, 0.90f, 0.86f}; // Cyan
+                case ResourceId::IronOre:   return {1.00f, 0.30f, 0.36f}; // Red
+                case ResourceId::SilverOre: return {0.82f, 0.91f, 1.00f}; // Ice white-blue
+                case ResourceId::GoldOre:   return {1.00f, 0.86f, 0.22f}; // Gold yellow
+                default:                    return {0.0f, 0.0f, 0.0f};
+            }
+        };
+
+        const i32 step = std::max(mapBlocksPerPixel_, 1);
+        const i32 half = kMapResolution / 2;
+        static constexpr std::array<f32, 5> kDepthOffsets = {{2.0f, 6.0f, 12.0f, 20.0f, 30.0f}};
+
+        for (i32 py = 0; py < kMapResolution; ++py) {
+            const i32 wz = cz - (py - half) * step;
+            for (i32 px = 0; px < kMapResolution; ++px) {
+                const i32 wx = cx + (px - half) * step;
+                const SurfaceSample surf = world_->sampleTerrainSurface(static_cast<f32>(wx), static_cast<f32>(wz));
+                const f32 sy = static_cast<f32>(surf.baseHeight);
+                OreSample best{};
+                for (f32 depth : kDepthOffsets) {
+                    const OreSample s = world_->sampleOreVein(
+                        static_cast<f32>(wx),
+                        sy - depth,
+                        static_cast<f32>(wz),
+                        sy,
+                        surf.biome);
+                    if (s.ore == ResourceId::None) continue;
+                    if (onlyOre != ResourceId::None && s.ore != onlyOre) continue;
+                    if (s.richness > best.richness) {
+                        best = s;
+                    }
+                }
+                const std::size_t idx =
+                    (static_cast<std::size_t>(px) +
+                     static_cast<std::size_t>(py) * static_cast<std::size_t>(kMapResolution)) * 4U;
+                f32 r = static_cast<f32>(mapPixels_[idx + 0U]) * 0.34f;
+                f32 g = static_cast<f32>(mapPixels_[idx + 1U]) * 0.34f;
+                f32 b = static_cast<f32>(mapPixels_[idx + 2U]) * 0.34f;
+                if (best.ore != ResourceId::None && best.richness > 0.0f) {
+                    const glm::vec3 oc = oreColor(best.ore) * 255.0f;
+                    const f32 alpha = std::clamp(0.45f + best.richness * 0.55f, 0.45f, 1.0f);
+                    r = r * (1.0f - alpha) + oc.r * alpha;
+                    g = g * (1.0f - alpha) + oc.g * alpha;
+                    b = b * (1.0f - alpha) + oc.b * alpha;
+                }
+                mapPixels_[idx + 0U] = static_cast<u8>(std::clamp(r, 0.0f, 255.0f));
+                mapPixels_[idx + 1U] = static_cast<u8>(std::clamp(g, 0.0f, 255.0f));
+                mapPixels_[idx + 2U] = static_cast<u8>(std::clamp(b, 0.0f, 255.0f));
+            }
+        }
+    }
 
     auto drawMapMarker = [&](f32 wx, f32 wz, i32 halfSz, u8 r, u8 g, u8 b) {
         const i32 step = std::max(mapBlocksPerPixel_, 1);
@@ -1008,35 +1133,12 @@ void App::toggleWorldGenUi() {
     }
 }
 
-void App::syncInventoryFromState() {
-    inventory_.setItemTotal(InventoryItemId::Wood, materials_.get(ResourceId::Wood));
-    inventory_.setItemTotal(InventoryItemId::Stone, materials_.get(ResourceId::Stone));
-    inventory_.setItemTotal(InventoryItemId::Dirt, materials_.get(ResourceId::Dirt));
-    inventory_.setItemTotal(InventoryItemId::CopperOre, materials_.get(ResourceId::CopperOre));
-    inventory_.setItemTotal(InventoryItemId::IronOre, materials_.get(ResourceId::IronOre));
-    inventory_.setItemTotal(InventoryItemId::GoldOre, materials_.get(ResourceId::GoldOre));
-    inventory_.setItemTotal(InventoryItemId::Food, materials_.get(ResourceId::Food));
-    inventory_.setItemTotal(InventoryItemId::Torch, torchCount_);
-    inventory_.setItemTotal(InventoryItemId::MineShaft, mineShaftCount_);
-}
-
-void App::syncStateFromInventory() {
-    materials_.set(ResourceId::Wood, inventory_.countOf(InventoryItemId::Wood));
-    materials_.set(ResourceId::Stone, inventory_.countOf(InventoryItemId::Stone));
-    materials_.set(ResourceId::Dirt, inventory_.countOf(InventoryItemId::Dirt));
-    materials_.set(ResourceId::CopperOre, inventory_.countOf(InventoryItemId::CopperOre));
-    materials_.set(ResourceId::IronOre, inventory_.countOf(InventoryItemId::IronOre));
-    materials_.set(ResourceId::GoldOre, inventory_.countOf(InventoryItemId::GoldOre));
-    materials_.set(ResourceId::Food, inventory_.countOf(InventoryItemId::Food));
-    torchCount_ = inventory_.countOf(InventoryItemId::Torch);
-    mineShaftCount_ = inventory_.countOf(InventoryItemId::MineShaft);
-}
-
 void App::returnCursorHeldItem() {
     if (!cursorHeldItem_.empty()) {
         (void)inventory_.addItem(cursorHeldItem_.item, cursorHeldItem_.count);
         cursorHeldItem_.clear();
-        syncStateFromInventory();
+            torchCount_ = inventory_.countOf(InventoryItemId::Torch);
+            mineShaftCount_ = inventory_.countOf(InventoryItemId::MineShaft);
     }
 }
 
@@ -1051,7 +1153,6 @@ void App::toggleCraftUi() {
             setMouseCaptured(true);
         }
     } else {
-        syncInventoryFromState();
         const bool fromGen = worldGenUi_.isOpen();
         const bool fromColony = colonyUi_.isOpen();
         const bool fromStore = storageUi_.isOpen();
@@ -1327,6 +1428,7 @@ bool App::tryOpenWaterSpringSettings() {
 }
 
 void App::tryPlaceWaterwheel() {
+    return; // Waterwheel temporarily disabled (will be redesigned later).
     if (!world_ || !world_->isHeightmapMode() || activeLayer_.type != WorldLayerType::Overworld) {
         return;
     }
@@ -1334,11 +1436,11 @@ void App::tryPlaceWaterwheel() {
         return;
     }
     constexpr i32 kWheelWoodCost = 6;
-    if (!materials_.has(ResourceId::Wood, kWheelWoodCost)) {
+    if (!inventory_.hasResource(ResourceId::Wood, kWheelWoodCost)) {
         chat_.addMessage("Need 6 Wood to place a Waterwheel.", glm::vec3{1.0f, 0.72f, 0.45f}, elapsedSec_);
         return;
     }
-    materials_.consume(ResourceId::Wood, kWheelWoodCost);
+    inventory_.consumeResource(ResourceId::Wood, kWheelWoodCost);
 
     WaterwheelState wh{};
     wh.wheelId = nextWaterwheelId_++;
@@ -1399,7 +1501,7 @@ bool App::tryRemoveWaterwheel() {
         waterwheelUi_.close();
         setMouseCaptured(true);
     }
-    materials_.add(ResourceId::Wood, 6);
+    inventory_.addResource(ResourceId::Wood, 6);
     char buf[96]{};
     std::snprintf(buf, sizeof(buf), "Removed Waterwheel #%u (+6 Wood).", removedId);
     chat_.addMessage(buf, glm::vec3{0.82f, 0.92f, 0.62f}, elapsedSec_);
@@ -1859,14 +1961,14 @@ void App::beginWorldSession(GameMode mode, bool showLoadingScreen) {
         worldCfg.terrain.snowLevel = 140;
         worldCfg.terrain.riverCount = 0;
         worldCfg.terrain.overhangScale = 0.0f;
-        materials_.setInfiniteForPrefab();
+        inventory_.setInfiniteForPrefab();
     } else {
         worldCfg.terrain = config_.world.terrain;
         worldCfg.terrain.preset = TerrainPreset::Realistic;
         worldCfg.terrain.seed = config_.world.seed;
         worldCfg.terrain.minChunkY = config_.world.minChunkY;
         worldCfg.terrain.maxChunkY = config_.world.maxChunkY;
-        materials_.clear();
+        inventory_.clear();
     }
     buildMode_ = false;
     buildWheelUi_.close();
@@ -1954,6 +2056,7 @@ void App::finishWorldLoading() {
         syncTreesWithWorld();
         spawnInitialOverworldContent(ix, iz);
         initializeStarterVillage(ix, iz);
+        spawnWildAnimals();
     }
 
     mapDirty_ = true;
@@ -2455,7 +2558,7 @@ bool App::tryDepositIntoTargetedBlueprint() {
         bp.woodTreeSeed = used.treeSeed;
     } else {
         const ResourceId res = buildMaterialToResource(bp.material);
-        if (!materials_.consume(res, 1)) {
+        if (!inventory_.consumeResource(res, 1)) {
             char buf[64]{};
             std::snprintf(buf, sizeof(buf), "Need 1 %s to build!", resourceName(res));
             chat_.addMessage(buf, glm::vec3{1.0f, 0.62f, 0.42f}, elapsedSec_);
@@ -2530,7 +2633,7 @@ bool App::tryRemoveTargetedBlueprint() {
                     glm::vec3{std::cos(ang), 0.0f, std::sin(ang)});
             }
         } else {
-            materials_.add(buildMaterialToResource(bp.material), bp.filledCount);
+            inventory_.addResource(buildMaterialToResource(bp.material), bp.filledCount);
         }
     }
     registry_.destroy(*hitEntOpt);
@@ -2569,10 +2672,10 @@ void App::tryPlaceBuildPiece() {
         piece.woodCost = 1;
     } else if (activeBuildMaterial_ == BuildMaterial::Wood) {
         const i32 cost = buildPieceWoodCost(piece.key.type);
-        if (!materials_.consume(ResourceId::WoodPlank, cost)) {
+        if (!inventory_.consumeResource(ResourceId::WoodPlank, cost)) {
             char buf[96]{};
             std::snprintf(buf, sizeof(buf), "Need %d Wood Plank(s) (Have %d) — chop a cut log again!",
-                          cost, materials_.get(ResourceId::WoodPlank));
+                          cost, inventory_.getResource(ResourceId::WoodPlank));
             chat_.addMessage(buf, glm::vec3{1.0f, 0.64f, 0.42f}, elapsedSec_);
             return;
         }
@@ -2586,10 +2689,10 @@ void App::tryPlaceBuildPiece() {
     } else {
         const ResourceId res = buildMaterialToResource(activeBuildMaterial_);
         const i32 cost = buildPieceWoodCost(piece.key.type);
-        if (!materials_.consume(res, cost)) {
+        if (!inventory_.consumeResource(res, cost)) {
             char buf[80]{};
             std::snprintf(buf, sizeof(buf), "Need %d %s (Have %d)!",
-                          cost, resourceName(res), materials_.get(res));
+                          cost, resourceName(res), inventory_.getResource(res));
             chat_.addMessage(buf, glm::vec3{1.0f, 0.64f, 0.42f}, elapsedSec_);
             return;
         }
@@ -2749,7 +2852,7 @@ void App::tryDemolishBuildPiece(bool carveOnly) {
             continue;
         }
         const auto resId = static_cast<ResourceId>(r);
-        materials_.add(resId, amt);
+        inventory_.addResource(resId, amt);
         if (!refundSummary.empty()) {
             refundSummary += ", ";
         }
@@ -2767,7 +2870,7 @@ void App::tryDemolishBuildPiece(bool carveOnly) {
         std::snprintf(
             buf, sizeof(buf),
             "Demolished (%s, Total: %d)",
-            refundSummary.c_str(), materials_.get(primaryRes));
+            refundSummary.c_str(), inventory_.getResource(primaryRes));
     }
     chat_.addMessage(buf, glm::vec3{1.0f, 0.86f, 0.45f}, elapsedSec_);
 }
@@ -3151,7 +3254,7 @@ void App::tryMineCavernWall() {
     } else if (res.brokenOreType == 2U) {
         dropBlock = BlockId::OreIron;
     } else if (res.brokenOreType == 3U) {
-        materials_.add(ResourceId::GoldOre, 1);
+        inventory_.addResource(ResourceId::GoldOre, 1);
         chat_.addMessage("+1 Gold Ore (Crystal Vein)!", glm::vec3{0.42f, 0.96f, 1.00f}, elapsedSec_);
     }
 
@@ -3348,6 +3451,638 @@ void App::spawnCubeMob(const glm::vec3& feetPos) {
     ++nextMobSeed_;
 }
 
+void App::spawnWildAnimals() {
+    if (!world_ || activeLayer_.type != WorldLayerType::Overworld) {
+        return;
+    }
+    // Clear any previous animal entities before spawning a fresh herd near player spawn.
+    const auto oldView = registry_.view<AnimalEntity>();
+    registry_.destroy(oldView.begin(), oldView.end());
+
+    const auto& playerPos = registry_.get<PlayerController>(playerEntity_).body.position;
+    const f32 waterY = world_->waterLevelY();
+    const auto sampleY = [&](f32 x, f32 z) -> f32 {
+        return world_->sampleHeightmapY(x, z).value_or(
+            static_cast<f32>(world_->surfaceHeightAt(static_cast<i32>(std::floor(x)), static_cast<i32>(std::floor(z)))));
+    };
+    auto pseudoRand = [](u32 s) noexcept -> f32 {
+        s ^= s >> 16U;
+        s *= 0x7FEB352DU;
+        s ^= s >> 15U;
+        s *= 0x846CA68BU;
+        s ^= s >> 16U;
+        return static_cast<f32>(s & 0xFFFFFFU) / static_cast<f32>(0x1000000U);
+    };
+
+    const auto spawnGroup = [&](AnimalSpecies species, i32 count, f32 minR, f32 maxR, f32 scale, u32 salt) {
+        i32 spawned = 0;
+        for (i32 attempt = 0; attempt < count * 8 && spawned < count; ++attempt) {
+            const u32 seed = salt + static_cast<u32>(attempt) * 131U;
+            const f32 angle = pseudoRand(seed) * 6.2831853f;
+            const f32 dist = minR + pseudoRand(seed + 17U) * (maxR - minR);
+            const f32 wx = playerPos.x + std::cos(angle) * dist;
+            const f32 wz = playerPos.z + std::sin(angle) * dist;
+            const f32 wy = sampleY(wx, wz);
+            if (wy <= waterY + 0.5f) {
+                continue;
+            }
+            const auto e = registry_.create();
+            auto& a = registry_.emplace<AnimalEntity>(e);
+            a.species = species;
+            a.position = glm::vec3{wx, wy, wz};
+            a.yawRad = pseudoRand(seed + 37U) * 6.2831853f;
+            a.scale = scale;
+            a.animState = (spawned % 3 == 0) ? 3 : 0; // Some start grazing, others idle
+            a.animTime = pseudoRand(seed + 53U) * 2.0f;
+            a.stateTimer = 1.5f + pseudoRand(seed + 71U) * 3.5f;
+            a.wanderTarget = glm::vec2{wx, wz};
+            ++spawned;
+        }
+    };
+
+    // 6 Deer (height ~2.0m at scale 0.92) + 8 Rabbits (height ~0.55m at scale 0.52)
+    spawnGroup(AnimalSpecies::Deer, 6, 10.0f, 34.0f, 0.92f, 1001U);
+    spawnGroup(AnimalSpecies::Rabbit, 8, 7.0f, 26.0f, 0.52f, 2003U);
+}
+
+void App::updateAnimals(f32 dt) {
+    if (!world_ || activeLayer_.type != WorldLayerType::Overworld || dt <= 0.0f) {
+        return;
+    }
+    const glm::vec3 playerPos = registry_.get<PlayerController>(playerEntity_).body.position;
+    const f32 waterY = world_->waterLevelY();
+    const auto sampleY = [&](f32 x, f32 z) -> f32 {
+        return world_->sampleHeightmapY(x, z).value_or(
+            static_cast<f32>(world_->surfaceHeightAt(static_cast<i32>(std::floor(x)), static_cast<i32>(std::floor(z)))));
+    };
+    u32 idxSeed = 0U;
+
+    const auto hash01 = [](u32 s) noexcept -> f32 {
+        s ^= s >> 16U;
+        s *= 0x7FEB352DU;
+        s ^= s >> 15U;
+        s *= 0x846CA68BU;
+        s ^= s >> 16U;
+        return static_cast<f32>(s & 0xFFFFFFU) / static_cast<f32>(0x1000000U);
+    };
+
+    const auto wrapAngle = [](f32 a) noexcept -> f32 {
+        while (a > 3.14159265f) a -= 6.2831853f;
+        while (a < -3.14159265f) a += 6.2831853f;
+        return a;
+    };
+
+    auto view = registry_.view<AnimalEntity>();
+    for (const auto [entity, a] : view.each()) {
+        ++idxSeed;
+        const bool isRabbit = (a.species == AnimalSpecies::Rabbit);
+        const f32 fleeDist = isRabbit ? 5.5f : 7.0f;
+        const f32 walkSpeed = isRabbit ? 1.85f : 2.15f;
+        const f32 runSpeed = isRabbit ? 5.0f : 5.4f;
+
+        const glm::vec2 toPlayer{playerPos.x - a.position.x, playerPos.z - a.position.z};
+        const f32 pDistSq = glm::dot(toPlayer, toPlayer);
+
+        a.stateTimer -= dt;
+        a.animTime += dt;
+
+        if (pDistSq < fleeDist * fleeDist && pDistSq > 1e-4f) {
+            // Flee away from player!
+            const glm::vec2 away = -glm::normalize(toPlayer);
+            a.animState = 2; // run
+            a.speed = runSpeed;
+            a.wanderTarget = glm::vec2{a.position.x, a.position.z} + away * 12.0f;
+            a.stateTimer = 1.8f;
+        } else if (a.stateTimer <= 0.0f) {
+            const u32 s = static_cast<u32>(a.animTime * 97.0f) + idxSeed * 257U;
+            const f32 roll = hash01(s);
+            if (roll < 0.30f) {
+                a.animState = 0; // idle
+                a.speed = 0.0f;
+                a.stateTimer = 2.0f + hash01(s + 11U) * 3.0f;
+            } else if (roll < 0.56f) {
+                a.animState = 3; // eat / graze
+                a.speed = 0.0f;
+                a.stateTimer = 2.5f + hash01(s + 23U) * 2.5f;
+            } else {
+                a.animState = 1; // walk
+                a.speed = walkSpeed;
+                const f32 ang = hash01(s + 41U) * 6.2831853f;
+                const f32 rad = 5.0f + hash01(s + 59U) * 14.0f;
+                a.wanderTarget = glm::vec2{a.position.x + std::cos(ang) * rad, a.position.z + std::sin(ang) * rad};
+                a.stateTimer = 3.0f + hash01(s + 73U) * 4.0f;
+            }
+        }
+
+        if (a.animState == 1 || a.animState == 2) {
+            const glm::vec2 delta = a.wanderTarget - glm::vec2{a.position.x, a.position.z};
+            const f32 dist = std::hypot(delta.x, delta.y);
+            if (dist < 0.8f) {
+                a.animState = 0;
+                a.speed = 0.0f;
+                a.stateTimer = 1.2f;
+            } else {
+                const glm::vec2 dir = delta / dist;
+                const f32 nextX = a.position.x + dir.x * a.speed * dt;
+                const f32 nextZ = a.position.z + dir.y * a.speed * dt;
+                const f32 nextY = sampleY(nextX, nextZ);
+                if (nextY > waterY + 0.25f) {
+                    a.position.x = nextX;
+                    a.position.z = nextZ;
+                    a.position.y = nextY;
+                    // Blockbench models face -Z (north) by default
+                    const f32 targetYaw = std::atan2(-dir.x, -dir.y);
+                    const f32 diff = wrapAngle(targetYaw - a.yawRad);
+                    a.yawRad += diff * std::min(1.0f, dt * 6.0f);
+                } else {
+                    // Turn back from water
+                    a.animState = 0;
+                    a.speed = 0.0f;
+                    a.stateTimer = 0.6f;
+                }
+            }
+        } else {
+            a.position.y = sampleY(a.position.x, a.position.z);
+        }
+    }
+}
+
+void App::updateClayAndKilns(f32 dt) {
+    if (dt <= 0.0f) {
+        return;
+    }
+    claySculptCooldown_ = std::max(0.0f, claySculptCooldown_ - dt);
+
+    // Step all permanent Kilns continuously
+    for (const auto [e, ke] : registry_.view<KilnEntity>().each()) {
+        (void)e;
+        stepKiln(ke.kiln, dt);
+    }
+
+    // Continuous smooth sculpting when holding LMB (add) or RMB (carve) on a Clay Plate
+    if (screen_ == AppScreen::Playing && mouseCaptured_ && claySculptCooldown_ <= 0.0f) {
+        if (leftMouseHeld_) {
+            if (trySculptTargetedClay(0.06f, false)) {
+                claySculptCooldown_ = 0.06f;
+            }
+        } else if (rightMouseHeld_) {
+            if (trySculptTargetedClay(0.06f, true)) {
+                claySculptCooldown_ = 0.06f;
+            }
+        }
+    }
+
+    // Rebuild any dirty clay Surface Nets GPU meshes on the main thread
+    if (renderer_) {
+        for (const auto [e, plate] : registry_.view<ClayPlateEntity>().each()) {
+            (void)e;
+            if (!plate.meshDirty) {
+                continue;
+            }
+            plate.meshDirty = false;
+            if (plate.work.has_value()) {
+                plate.workMesh = renderer_->uploadClayMesh(buildClaySurfaceMesh(*plate.work));
+                plate.layerGhostMesh = renderer_->uploadClayMesh(buildClayLayerGhostMesh(*plate.work));
+            } else {
+                plate.workMesh = ClayMeshGpu{};
+                plate.layerGhostMesh = ClayMeshGpu{};
+            }
+        }
+    }
+}
+
+void App::tryPlaceFormingPlate() {
+    if (!world_ || screen_ != AppScreen::Playing) {
+        return;
+    }
+    const bool hasItem = inventory_.hasItem(InventoryItemId::FormingPlate, 1);
+    if (!hasItem && !inventory_.consumeResource(ResourceId::Stone, 3)) {
+        chat_.addMessage("Need Forming Plate or Stone x3 to place!", glm::vec3{0.96f, 0.72f, 0.56f}, elapsedSec_);
+        return;
+    }
+    if (hasItem) {
+        (void)inventory_.consumeItem(InventoryItemId::FormingPlate, 1);
+    }
+    const auto& tr = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 fwdXZ = tr.forwardXZ();
+    const glm::vec3 posXZ = tr.position + fwdXZ * 2.2f;
+    const f32 wy = world_->sampleHeightmapY(posXZ.x, posXZ.z).value_or(tr.position.y - 1.6f);
+
+    const auto e = registry_.create();
+    auto& plate = registry_.emplace<ClayPlateEntity>(e);
+    plate.basePos = glm::vec3{posXZ.x, wy, posXZ.z};
+    plate.yawRad = std::atan2(fwdXZ.x, fwdXZ.z);
+    chat_.addMessage("Placed Forming Plate! Aim & press [E] to pick pottery shape.", glm::vec3{0.92f, 0.92f, 0.95f}, elapsedSec_);
+}
+
+void App::tryPlaceKiln() {
+    if (!world_ || screen_ != AppScreen::Playing) {
+        return;
+    }
+    const bool hasItem = inventory_.hasItem(InventoryItemId::Kiln, 1);
+    if (!hasItem) {
+        if (!inventory_.hasResource(ResourceId::Stone, 12) || !inventory_.hasResource(ResourceId::Clay, 4)) {
+            chat_.addMessage("Need Kiln or (Stone x12 + Clay x4) to place!", glm::vec3{0.96f, 0.72f, 0.56f}, elapsedSec_);
+            return;
+        }
+        (void)inventory_.consumeResource(ResourceId::Stone, 12);
+        (void)inventory_.consumeResource(ResourceId::Clay, 4);
+    } else {
+        (void)inventory_.consumeItem(InventoryItemId::Kiln, 1);
+    }
+    const auto& tr = registry_.get<Transform>(playerEntity_);
+    const glm::vec3 fwdXZ = tr.forwardXZ();
+    const glm::vec3 posXZ = tr.position + fwdXZ * 2.8f;
+    const f32 wy = world_->sampleHeightmapY(posXZ.x, posXZ.z).value_or(tr.position.y - 1.6f);
+
+    const auto e = registry_.create();
+    auto& ke = registry_.emplace<KilnEntity>(e);
+    ke.kiln.kilnId = nextKilnId_++;
+    ke.kiln.worldPos = glm::vec3{posXZ.x, wy, posXZ.z};
+    ke.kiln.yawRad = std::atan2(fwdXZ.x, fwdXZ.z);
+    chat_.addMessage("Placed Kiln! Aim & press [E] to load raw clay / fuel / collect.", glm::vec3{0.96f, 0.76f, 0.56f}, elapsedSec_);
+}
+
+bool App::tryInteractClayPlate() {
+    const auto& tr = registry_.get<Transform>(playerEntity_);
+    for (const auto [e, plate] : registry_.view<ClayPlateEntity>().each()) {
+        (void)e;
+        if (!raycastClayPlate(tr.position, tr.forward(), 4.8f, plate.basePos).has_value()) {
+            continue;
+        }
+        if (!plate.work.has_value()) {
+            const auto& ids = allClayRecipeIds();
+            const ClayRecipeId rid = ids[static_cast<std::size_t>(clayRecipeCursor_) % ids.size()];
+            clayRecipeCursor_ = (clayRecipeCursor_ + 1) % static_cast<i32>(ids.size());
+            const ClayRecipe& rec = clayRecipe(rid);
+            plate.work = makeClayWorkpiece(rid);
+            plate.meshDirty = true;
+            char buf[128]{};
+            std::snprintf(
+                buf, sizeof(buf),
+                "Sculpting: %s (~%d Clay) | LMB Add, RMB Carve, [T] Brush, [X] Cancel",
+                rec.name, rec.estimatedClayItems);
+            chat_.addMessage(buf, glm::vec3{0.94f, 0.86f, 0.74f}, elapsedSec_);
+            return true;
+        }
+        const ClayRecipe& rec = clayRecipe(plate.work->recipe);
+        char buf[128]{};
+        std::snprintf(
+            buf, sizeof(buf),
+            "%s: Layer %d/%d | Match %.0f%% | Extra %d | Clay spent: %d",
+            rec.name, plate.work->currentLayer + 1, rec.layers,
+            plate.work->matchPercent, plate.work->excessCount, plate.work->clayItemsSpent);
+        chat_.addMessage(buf, glm::vec3{0.94f, 0.86f, 0.74f}, elapsedSec_);
+        return true;
+    }
+    return false;
+}
+
+bool App::trySculptTargetedClay(f32 /*dt*/, bool carve) {
+    const auto& tr = registry_.get<Transform>(playerEntity_);
+    const i32 brushSize = std::clamp(clayBrushSizeIndex_ + 1, 1, 3); // 1x1, 2x2, 3x3
+
+    for (const auto [e, plate] : registry_.view<ClayPlateEntity>().each()) {
+        (void)e;
+        if (!plate.work.has_value()) {
+            continue;
+        }
+        const auto hitOpt = raycastClayWorkpiece(
+            tr.position,
+            tr.forward(),
+            4.8f,
+            plate.basePos + glm::vec3{0.0f, 0.055f, 0.0f},
+            *plate.work);
+        if (!hitOpt.has_value()) {
+            continue;
+        }
+        ClayWorkpiece& w = *plate.work;
+        const i32 prevLayer = w.currentLayer;
+        const glm::ivec3 cell = hitOpt->cell;
+
+        if (!carve && w.clayVoxelBudget <= 0) {
+            if (!inventory_.consumeResource(ResourceId::Clay, 1)) {
+                chat_.addMessage("Out of Clay! Dig near rivers/water with Shovel.", glm::vec3{0.96f, 0.62f, 0.52f}, elapsedSec_);
+                return true;
+            }
+            w.clayVoxelBudget += kClayVoxelsPerItem;
+            w.clayItemsSpent += 1;
+        }
+
+        const i32 targetY = carve ? cell.y : w.currentLayer;
+        const i32 delta = applyClayVoxelBrush(w, cell.x, targetY, cell.z, brushSize, carve);
+        if (delta == 0) {
+            return true;
+        }
+        w.clayVoxelBudget = std::max(0, w.clayVoxelBudget - delta);
+        plate.meshDirty = true;
+
+        if (isClayWorkpieceComplete(w)) {
+            const ClayRecipe& rec = clayRecipe(w.recipe);
+            inventory_.addResource(rec.rawOutput, rec.outputCount);
+            char buf[128]{};
+            std::snprintf(
+                buf, sizeof(buf),
+                "Complete! Crafted %s x%d -> Fire in Kiln [K]!",
+                resourceName(rec.rawOutput), rec.outputCount);
+            chat_.addMessage(buf, glm::vec3{0.62f, 0.96f, 0.72f}, elapsedSec_);
+            plate.work.reset();
+            plate.meshDirty = true;
+        } else if (w.currentLayer > prevLayer) {
+            const ClayRecipe& rec = clayRecipe(w.recipe);
+            char buf[96]{};
+            std::snprintf(buf, sizeof(buf), "Layer %d/%d complete!", prevLayer + 1, rec.layers);
+            chat_.addMessage(buf, glm::vec3{0.62f, 0.96f, 0.80f}, elapsedSec_);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool App::tryCancelClayWorkpiece() {
+    const auto& tr = registry_.get<Transform>(playerEntity_);
+    for (const auto [e, plate] : registry_.view<ClayPlateEntity>().each()) {
+        (void)e;
+        if (!plate.work.has_value()) {
+            continue;
+        }
+        if (!raycastClayPlate(tr.position, tr.forward(), 4.8f, plate.basePos).has_value()) {
+            continue;
+        }
+        const i32 refund = std::max(0, plate.work->clayItemsSpent - 1);
+        if (refund > 0) {
+            inventory_.addResource(ResourceId::Clay, refund);
+        }
+        plate.work.reset();
+        plate.meshDirty = true;
+        chat_.addMessage("Clay sculpting cancelled.", glm::vec3{0.85f, 0.85f, 0.88f}, elapsedSec_);
+        return true;
+    }
+    return false;
+}
+
+bool App::tryInteractKiln() {
+    const auto& tr = registry_.get<Transform>(playerEntity_);
+    std::vector<KilnStation> snapshot;
+    std::vector<entt::entity> entities;
+    for (const auto [e, ke] : registry_.view<KilnEntity>().each()) {
+        snapshot.push_back(ke.kiln);
+        entities.push_back(e);
+    }
+    const auto hitOpt = raycastKilns(tr.position, tr.forward(), 4.8f, snapshot);
+    if (!hitOpt.has_value()) {
+        return false;
+    }
+    for (entt::entity e : entities) {
+        auto& k = registry_.get<KilnEntity>(e).kiln;
+        if (k.kilnId != hitOpt->kilnId) {
+            continue;
+        }
+        // 1. Collect fired output first
+        if (!k.output.empty()) {
+            const ResourceId outId = k.output.item;
+            const i32 cnt = k.output.count;
+            inventory_.addResource(outId, cnt);
+            k.output = ItemSlot{};
+            char buf[96]{};
+            std::snprintf(buf, sizeof(buf), "Collected %s x%d from Kiln!", resourceName(outId), cnt);
+            chat_.addMessage(buf, glm::vec3{0.62f, 0.96f, 0.72f}, elapsedSec_);
+            return true;
+        }
+        // 2. Deposit any raw clay item
+        static constexpr std::array<ResourceId, 6> kRawList = {{
+            ResourceId::RawPot, ResourceId::RawBowl, ResourceId::RawJar,
+            ResourceId::RawCrucible, ResourceId::RawIngotMold, ResourceId::RawBrick,
+        }};
+        for (ResourceId rid : kRawList) {
+            if (inventory_.hasResource(rid, 1) && (k.input.empty() || k.input.item == rid)) {
+                (void)inventory_.consumeResource(rid, 1);
+                k.input.item = rid;
+                k.input.count += 1;
+                char buf[96]{};
+                std::snprintf(buf, sizeof(buf), "Loaded %s into Kiln (%d total).", resourceName(rid), k.input.count);
+                chat_.addMessage(buf, glm::vec3{0.94f, 0.84f, 0.70f}, elapsedSec_);
+                return true;
+            }
+        }
+        // 3. Deposit fuel (Coal / Wood / WoodPlank / Stick)
+        static constexpr std::array<ResourceId, 4> kFuelList = {{
+            ResourceId::Coal, ResourceId::Wood, ResourceId::WoodPlank, ResourceId::Stick,
+        }};
+        for (ResourceId fid : kFuelList) {
+            if (inventory_.hasResource(fid, 1) && (k.fuel.empty() || k.fuel.item == fid)) {
+                (void)inventory_.consumeResource(fid, 1);
+                k.fuel.item = fid;
+                k.fuel.count += 1;
+                char buf[96]{};
+                std::snprintf(buf, sizeof(buf), "Added %s fuel to Kiln (%d).", resourceName(fid), k.fuel.count);
+                chat_.addMessage(buf, glm::vec3{0.98f, 0.74f, 0.44f}, elapsedSec_);
+                return true;
+            }
+        }
+        // Otherwise print status
+        char buf[128]{};
+        std::snprintf(
+            buf, sizeof(buf),
+            "Kiln: Input %s x%d | Fuel %s x%d (%.0fs) | Progress %.0f%%",
+            resourceName(k.input.item), k.input.count,
+            resourceName(k.fuel.item), k.fuel.count,
+            k.fuelRemainingSec, k.cookFraction() * 100.0f);
+        chat_.addMessage(buf, glm::vec3{0.92f, 0.92f, 0.95f}, elapsedSec_);
+        return true;
+    }
+    return false;
+}
+
+SoilChemistry App::sampleSoilAt(i32 gx, i32 gy, i32 gz, const char** outLabel) const noexcept {
+    const u64 key =
+        (static_cast<u64>(gx & 0x1FFFFF)) |
+        (static_cast<u64>(gy & 0x1FFFFF) << 21U) |
+        (static_cast<u64>(gz & 0x1FFFFF) << 42U);
+    if (const auto it = soilOverrides_.find(key); it != soilOverrides_.end()) {
+        if (outLabel) *outLabel = it->second.isSaline() ? "Modified (Saline)" : "Modified";
+        return it->second;
+    }
+    if (!world_) {
+        if (outLabel) *outLabel = "Balanced";
+        return SoilChemistry{};
+    }
+    const f32 cx = static_cast<f32>(gx) + 0.5f;
+    const f32 cz = static_cast<f32>(gz) + 0.5f;
+    const SurfaceSample surf = world_->sampleTerrainSurface(cx, cz);
+    const i32 waterY = world_->waterLevel();
+
+    // Check coastal sea-level proximity vs elevated freshwater riverbank
+    bool nearWater3D = false;
+    for (i32 dy = -1; dy <= 1 && !nearWater3D; ++dy) {
+        for (i32 dz = -4; dz <= 4 && !nearWater3D; ++dz) {
+            for (i32 dx = -4; dx <= 4 && !nearWater3D; ++dx) {
+                if (dx * dx + dz * dz > 16) continue;
+                if (baseBlock(world_->getBlock(gx + dx, gy + dy, gz + dz)) == BlockId::Water) {
+                    nearWater3D = true;
+                }
+            }
+        }
+    }
+
+    if (surf.biome == BiomeId::Beach || (gy <= waterY + 3 && nearWater3D)) {
+        if (outLabel) *outLabel = "Coastal Saline";
+        return SoilChemistry{72, 95, 195, 200, 150}; // Alkaline, high K, high salt!
+    }
+    if (nearWater3D && gy > waterY + 3) {
+        if (outLabel) *outLabel = "Alluvial Riverbank";
+        return SoilChemistry{215, 180, 145, 134, 0};   // Fertile floodplain (~pH 6.6)!
+    }
+    if (surf.biome == BiomeId::Swamp) {
+        if (outLabel) *outLabel = "Swamp Acidic";
+        return SoilChemistry{205, 125, 120, 62, 15};   // Rich N, acidic (~pH 5.2)
+    }
+    if (surf.biome == BiomeId::Forest || surf.biome == BiomeId::RedwoodForest || surf.biome == BiomeId::Taiga) {
+        if (outLabel) *outLabel = "Forest Loam";
+        return SoilChemistry{180, 115, 125, 78, 0};    // Slightly acidic (~pH 5.5)
+    }
+    if (surf.biome == BiomeId::Desert || surf.biome == BiomeId::Savanna) {
+        if (outLabel) *outLabel = "Arid Alkaline";
+        return SoilChemistry{65, 80, 175, 194, 25};    // Low N, alkaline (~pH 7.8)
+    }
+    if (outLabel) *outLabel = "Balanced";
+    return SoilChemistry{145, 130, 135, 128, 0};       // Ideal (~pH 6.5)
+}
+
+void App::updateFarmland(f32 dt) {
+    if (!world_ || dt <= 0.0f) {
+        return;
+    }
+    auto isNearWater3D = [&](i32 cx, i32 cy, i32 cz) noexcept -> bool {
+        for (i32 dy = -1; dy <= 1; ++dy) {
+            for (i32 dz = -4; dz <= 4; ++dz) {
+                for (i32 dx = -4; dx <= 4; ++dx) {
+                    if (dx * dx + dz * dz > 16) continue;
+                    if (baseBlock(world_->getBlock(cx + dx, cy + dy, cz + dz)) == BlockId::Water) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    for (const auto [e, plot] : registry_.view<FarmlandPlotEntity>().each()) {
+        (void)e;
+        if (!plot.planted || plot.growthStage >= 3) {
+            continue;
+        }
+        const i32 cy = static_cast<i32>(std::floor(plot.worldPos.y));
+        plot.wet = isNearWater3D(plot.gx, cy, plot.gz);
+        const f32 waterRate = plot.wet ? 1.85f : 0.75f;
+        const f32 rate = waterRate * plot.soil.growthMultiplier();
+        plot.growthSec += dt * rate;
+        if (plot.growthSec >= 22.0f) {
+            plot.growthSec = 0.0f;
+            plot.growthStage = std::min(3, plot.growthStage + 1);
+        }
+    }
+}
+
+bool App::tryTillPlotAt(const glm::vec3& pt) {
+    if (!world_) return false;
+    const i32 gx = static_cast<i32>(std::floor(pt.x));
+    const i32 gz = static_cast<i32>(std::floor(pt.z));
+    for (const auto [e, existing] : registry_.view<const FarmlandPlotEntity>().each()) {
+        (void)e;
+        if (existing.gx == gx && existing.gz == gz) {
+            return false;
+        }
+    }
+    const f32 cx = static_cast<f32>(gx) + 0.5f;
+    const f32 cz = static_cast<f32>(gz) + 0.5f;
+    const f32 groundY = world_->sampleHeightmapY(cx, cz).value_or(pt.y);
+    const f32 waterY = world_->waterLevelY();
+    if (groundY <= waterY + 0.15f) {
+        return false;
+    }
+    bool nearWater = false;
+    const i32 cy = static_cast<i32>(std::floor(groundY));
+    for (i32 dy = -1; dy <= 1 && !nearWater; ++dy) {
+        for (i32 dz = -4; dz <= 4 && !nearWater; ++dz) {
+            for (i32 dx = -4; dx <= 4 && !nearWater; ++dx) {
+                if (dx * dx + dz * dz > 16) continue;
+                if (baseBlock(world_->getBlock(gx + dx, cy + dy, gz + dz)) == BlockId::Water) {
+                    nearWater = true;
+                }
+            }
+        }
+    }
+    const auto e = registry_.create();
+    auto& plot = registry_.emplace<FarmlandPlotEntity>(e);
+    plot.gx = gx;
+    plot.gz = gz;
+    plot.worldPos = glm::vec3{cx, groundY, cz};
+    plot.wet = nearWater;
+    const char* soilLabel = "Balanced";
+    plot.soil = sampleSoilAt(gx, cy, gz, &soilLabel);
+    char soilBuf[128]{};
+    std::snprintf(
+        soilBuf, sizeof(soilBuf),
+        "Tilled [%s]! N:%d%% P:%d%% K:%d%% | pH %.1f | Salt:%d%%",
+        soilLabel,
+        static_cast<i32>(plot.soil.n * 100 / 255),
+        static_cast<i32>(plot.soil.p * 100 / 255),
+        static_cast<i32>(plot.soil.k * 100 / 255),
+        static_cast<double>(plot.soil.phValue()),
+        static_cast<i32>(plot.soil.salinity * 100 / 255));
+    chat_.addMessage(soilBuf, glm::vec3{0.68f, 0.88f, 0.56f}, elapsedSec_);
+    return true;
+}
+
+bool App::tryInteractFarmland(const glm::vec3& pt) {
+    const i32 gx = static_cast<i32>(std::floor(pt.x));
+    const i32 gz = static_cast<i32>(std::floor(pt.z));
+    for (const auto [e, plot] : registry_.view<FarmlandPlotEntity>().each()) {
+        (void)e;
+        if (plot.gx != gx || plot.gz != gz) continue;
+        if (!plot.planted) {
+            plot.planted = true;
+            plot.growthStage = 0;
+            plot.growthSec = 0.0f;
+            chat_.addMessage("Planted seeds! Keep near water (4m) to grow faster.", glm::vec3{0.62f, 0.94f, 0.52f}, elapsedSec_);
+            return true;
+        }
+        if (plot.growthStage >= 3) {
+            const i32 yield = plot.soil.harvestYield();
+            inventory_.addResource(ResourceId::Food, yield);
+            // Crops deplete N heavily, P moderately, K lightly
+            plot.soil.n = static_cast<u8>(std::max(0, static_cast<i32>(plot.soil.n) - 34));
+            plot.soil.p = static_cast<u8>(std::max(0, static_cast<i32>(plot.soil.p) - 20));
+            plot.soil.k = static_cast<u8>(std::max(0, static_cast<i32>(plot.soil.k) - 12));
+            if (plot.wet && plot.soil.salinity > 0U) {
+                plot.soil.salinity = static_cast<u8>(std::max(0, static_cast<i32>(plot.soil.salinity) - 15));
+            }
+            const i32 py = static_cast<i32>(std::floor(plot.worldPos.y));
+            const u64 skey =
+                (static_cast<u64>(plot.gx & 0x1FFFFF)) |
+                (static_cast<u64>(py & 0x1FFFFF) << 21U) |
+                (static_cast<u64>(plot.gz & 0x1FFFFF) << 42U);
+            soilOverrides_[skey] = plot.soil;
+            plot.planted = false;
+            plot.growthStage = 0;
+            plot.growthSec = 0.0f;
+            char hBuf[112]{};
+            std::snprintf(
+                hBuf, sizeof(hBuf),
+                "Harvested +%d Food! Soil N:%d%% P:%d%% K:%d%% | pH %.1f",
+                yield,
+                static_cast<i32>(plot.soil.n * 100 / 255),
+                static_cast<i32>(plot.soil.p * 100 / 255),
+                static_cast<i32>(plot.soil.k * 100 / 255),
+                static_cast<double>(plot.soil.phValue()));
+            chat_.addMessage(hBuf, glm::vec3{0.96f, 0.86f, 0.34f}, elapsedSec_);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 void App::updateMobs(f32 dt) {
     const bool heightmapMode = world_->isHeightmapMode();
     const auto view = registry_.view<MobBody, WanderAi, MobVisual>();
@@ -3420,6 +4155,125 @@ void App::processEvents() {
     }
     SDL_Event event{};
     while (SDL_PollEvent(&event)) {
+        if ((screen_ == AppScreen::PlanetPreview || (screen_ == AppScreen::Playing && planetOrbitMode_)) &&
+            event.type != SDL_EVENT_QUIT &&
+            event.type != SDL_EVENT_WINDOW_RESIZED) {
+            const auto exitPreview = [&]() {
+                planetPanDragging_ = false;
+                planetTiltDragging_ = false;
+                if (planetGroundedMode_) {
+                    exitPlanetGroundedMode();
+                }
+                if (screen_ == AppScreen::PlanetPreview) {
+                    planetOrbitMode_ = false;
+                    screen_ = AppScreen::MainMenu;
+                    mainMenuUi_.setOpen(true);
+                } else {
+                    togglePlanetOrbit();
+                }
+            };
+            if (planetGroundedMode_) {
+                if (event.type == SDL_EVENT_KEY_DOWN) {
+                    const SDL_Scancode sc = event.key.scancode;
+                    if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+                        exitPlanetGroundedMode();
+                    } else if (sc == SDL_SCANCODE_F10) {
+                        exitPreview();
+                    } else if (sc == SDL_SCANCODE_X) {
+                        planetWireframe_ = !planetWireframe_;
+                    } else if (sc == SDL_SCANCODE_SPACE) {
+                        planetGroundJumpQueued_ = true;
+                    }
+                } else if (event.type == SDL_EVENT_MOUSE_MOTION && mouseCaptured_) {
+                    planetGroundYawRad_ += event.motion.xrel * 0.0026f;
+                    planetGroundPitchRad_ = std::clamp(
+                        planetGroundPitchRad_ - event.motion.yrel * 0.0024f,
+                        -1.42f, 1.42f);
+                }
+                continue;
+            }
+            if (event.type == SDL_EVENT_KEY_DOWN) {
+                const SDL_Scancode sc = event.key.scancode;
+                if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_F10) {
+                    exitPreview();
+                } else if ((sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) &&
+                           planetAltitudeM_ < 2500.0) {
+                    enterPlanetGroundedMode();
+                } else if (sc == SDL_SCANCODE_X) {
+                    planetWireframe_ = !planetWireframe_;
+                } else if (sc == SDL_SCANCODE_R) {
+                    planetLatRad_ = 0.24;
+                    planetLonRad_ = 1.75;
+                    planetTargetAltM_ = 12000000.0;
+                    planetTiltRad_ = 0.0;
+                    planetHeadingRad_ = 0.0;
+                    planetMeshDirty_ = true;
+                } else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_5) {
+                    const auto jumpTo = [&](f64 latDeg, f64 lonDeg, f64 altM, f64 tiltDeg, f64 hdgDeg) {
+                        planetLatRad_ = latDeg * (kPi64 / 180.0);
+                        planetLonRad_ = lonDeg * (kPi64 / 180.0);
+                        planetAltitudeM_ = altM;
+                        planetTargetAltM_ = altM;
+                        planetTiltRad_ = tiltDeg * (kPi64 / 180.0);
+                        planetHeadingRad_ = hdgDeg * (kPi64 / 180.0);
+                        planetPatchBuilt_ = false;
+                        planetMeshDirty_ = true;
+                    };
+                    if (sc == SDL_SCANCODE_1) jumpTo(18.5879, 98.4867, 1800.0, 62.0, 15.0);   // Doi Inthanon
+                    if (sc == SDL_SCANCODE_2) jumpTo(35.3606, 138.7274, 18000.0, 66.0, 20.0); // Mt. Fuji (3,776m!)
+                    if (sc == SDL_SCANCODE_3) jumpTo(27.9881, 86.9250, 16000.0, 64.0, 35.0);  // Mt. Everest (8,849m!)
+                    if (sc == SDL_SCANCODE_4) jumpTo(45.9765, 7.6586, 14000.0, 62.0, 10.0);   // Matterhorn / Alps
+                    if (sc == SDL_SCANCODE_5) jumpTo(13.52, 100.55, 65000.0, 48.0, 0.0);      // Bangkok / Gulf of Thailand
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                const bool shiftHeld = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                if (event.button.button == SDL_BUTTON_RIGHT ||
+                    event.button.button == SDL_BUTTON_MIDDLE ||
+                    (event.button.button == SDL_BUTTON_LEFT && shiftHeld)) {
+                    planetTiltDragging_ = true;
+                } else if (event.button.button == SDL_BUTTON_LEFT) {
+                    if (event.button.clicks >= 2) {
+                        planetTargetAltM_ = std::max(25.0, planetTargetAltM_ * 0.35);
+                    }
+                    planetPanDragging_ = true;
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                if (event.button.button == SDL_BUTTON_LEFT) {
+                    planetPanDragging_ = false;
+                    if ((SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_MASK(SDL_BUTTON_RIGHT)) == 0 &&
+                        (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_MASK(SDL_BUTTON_MIDDLE)) == 0) {
+                        planetTiltDragging_ = false;
+                    }
+                } else if (event.button.button == SDL_BUTTON_RIGHT || event.button.button == SDL_BUTTON_MIDDLE) {
+                    planetTiltDragging_ = false;
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
+                const f64 dx = static_cast<f64>(event.motion.xrel);
+                const f64 dy = static_cast<f64>(event.motion.yrel);
+                if (planetTiltDragging_) {
+                    planetHeadingRad_ += dx * 0.0055;
+                    planetTiltRad_ = std::clamp(planetTiltRad_ + dy * 0.0045, 0.0, 1.32);
+                } else if (planetPanDragging_) {
+                    const f64 vh = static_cast<f64>(std::max(viewportHeight_, 1));
+                    const f64 visH = 2.0 * planetAltitudeM_ * std::tan(glm::radians(27.5));
+                    const f64 mPerPx = visH / vh;
+                    const f64 ch = std::cos(planetHeadingRad_);
+                    const f64 sh = std::sin(planetHeadingRad_);
+                    const f64 moveEastM = (-dx * ch + dy * sh) * mPerPx;
+                    const f64 moveNorthM = (dx * sh + dy * ch) * mPerPx;
+                    const f64 R = planetConfig_.planet.radius;
+                    planetLatRad_ = std::clamp(planetLatRad_ + moveNorthM / R, -1.48, 1.48);
+                    const f64 cosLat = std::max(0.08, std::cos(planetLatRad_));
+                    planetLonRad_ += moveEastM / (R * cosLat);
+                    if (planetLonRad_ > kPi64) planetLonRad_ -= 2.0 * kPi64;
+                    else if (planetLonRad_ < -kPi64) planetLonRad_ += 2.0 * kPi64;
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
+                const f64 factor = (event.wheel.y > 0.0f) ? 0.72 : 1.38;
+                planetTargetAltM_ = std::clamp(planetTargetAltM_ * factor, 25.0, 40000000.0);
+            }
+            continue;
+        }
         if (screen_ == AppScreen::AssetBrowser && event.type != SDL_EVENT_QUIT &&
             event.type != SDL_EVENT_WINDOW_RESIZED) {
             const auto exitBrowser=[&]() {
@@ -3584,6 +4438,8 @@ void App::processEvents() {
                             event.button.x, event.button.y, viewportWidth_, viewportHeight_);
                         if (action == MainMenuAction::Play) {
                             beginWorldSession(GameMode::Overworld, !config_.smokeTest);
+                        } else if (action == MainMenuAction::PlanetPreview) {
+                            enterPlanetPreviewFromMenu();
                         } else if (action == MainMenuAction::PrefabEditor) {
                             enterPrefabEditor();
                         } else if (action == MainMenuAction::AnimationEditor) {
@@ -3647,7 +4503,8 @@ void App::processEvents() {
                                     ++craftedTimes;
                                 }
                                 if (craftedTimes > 0) {
-                                    syncStateFromInventory();
+            torchCount_ = inventory_.countOf(InventoryItemId::Torch);
+            mineShaftCount_ = inventory_.countOf(InventoryItemId::MineShaft);
                                     char buf[112]{};
                                     std::snprintf(buf, sizeof(buf), "Crafted %s x%d (Total: %d)",
                                                   rec.name, rec.outputCount * craftedTimes,
@@ -3694,24 +4551,24 @@ void App::processEvents() {
                                 if (sl.item != ResourceId::None && sl.count > 0) {
                                     const ResourceId res = sl.item;
                                     const i32 taken = crate->removeFromSlot(action.slotIndex, sl.count);
-                                    materials_.add(res, taken);
+                                    inventory_.addResource(res, taken);
                                 }
                             }
                         } else if (action.kind == StorageUiActionKind::DepositResource) {
-                            const i32 have = materials_.get(action.resource);
+                            const i32 have = inventory_.getResource(action.resource);
                             if (have > 0) {
                                 if (StorageCrate* crate = colony_.findCrate(storageUi_.activeCrateId())) {
                                     const i32 stored = crate->addItem(action.resource, have);
-                                    static_cast<void>(materials_.consume(action.resource, stored));
+                                    static_cast<void>(inventory_.consumeResource(action.resource, stored));
                                 }
                             }
                         } else if (action.kind == StorageUiActionKind::DepositAll) {
                             if (StorageCrate* crate = colony_.findCrate(storageUi_.activeCrateId())) {
                                 for (const ResourceId res : storageDepositResources()) {
-                                    const i32 have = materials_.get(res);
+                                    const i32 have = inventory_.getResource(res);
                                     if (have > 0) {
                                         const i32 stored = crate->addItem(res, have);
-                                        static_cast<void>(materials_.consume(res, stored));
+                                        static_cast<void>(inventory_.consumeResource(res, stored));
                                     }
                                 }
                             }
@@ -3845,6 +4702,12 @@ void App::processEvents() {
                 if (screen_ != AppScreen::Playing || chat_.isOpen()) {
                     break;
                 }
+                if (planetOrbitMode_) {
+                    const f64 factor = (event.wheel.y > 0.0f) ? 0.78 : 1.28;
+                    planetAltitudeM_ = std::clamp(planetAltitudeM_ * factor, 500.0, 40000000.0);
+                    planetMeshDirty_ = true;
+                    break;
+                }
                 if (mapOpen_ && activeLayer_.type == WorldLayerType::Overworld) {
                     mapBlocksPerPixel_ = std::clamp(
                         (event.wheel.y > 0.0f) ? (mapBlocksPerPixel_ - 1) : (mapBlocksPerPixel_ + 1),
@@ -3967,6 +4830,19 @@ void App::processEvents() {
                     }
                     break;
                 }
+                if (planetOrbitMode_) {
+                    if (sc == SDL_SCANCODE_F10 || sc == SDL_SCANCODE_ESCAPE) {
+                        togglePlanetOrbit();
+                    } else if (sc == SDL_SCANCODE_X) {
+                        planetWireframe_ = !planetWireframe_;
+                    } else if (sc == SDL_SCANCODE_R) {
+                        planetLatRad_ = 0.24;
+                        planetLonRad_ = 1.75;
+                        planetAltitudeM_ = 12000000.0;
+                        planetMeshDirty_ = true;
+                    }
+                    break;
+                }
                 if (chat_.isOpen()) {
                     if (sc == SDL_SCANCODE_ESCAPE) {
                         closeChat();
@@ -4047,13 +4923,17 @@ void App::processEvents() {
                         bKeyHoldSec_ = 0.0f;
                     }
                 } else if (sc == SDL_SCANCODE_X) {
-                    if (!tryRemoveTargetedBlueprint() && !tryRemoveWaterwheel() && !tryRemoveMineShaft() && !tryRemoveTorch()) {
+                    if (!tryCancelClayWorkpiece() && !tryRemoveTargetedBlueprint() && !tryRemoveWaterwheel() && !tryRemoveMineShaft() && !tryRemoveTorch()) {
                         tryDemolishBuildPiece(false);
                     }
                 } else if (sc == SDL_SCANCODE_E) {
-                    if (!tryDepositIntoTargetedBlueprint()) {
+                    if (!tryInteractClayPlate() && !tryInteractKiln() && !tryDepositIntoTargetedBlueprint()) {
                         tryInteractTargetedBlock();
                     }
+                } else if (sc == SDL_SCANCODE_P) {
+                    tryPlaceFormingPlate();
+                } else if (sc == SDL_SCANCODE_K) {
+                    tryPlaceKiln();
                 } else if (sc == SDL_SCANCODE_F) {
                     if (!tryPickupTargetedLog()) {
                         static_cast<void>(tryPickupTargetedDrop());
@@ -4066,6 +4946,41 @@ void App::processEvents() {
                     openChat("");
                 } else if (sc == SDL_SCANCODE_SLASH) {
                     openChat("/");
+                } else if (sc == SDL_SCANCODE_COMMA && mapOpen_) {
+                    oreHeatmapMode_ = (oreHeatmapMode_ + 7) % 8;
+                    mapDirty_ = true;
+                    static constexpr const char* kModesPrev[8] = {
+                        "Ore Heatmap: OFF",
+                        "Ore Heatmap: ALL [Coal:Purple | Cu:Orange | Sn:Cyan | Fe:Red | Ag:White | Au:Yellow]",
+                        "Ore Heatmap: Coal (Purple)",
+                        "Ore Heatmap: Copper (Orange)",
+                        "Ore Heatmap: Tin (Cyan)",
+                        "Ore Heatmap: Iron (Red)",
+                        "Ore Heatmap: Silver (White)",
+                        "Ore Heatmap: Gold (Yellow)",
+                    };
+                    chat_.addMessage(kModesPrev[oreHeatmapMode_], glm::vec3{0.96f, 0.88f, 0.42f}, elapsedSec_);
+                } else if (sc == SDL_SCANCODE_PERIOD && mapOpen_) {
+                    oreHeatmapMode_ = (oreHeatmapMode_ + 1) % 8;
+                    mapDirty_ = true;
+                    static constexpr const char* kModesNext[8] = {
+                        "Ore Heatmap: OFF",
+                        "Ore Heatmap: ALL [Coal:Purple | Cu:Orange | Sn:Cyan | Fe:Red | Ag:White | Au:Yellow]",
+                        "Ore Heatmap: Coal (Purple)",
+                        "Ore Heatmap: Copper (Orange)",
+                        "Ore Heatmap: Tin (Cyan)",
+                        "Ore Heatmap: Iron (Red)",
+                        "Ore Heatmap: Silver (White)",
+                        "Ore Heatmap: Gold (Yellow)",
+                    };
+                    chat_.addMessage(kModesNext[oreHeatmapMode_], glm::vec3{0.96f, 0.88f, 0.42f}, elapsedSec_);
+                } else if (mapOpen_ && (sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT || sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN)) {
+                    const f32 panStep = static_cast<f32>(std::max(mapBlocksPerPixel_, 1)) * 18.0f;
+                    if (sc == SDL_SCANCODE_LEFT)  mapPanX_ -= panStep;
+                    if (sc == SDL_SCANCODE_RIGHT) mapPanX_ += panStep;
+                    if (sc == SDL_SCANCODE_UP)    mapPanZ_ += panStep;
+                    if (sc == SDL_SCANCODE_DOWN)  mapPanZ_ -= panStep;
+                    mapDirty_ = true;
                 } else if (sc == SDL_SCANCODE_COMMA) {
                     if (world_->isHeightmapMode()) {
                         isoMapOpen_ = !isoMapOpen_;
@@ -4087,9 +5002,45 @@ void App::processEvents() {
                     }
                     mapOpen_ = !mapOpen_;
                     if (mapOpen_) {
+                        mapPanX_ = 0.0f;
+                        mapPanZ_ = 0.0f;
                         mapDirty_ = true;
+                        chat_.addMessage("Map: [<]/[>] Ore Heatmap | Arrows Pan | Wheel Zoom", glm::vec3{0.85f, 0.90f, 0.96f}, elapsedSec_);
                     }
+                } else if (sc == SDL_SCANCODE_O) {
+                    oreHeatmapMode_ = (oreHeatmapMode_ + 1) % 8;
+                    if (oreHeatmapMode_ > 0 && !mapOpen_) {
+                        mapOpen_ = true;
+                    }
+                    mapDirty_ = true;
+                    static constexpr const char* kModes[8] = {
+                        "Ore Heatmap: OFF",
+                        "Ore Heatmap: ALL [Coal:Purple | Cu:Orange | Sn:Cyan | Fe:Red | Ag:White | Au:Yellow]",
+                        "Ore Heatmap: Coal (Purple)",
+                        "Ore Heatmap: Copper (Orange)",
+                        "Ore Heatmap: Tin (Cyan)",
+                        "Ore Heatmap: Iron (Red)",
+                        "Ore Heatmap: Silver (White)",
+                        "Ore Heatmap: Gold (Yellow)",
+                    };
+                    chat_.addMessage(kModes[oreHeatmapMode_], glm::vec3{0.96f, 0.88f, 0.42f}, elapsedSec_);
                 } else if (sc == SDL_SCANCODE_T) {
+                    const auto& trClay = registry_.get<Transform>(playerEntity_);
+                    bool aimedClay = false;
+                    for (const auto [e, plate] : registry_.view<const ClayPlateEntity>().each()) {
+                        (void)e;
+                        if (plate.work.has_value() &&
+                            raycastClayPlate(trClay.position, trClay.forward(), 4.5f, plate.basePos).has_value()) {
+                            clayBrushSizeIndex_ = (clayBrushSizeIndex_ + 1) % 3;
+                            static constexpr const char* kBrushLabels[3] = {"1x1", "2x2", "3x3"};
+                            char buf[64]{};
+                            std::snprintf(buf, sizeof(buf), "Clay Brush: %s", kBrushLabels[clayBrushSizeIndex_]);
+                            chat_.addMessage(buf, glm::vec3{0.92f, 0.78f, 0.64f}, elapsedSec_);
+                            aimedClay = true;
+                            break;
+                        }
+                    }
+                    if (!aimedClay) {
                     const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
                     const ToolType activeTool = toolForHotbarSlot(ctrl.hotbarIndex);
                     if (world_->isHeightmapMode() && activeTool == ToolType::Chisel) {
@@ -4105,10 +5056,19 @@ void App::processEvents() {
                                       static_cast<double>(kPickaxeRadii[static_cast<std::size_t>(pickaxeRadiusIndex_)]));
                         chat_.addMessage(buf, glm::vec3{0.78f, 0.88f, 1.0f}, elapsedSec_);
                     } else if (world_->isHeightmapMode() && activeTool == ToolType::Shovel) {
-                        shovelFlattenMode_ = !shovelFlattenMode_;
-                        chat_.addMessage(
-                            shovelFlattenMode_ ? "Shovel Mode: FLATTEN" : "Shovel Mode: DIG / RAISE",
-                            glm::vec3{0.88f, 0.84f, 0.65f}, elapsedSec_);
+                        if (!shovelFlattenMode_ && !shovelTillMode_) {
+                            shovelFlattenMode_ = true;
+                            shovelTillMode_ = false;
+                            chat_.addMessage("Shovel Mode: FLATTEN", glm::vec3{0.88f, 0.84f, 0.65f}, elapsedSec_);
+                        } else if (shovelFlattenMode_) {
+                            shovelFlattenMode_ = false;
+                            shovelTillMode_ = true;
+                            chat_.addMessage("Shovel Mode: TILL (Grid 1x1m) | LMB Till | RMB Plant/Harvest", glm::vec3{0.64f, 0.88f, 0.52f}, elapsedSec_);
+                        } else {
+                            shovelFlattenMode_ = false;
+                            shovelTillMode_ = false;
+                            chat_.addMessage("Shovel Mode: DIG / RAISE", glm::vec3{0.88f, 0.84f, 0.65f}, elapsedSec_);
+                        }
                     } else {
                         timePreset_ = (timePreset_ + 1) % 3;
                         if (timePreset_ == 1) {
@@ -4118,6 +5078,7 @@ void App::processEvents() {
                         } else {
                             dayNight_.setHour(8.5f);
                         }
+                    }
                     }
                 } else if (sc == SDL_SCANCODE_F1) {
                     wireframe_ = !wireframe_;
@@ -4151,6 +5112,8 @@ void App::processEvents() {
                         moistureDebug_ ? "Soil Moisture Debug: ON [F9]" : "Soil Moisture Debug: OFF [F9]",
                         glm::vec3{0.62f, 0.94f, 0.88f},
                         elapsedSec_);
+                } else if (sc == SDL_SCANCODE_F10) {
+                    togglePlanetOrbit();
                 } else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) {
                     auto& ctrl = registry_.get<PlayerController>(playerEntity_);
                     ctrl.hotbarIndex = static_cast<u32>(sc - SDL_SCANCODE_1);
@@ -4442,14 +5405,32 @@ void App::update(f32 dt) {
                     }
                 }
             } else {
-                stepPlayerPhysics(
-                    ctrl.body,
-                    moveInput,
-                    dt,
-                    [this](i32 wx, i32 wy, i32 wz) noexcept {
-                        return world_->getBlock(wx, wy, wz);
-                    },
-                    ctrl.physics);
+                if (world_->config().useSurfaceNets &&
+                    world_->config().layer.type == WorldLayerType::Overworld) {
+                    // Full 3D SDF collision against the exact Surface Nets corner-averaged density field
+                    // + true BlockId::Water check (prevents false SWIM in dry basins below sea level!).
+                    stepPlayerPhysicsSurfaceNets(
+                        ctrl.body,
+                        moveInput,
+                        dt,
+                        [this](f32 wx, f32 wy, f32 wz) noexcept {
+                            return world_->sampleSolidity(wx, wy, wz);
+                        },
+                        ctrl.physics,
+                        world_->waterLevelY(),
+                        [this](f32 wx, f32 wy, f32 wz) noexcept {
+                            return world_->isWaterAt(wx, wy, wz);
+                        });
+                } else {
+                    stepPlayerPhysics(
+                        ctrl.body,
+                        moveInput,
+                        dt,
+                        [this](i32 wx, i32 wy, i32 wz) noexcept {
+                            return world_->getBlock(wx, wy, wz);
+                        },
+                        ctrl.physics);
+                }
             }
         } else {
             ctrl.body.velocity = glm::vec3{0.0f};
@@ -4521,6 +5502,9 @@ void App::update(f32 dt) {
         }
     }
     updateMobs(dt);
+    updateAnimals(dt);
+    updateClayAndKilns(dt);
+    updateFarmland(dt);
     updateColony(dt);
     handleBlockEditing(dt);
 
@@ -5244,13 +6228,13 @@ bool App::tryPickupTargetedDrop() {
         lastPlankSpecies_ = drop.species;
         lastPlankSeed_ = drop.treeSeed;
     }
-    materials_.add(targetRes, amt);
+    inventory_.addResource(targetRes, amt);
     registry_.destroy(targetedDrop_);
     targetedDrop_ = entt::null;
 
     char buf[96]{};
     std::snprintf(buf, sizeof(buf), "+%d %s (Total: %d)",
-                  amt, resourceName(targetRes), materials_.get(targetRes));
+                  amt, resourceName(targetRes), inventory_.getResource(targetRes));
     chat_.addMessage(buf, glm::vec3{0.82f, 0.95f, 0.55f}, elapsedSec_);
     return true;
 }
@@ -5363,16 +6347,32 @@ void App::handleBlockEditing(f32 dt) {
                             }
                         }
                         if (!blockedByStructure) {
-                            const auto res = world_->applyCarveBrush(carveCenter, radius, registry_, *renderer_);
-                            if (res.removedVoxels > 0U) {
+                            // Option A: Overworld uses pure seamless 2.5D Heightmap digging (no 3D carve seams!).
+                            const f32 digRadius = std::max(1.25f, radius * 1.45f);
+                            const bool dug = world_->applyTerraformBrush(
+                                terrainHit_->point.x,
+                                terrainHit_->point.z,
+                                digRadius,
+                                TerraformMode::Lower,
+                                0.72f,
+                                ctrl.body.position.y,
+                                registry_,
+                                *renderer_,
+                                kMaxDigDepth);
+                            if (dug) {
                                 mapDirty_ = true;
-                                const i32 amount = std::max(1, static_cast<i32>(res.removedVoxels / 16U));
-                                materials_.add(res.dominantMaterial, amount);
-                                if (res.dominantMaterial != ResourceId::Dirt &&
-                                    res.dominantMaterial != ResourceId::Stone) {
+                                const SurfaceSample surf = world_->sampleTerrainSurface(terrainHit_->point.x, terrainHit_->point.z);
+                                const OreSample ore = world_->sampleOreVein(
+                                    terrainHit_->point.x,
+                                    terrainHit_->point.y - 1.5f,
+                                    terrainHit_->point.z,
+                                    static_cast<f32>(surf.baseHeight),
+                                    surf.biome);
+                                const ResourceId reward = (ore.ore != ResourceId::None) ? ore.ore : ResourceId::Stone;
+                                inventory_.addResource(reward, 1);
+                                if (reward != ResourceId::Stone) {
                                     char oreBuf[64]{};
-                                    std::snprintf(oreBuf, sizeof(oreBuf), "Mined %s vein! (+%d)",
-                                                  resourceName(res.dominantMaterial), amount);
+                                    std::snprintf(oreBuf, sizeof(oreBuf), "Mined %s vein! (+1)", resourceName(reward));
                                     chat_.addMessage(oreBuf, glm::vec3{0.96f, 0.84f, 0.44f}, elapsedSec_);
                                 }
                                 std::vector<glm::vec3> chipPos;
@@ -5393,6 +6393,11 @@ void App::handleBlockEditing(f32 dt) {
             } else if (activeTool == ToolType::Shovel) {
                 if (impactNow) {
                     if (!tryChopTargetedTree() && terrainHit_.has_value()) {
+                        if (shovelTillMode_) {
+                            if (tryTillPlotAt(terrainHit_->point)) {
+                                breakCooldown_ = 0.14f;
+                            }
+                        } else {
                         const TerraformMode mode = shovelFlattenMode_
                             ? TerraformMode::Flatten
                             : TerraformMode::Lower;
@@ -5409,12 +6414,29 @@ void App::handleBlockEditing(f32 dt) {
                                 kSoilDigDepth)) {
                             mapDirty_ = true;
                             if (mode == TerraformMode::Lower) {
-                                materials_.add(ResourceId::Dirt, 1);
+                                if (terrainHit_->point.y <= world_->waterLevelY() + 3.2f) {
+                                    inventory_.addResource(ResourceId::Clay, 1);
+                                    if (!noticedClayOnce_) {
+                                        noticedClayOnce_ = true;
+                                        chat_.addMessage(
+                                            "Found Clay! Press [P] for Forming Plate, [K] for Kiln",
+                                            glm::vec3{0.92f, 0.78f, 0.62f},
+                                            elapsedSec_);
+                                    }
+                                } else {
+                                    inventory_.addResource(ResourceId::Dirt, 1);
+                                }
                             }
                         }
                     }
                 }
+                }
                 if (rightMouseHeld_ && placeCooldown_ <= 0.0f && terrainHit_.has_value()) {
+                    if (shovelTillMode_) {
+                        if (tryInteractFarmland(terrainHit_->point)) {
+                            placeCooldown_ = 0.22f;
+                        }
+                    } else
                     if (world_->applyTerraformBrush(
                             terrainHit_->point.x,
                             terrainHit_->point.z,
@@ -5435,13 +6457,30 @@ void App::handleBlockEditing(f32 dt) {
     buildPreview_.reset();
 
     terrainHit_.reset();
-    targetedHit_ = raycastVoxels(
-        transform.position,
-        transform.forward(),
-        ctrl.reachDistance,
-        [this](i32 wx, i32 wy, i32 wz) noexcept {
-            return world_->getBlock(wx, wy, wz);
-        });
+    if (world_->config().useSurfaceNets &&
+        world_->config().layer.type == WorldLayerType::Overworld) {
+        targetedHit_ = raycastSolidityField(
+            transform.position,
+            transform.forward(),
+            ctrl.reachDistance,
+            [this](f32 wx, f32 wy, f32 wz) noexcept {
+                return world_->sampleSolidity(wx, wy, wz);
+            },
+            [this](i32 wx, i32 wy, i32 wz) noexcept {
+                return world_->getBlock(wx, wy, wz);
+            },
+            [this](i32 wx, i32 wy, i32 wz) noexcept {
+                return world_->hasPartialVoronoi(wx, wy, wz);
+            });
+    } else {
+        targetedHit_ = raycastVoxels(
+            transform.position,
+            transform.forward(),
+            ctrl.reachDistance,
+            [this](i32 wx, i32 wy, i32 wz) noexcept {
+                return world_->getBlock(wx, wy, wz);
+            });
+    }
 
     breakCooldown_ = std::max(0.0f, breakCooldown_ - dt);
     placeCooldown_ = std::max(0.0f, placeCooldown_ - dt);
@@ -5505,7 +6544,7 @@ void App::updateWindowTitle(
             weather_.isRaining() ? "/" : "",
             weather_.isRaining() ? weather_.modeName() : "",
             clockBuf,
-            materials_.get(ResourceId::Wood),
+            inventory_.getResource(ResourceId::Wood),
             static_cast<f64>(pos.x),
             static_cast<f64>(pos.y),
             static_cast<f64>(pos.z),
@@ -5575,7 +6614,7 @@ i32 App::runAnimPreview() {
         dl.fogStart = 120.0f;
         dl.fogEnd = 240.0f;
         const HotbarHudState hud{
-            materials_, true, false, false, chiselSizeIndex_, mineShaftCount_, torchCount_,
+            inventory_.toMaterialsSnapshot(), true, false, false, chiselSizeIndex_, mineShaftCount_, torchCount_,
             activeBuildType_, activeBuildMaterial_, &inventory_, cursorHeldItem_,
         };
         (void)renderer_->renderFrame(
@@ -5722,7 +6761,7 @@ i32 App::runCarvePreview() {
         dl.fogStart = 140.0f;
         dl.fogEnd = 280.0f;
         const HotbarHudState hud{
-            materials_, true, false, false, chiselSizeIndex_, mineShaftCount_, torchCount_,
+            inventory_.toMaterialsSnapshot(), true, false, false, chiselSizeIndex_, mineShaftCount_, torchCount_,
             activeBuildType_, activeBuildMaterial_, &inventory_, cursorHeldItem_,
         };
         (void)renderer_->renderFrame(
@@ -6106,6 +7145,12 @@ int App::run() {
             SDL_GL_SwapWindow(window_.get());
             continue;
         }
+        if (screen_ == AppScreen::PlanetPreview) {
+            updatePlanetOrbit(dt);
+            renderPlanetOrbitFrame();
+            SDL_GL_SwapWindow(window_.get());
+            continue;
+        }
 
         if (screen_ == AppScreen::Loading) {
             if (!world_) {
@@ -6188,8 +7233,11 @@ int App::run() {
                                colonyUi_.isOpen() || storageUi_.isOpen() || buildWheelUi_.isOpen() ||
                                springSettingsUi_.isOpen() || waterwheelUi_.isOpen();
 
+        const bool useSmoothSurface =
+            world_->config().useSurfaceNets &&
+            world_->config().layer.type == WorldLayerType::Overworld;
         std::optional<glm::ivec3> selectedBlock;
-        if (targetedHit_.has_value() && !anyUiOpen) {
+        if (targetedHit_.has_value() && !anyUiOpen && !useSmoothSurface) {
             selectedBlock = glm::ivec3{targetedHit_->x, targetedHit_->y, targetedHit_->z};
         }
 
@@ -6243,6 +7291,23 @@ int App::run() {
         std::optional<BrushRingOverlay> brushRing;
         std::optional<BuildGhostOverlay> buildGhost;
         std::optional<WaterwheelState> waterwheelGhost;
+        if (useSmoothSurface && targetedHit_.has_value() && !anyUiOpen && !buildMode_) {
+            const glm::vec3 hitPos = camTransform.position + camTransform.forward() * targetedHit_->distance;
+            constexpr f32 kEps = 0.16f;
+            glm::vec3 hitN{
+                world_->sampleSolidity(hitPos.x - kEps, hitPos.y, hitPos.z) - world_->sampleSolidity(hitPos.x + kEps, hitPos.y, hitPos.z),
+                world_->sampleSolidity(hitPos.x, hitPos.y - kEps, hitPos.z) - world_->sampleSolidity(hitPos.x, hitPos.y + kEps, hitPos.z),
+                world_->sampleSolidity(hitPos.x, hitPos.y, hitPos.z - kEps) - world_->sampleSolidity(hitPos.x, hitPos.y, hitPos.z + kEps),
+            };
+            const f32 nLen = glm::length(hitN);
+            hitN = (nLen > 1e-4f) ? (hitN / nLen) : glm::vec3{0.0f, 1.0f, 0.0f};
+            brushRing = BrushRingOverlay{
+                hitPos + hitN * 0.04f,
+                0.42f,
+                glm::vec3{1.0f, 1.0f, 1.0f},
+                hitN,
+            };
+        }
         if (world_->isHeightmapMode() && !anyUiOpen) {
             const auto& ctrl = registry_.get<PlayerController>(playerEntity_);
             const ToolType activeTool = toolForHotbarSlot(ctrl.hotbarIndex);
@@ -6253,9 +7318,9 @@ int App::run() {
                 if (logFrame && (ctrl.carriedLogCount > 0 || activeBuildMaterial_ == BuildMaterial::Wood)) {
                     canAffordPiece = (ctrl.carriedLogCount > 0);
                 } else if (activeBuildMaterial_ == BuildMaterial::Wood) {
-                    canAffordPiece = materials_.has(ResourceId::WoodPlank, buildPieceWoodCost(previewType));
+                    canAffordPiece = inventory_.hasResource(ResourceId::WoodPlank, buildPieceWoodCost(previewType));
                 } else {
-                    canAffordPiece = materials_.has(buildMaterialToResource(activeBuildMaterial_), buildPieceWoodCost(previewType));
+                    canAffordPiece = inventory_.hasResource(buildMaterialToResource(activeBuildMaterial_), buildPieceWoodCost(previewType));
                 }
                 BuildPieceData ghostPiece = buildPreview_->piece;
                 ghostPiece.material = (logFrame && ctrl.carriedLogCount > 0) ? BuildMaterial::Wood : activeBuildMaterial_;
@@ -6287,10 +7352,9 @@ int App::run() {
         }
 
         if (craftUi_.isOpen() && cursorHeldItem_.empty()) {
-            syncInventoryFromState();
         }
         const HotbarHudState hotbarHud{
-            materials_,
+            inventory_.toMaterialsSnapshot(),
             world_->isHeightmapMode() || world_->isDualHeightmapMode(),
             buildMode_,
             shovelFlattenMode_,
@@ -6312,7 +7376,12 @@ int App::run() {
         }
 
         const bool showMapNow = mapOpen_ || (config_.smokeTest && smokeRenderedFrames == 5);
-        const RenderStats renderStats = renderer_->renderFrame(
+        RenderStats renderStats{};
+        if (planetOrbitMode_) {
+            updatePlanetOrbit(dt);
+            renderPlanetOrbitFrame();
+        } else {
+        renderStats = renderer_->renderFrame(
             registry_,
             playerEntity_,
             viewportWidth_,
@@ -6362,6 +7431,7 @@ int App::run() {
                 &isoMapDrawList_,
             };
             renderer_->renderIsoMapPreview(isoView, viewportWidth_, viewportHeight_);
+        }
         }
         SDL_GL_SwapWindow(window_.get());
 
@@ -6417,6 +7487,439 @@ int App::run() {
     }
 
     return 0;
+}
+
+void App::ensurePlanetDemLoaded() {
+    planetConfig_.seed = config_.world.seed;
+    planetConfig_.minDepth = 2;             // Smooth round globe silhouette everywhere (6*16 = 96 base patches)
+    planetConfig_.maxDepth = 17;
+    planetConfig_.maxLeaves = 520U;         // Fast & smooth quadtree budget
+    planetConfig_.patchRes = 8;             // 2.25x fewer verts; GPU per-pixel DEM stays razor-sharp 460m/px!
+    planetConfig_.splitFactor = 1.05;
+    planetConfig_.clampOceanToSeaLevel = true; // Watertight single-surface mesh (zero water z-fighting!)
+    planetConfig_.computeVertexNormals = false; // GPU planet.frag computes 24x sharper per-pixel normals!
+    if (!planetDem_.hasDemData()) {
+        const std::filesystem::path demPath = resolveDemFile();
+        if (!demPath.empty() &&
+            planetDem_.loadRaw16(demPath, 3600, 1800, -11000.0, 8850.0, false)) {
+            std::printf("Loaded 16-bit Real-Earth DEM: %s (3600x1800)\n", demPath.string().c_str());
+            if (renderer_) {
+                renderer_->uploadPlanetDemTexture(planetDem_);
+            }
+        } else {
+            std::printf("Real-Earth DEM not found; using 3D spherical procedural fallback\n");
+        }
+    }
+    if (!planetHiDemStore_) {
+        const std::filesystem::path tileDir = resolveEtopo15sDir();
+        if (!tileDir.empty()) {
+            planetHiDemStore_ = std::make_shared<Etopo15sTileStore>(4U);
+            planetHiDemStore_->setDirectory(tileDir);
+            planetDem_.setTileStore(planetHiDemStore_);
+            std::printf(
+                "Attached ETOPO 2022 15s tile store: %s (%zu tiles ready)\n",
+                tileDir.string().c_str(),
+                planetHiDemStore_->availableTileCount());
+        }
+    } else {
+        planetHiDemStore_->refreshIndex();
+    }
+}
+
+void App::rebuildPlanetSurfacePatch(f64 latRad, f64 lonRad) {
+    PlanetSurfacePatchConfig spCfg{};
+    spCfg.seed = config_.world.seed;
+    spCfg.halfChunksXZ = 4;   // 8x8 columns = 128m x 128m real 1m Surface Nets voxel core
+    spCfg.verticalChunks = 6; // 96m vertical span so steep peaks/ridges never clip flat!
+    spCfg.skirtRadiusMeters = 1800.0;
+    spCfg.skirtGridSteps = 32;
+    spCfg.planetRadius = planetConfig_.planet.radius;
+    planetSurfacePatch_ = buildPlanetSurfacePatch(
+        latRad, lonRad, planetDem_, spCfg, planetActiveHiTile_.get());
+    planetPatchMeshGpu_ = renderer_->uploadTerrainMesh(planetSurfacePatch_.voxelMesh);
+    planetSkirtMeshGpu_ = renderer_->uploadTerrainMesh(planetSurfacePatch_.skirtMesh);
+    planetPatchBuilt_ = true;
+}
+
+void App::enterPlanetGroundedMode() {
+    rebuildPlanetSurfacePatch(planetLatRad_, planetLonRad_);
+    planetGroundedMode_ = true;
+    planetGroundJumpQueued_ = false;
+    planetPlayerBody_ = PlayerBody{};
+    const f32 surfY = planetSurfacePatch_.findSurfaceLocalY(0.5f, 0.5f);
+    planetPlayerBody_.position = glm::vec3{0.5f, std::max(surfY + 0.05f, planetSurfacePatch_.seaLevelLocalY + 0.2f), 0.5f};
+    planetPlayerBody_.onGround = true;
+    planetGroundYawRad_ = static_cast<f32>(planetHeadingRad_);
+    planetGroundPitchRad_ = -0.10f;
+    planetPanDragging_ = false;
+    planetTiltDragging_ = false;
+    setMouseCaptured(true);
+}
+
+void App::exitPlanetGroundedMode() {
+    if (!planetGroundedMode_) {
+        return;
+    }
+    const glm::dvec3 wp = planetSurfacePatch_.frame.localToPlanetWorld(glm::dvec3(planetPlayerBody_.position));
+    const glm::dvec2 ll = dirToLatLon(planetUp(wp));
+    planetLatRad_ = ll.x;
+    planetLonRad_ = ll.y;
+    planetGroundedMode_ = false;
+    planetAltitudeM_ = 140.0;
+    planetTargetAltM_ = 140.0;
+    planetTiltRad_ = 0.85;
+    planetHeadingRad_ = static_cast<f64>(planetGroundYawRad_);
+    planetMeshDirty_ = true;
+    setMouseCaptured(false);
+}
+
+void App::enterPlanetPreviewFromMenu() {
+    ensurePlanetDemLoaded();
+    mainMenuUi_.setOpen(false);
+    screen_ = AppScreen::PlanetPreview;
+    planetOrbitMode_ = true;
+    planetGroundedMode_ = false;
+    planetPatchBuilt_ = false;
+    planetPanDragging_ = false;
+    planetTiltDragging_ = false;
+    planetLatRad_ = 0.24;
+    planetLonRad_ = 1.75;
+    planetAltitudeM_ = 12000000.0;
+    planetTargetAltM_ = 12000000.0;
+    planetTiltRad_ = 0.0;
+    planetHeadingRad_ = 0.0;
+    planetMeshDirty_ = true;
+}
+
+void App::togglePlanetOrbit() {
+    planetOrbitMode_ = !planetOrbitMode_;
+    planetPanDragging_ = false;
+    planetTiltDragging_ = false;
+    if (planetOrbitMode_) {
+        planetRestoreMouse_ = mouseCaptured_;
+        if (mouseCaptured_) {
+            setMouseCaptured(false);
+        }
+        ensurePlanetDemLoaded();
+        planetTargetAltM_ = planetAltitudeM_;
+        planetMeshDirty_ = true;
+        chat_.addMessage(
+            planetDem_.hasDemData()
+                ? "Earth Preview [F10]: Real-Earth ETOPO2v2c DEM (R=6,371 km)"
+                : "Earth Preview [F10]: R=6,371 km (procedural fallback)",
+            glm::vec3{0.68f, 0.88f, 1.0f},
+            elapsedSec_);
+    } else if (planetRestoreMouse_) {
+        setMouseCaptured(true);
+    }
+}
+
+void App::updatePlanetOrbit(f32 dt) {
+    const f64 dtf = static_cast<f64>(std::clamp(dt, 0.0f, 0.1f));
+    const bool* keys = SDL_GetKeyboardState(nullptr);
+    const f64 R = planetConfig_.planet.radius;
+
+    if (planetGroundedMode_) {
+        const f32 sy = std::sin(planetGroundYawRad_);
+        const f32 cy = std::cos(planetGroundYawRad_);
+        const glm::vec3 fwdXZ{sy, 0.0f, -cy};
+        const glm::vec3 rightXZ{cy, 0.0f, sy};
+        MoveInput input{};
+        if (keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP]) input.wishHorizontal += fwdXZ;
+        if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN]) input.wishHorizontal -= fwdXZ;
+        if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) input.wishHorizontal += rightXZ;
+        if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT]) input.wishHorizontal -= rightXZ;
+        input.sprint = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
+        input.jumpPressed = planetGroundJumpQueued_;
+        planetGroundJumpQueued_ = false;
+
+        stepPlayerPhysicsSurfaceNets(
+            planetPlayerBody_,
+            input,
+            std::clamp(dt, 0.0f, 0.05f),
+            [this](f32 x, f32 y, f32 z) { return planetSurfacePatch_.sampleSolidityLocal(x, y, z); },
+            PhysicsParams{},
+            planetSurfacePatch_.seaLevelLocalY);
+
+        // Keep player GPS synced in f64 planet coords
+        const glm::dvec3 feetWorld = planetSurfacePatch_.frame.localToPlanetWorld(glm::dvec3(planetPlayerBody_.position));
+        const glm::dvec2 ll = dirToLatLon(planetUp(feetWorld));
+        planetLatRad_ = ll.x;
+        planetLonRad_ = ll.y;
+        planetGroundElevM_ = planetSurfacePatch_.frame.baseElevMeters + static_cast<f64>(planetPlayerBody_.position.y);
+        planetAltitudeM_ = static_cast<f64>(planetPlayerBody_.eyeHeight);
+        planetTargetAltM_ = planetAltitudeM_;
+
+        // Seamlessly recenter the Surface Nets voxel bubble if walking close to its edge
+        const f32 edgeThresh = planetSurfacePatch_.coreHalfExtentM - 22.0f;
+        if (std::abs(planetPlayerBody_.position.x) > edgeThresh ||
+            std::abs(planetPlayerBody_.position.z) > edgeThresh) {
+            const f64 prevAbsY = planetSurfacePatch_.frame.baseElevMeters + static_cast<f64>(planetPlayerBody_.position.y);
+            rebuildPlanetSurfacePatch(planetLatRad_, planetLonRad_);
+            const f32 relY = static_cast<f32>(prevAbsY - planetSurfacePatch_.frame.baseElevMeters);
+            const f32 surfY = planetSurfacePatch_.findSurfaceLocalY(0.5f, 0.5f);
+            planetPlayerBody_.position = glm::vec3{0.5f, std::max(relY, surfY + 0.05f), 0.5f};
+        }
+
+        const glm::dvec3 eyeWorld = planetSurfacePatch_.frame.localToPlanetWorld(glm::dvec3(planetPlayerBody_.eyePosition()));
+        planetFloatingOrigin_ = eyeWorld;
+        if (planetMeshDirty_ || glm::length(eyeWorld - planetLastCamWorld_) > 400.0) {
+            const TerrainMeshData mesh = planetBuilder_.buildMesh(
+                eyeWorld, planetFloatingOrigin_, planetDem_, planetConfig_, &planetStats_, planetActiveHiTile_.get());
+            planetMeshGpu_ = renderer_->uploadTerrainMesh(mesh);
+            planetLastCamWorld_ = eyeWorld;
+            planetLastAltM_ = planetAltitudeM_;
+            planetMeshDirty_ = false;
+        }
+        return;
+    }
+
+    // Smooth exponential wheel zoom toward terrain
+    const f64 zoomLerp = 1.0 - std::exp(-10.0 * dtf);
+    planetAltitudeM_ += (planetTargetAltM_ - planetAltitudeM_) * zoomLerp;
+
+    // Scale pan speed smoothly with altitude so zooming close to mountains feels natural
+    const f64 panMeters = std::max(28.0, planetAltitudeM_ * 0.85) * dtf;
+    f64 forwardM = 0.0;
+    f64 rightM = 0.0;
+    if (keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP]) forwardM += panMeters;
+    if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN]) forwardM -= panMeters;
+    if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) rightM += panMeters;
+    if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT]) rightM -= panMeters;
+    if (forwardM != 0.0 || rightM != 0.0) {
+        const f64 ch = std::cos(planetHeadingRad_);
+        const f64 sh = std::sin(planetHeadingRad_);
+        const f64 moveNorthM = forwardM * ch - rightM * sh;
+        const f64 moveEastM = forwardM * sh + rightM * ch;
+        planetLatRad_ = std::clamp(planetLatRad_ + moveNorthM / R, -1.48, 1.48);
+        const f64 cosLat = std::max(0.08, std::cos(planetLatRad_));
+        planetLonRad_ += moveEastM / (R * cosLat);
+    }
+    if (keys[SDL_SCANCODE_Q]) {
+        planetTargetAltM_ = std::clamp(planetTargetAltM_ * (1.0 - 1.6 * dtf), 25.0, 40000000.0);
+    }
+    if (keys[SDL_SCANCODE_E]) {
+        planetTargetAltM_ = std::clamp(planetTargetAltM_ * (1.0 + 1.6 * dtf), 25.0, 40000000.0);
+    }
+    if (keys[SDL_SCANCODE_Z]) {
+        planetTiltRad_ = std::clamp(planetTiltRad_ - 1.0 * dtf, 0.0, 1.32);
+    }
+    if (keys[SDL_SCANCODE_C]) {
+        planetTiltRad_ = std::clamp(planetTiltRad_ + 1.0 * dtf, 0.0, 1.32);
+    }
+
+    planetLatRad_ = std::clamp(planetLatRad_, -1.48, 1.48);
+    if (planetLonRad_ > kPi64) {
+        planetLonRad_ -= 2.0 * kPi64;
+    } else if (planetLonRad_ < -kPi64) {
+        planetLonRad_ += 2.0 * kPi64;
+    }
+
+    // Compute ground focus point and tilted/rotated Google Earth camera pose
+    const glm::dvec3 targetDir = latLonToDir(planetLatRad_, planetLonRad_);
+    // Only query/lock tile store when crossing a 15-degree tile boundary (zero mutex/disk I/O while zooming!)
+    if (planetHiDemStore_) {
+        const f64 latDeg = planetLatRad_ * (180.0 / kPi64);
+        f64 lonDeg = planetLonRad_ * (180.0 / kPi64);
+        while (lonDeg >= 180.0) lonDeg -= 360.0;
+        while (lonDeg < -180.0) lonDeg += 360.0;
+
+        bool insideCached = false;
+        if (planetActiveHiTile_) {
+            insideCached =
+                latDeg <= static_cast<f64>(planetActiveHiTile_->latMaxDeg) &&
+                latDeg >= static_cast<f64>(planetActiveHiTile_->latMaxDeg - 15) &&
+                lonDeg >= static_cast<f64>(planetActiveHiTile_->lonMinDeg) &&
+                lonDeg <= static_cast<f64>(planetActiveHiTile_->lonMinDeg + 15);
+        }
+
+        if (!insideCached) {
+            if (planetHiDemStore_->availableTileCount() < 288U) {
+                planetHiTileScanTimer_ += dtf;
+                if (planetHiTileScanTimer_ > 5.0) {
+                    planetHiDemStore_->refreshIndex();
+                    planetHiTileScanTimer_ = 0.0;
+                }
+            }
+            planetActiveHiTile_ = planetHiDemStore_->getTileForLatLon(planetLatRad_, planetLonRad_);
+            if (planetActiveHiTile_) {
+                if (planetActiveHiTile_->key != planetActiveHiTileKey_) {
+                    renderer_->uploadPlanetHiDemTile(*planetActiveHiTile_);
+                    planetActiveHiTileKey_ = planetActiveHiTile_->key;
+                    planetPatchBuilt_ = false;
+                    planetMeshDirty_ = true;
+                }
+            } else if (!planetActiveHiTileKey_.empty()) {
+                renderer_->clearPlanetHiDemTile();
+                planetActiveHiTileKey_.clear();
+            }
+        }
+    }
+    planetGroundElevM_ = planetDem_.sampleSphereFast(
+        targetDir, planetConfig_.seed, planetActiveHiTile_.get()).elevationMeters;
+    const f64 surfaceElev = std::max(0.0, planetGroundElevM_);
+    const glm::dvec3 targetWorld = targetDir * (R + surfaceElev);
+
+    // Stream/rebuild real 3D Surface Nets voxel terrain when zoomed below 2.6 km!
+    if (planetAltitudeM_ < 2600.0) {
+        const bool drifted = !planetPatchBuilt_ ||
+            glm::length(targetWorld - planetSurfacePatch_.frame.anchorWorld) > 52.0;
+        if (drifted) {
+            rebuildPlanetSurfacePatch(planetLatRad_, planetLonRad_);
+        }
+    }
+
+    const glm::dvec3 refNorth{0.0, 1.0, 0.0};
+    glm::dvec3 east = glm::cross(refNorth, targetDir);
+    const f64 eLen = glm::length(east);
+    east = (eLen > 1e-6) ? (east / eLen) : glm::dvec3{0.0, 0.0, -1.0};
+    const glm::dvec3 north = glm::normalize(glm::cross(targetDir, east));
+
+    const glm::dvec3 horizFwd = north * std::cos(planetHeadingRad_) + east * std::sin(planetHeadingRad_);
+    const glm::dvec3 camDir = glm::normalize(targetDir * std::cos(planetTiltRad_) - horizFwd * std::sin(planetTiltRad_));
+    const glm::dvec3 camWorld = targetWorld + camDir * planetAltitudeM_;
+
+    // Adaptive shading relief (GPU computes crisp per-pixel normals)
+    planetConfig_.reliefNormalScale = std::clamp(3.0 + (planetAltitudeM_ / 400000.0) * 9.0, 3.0, 12.0);
+
+    planetMeshRebuildCooldown_ = std::max(0.0, planetMeshRebuildCooldown_ - dtf);
+    const f64 moveThresh = std::max(60.0, planetAltitudeM_ * 0.06);
+    const bool altChanged = std::abs(planetAltitudeM_ - planetLastAltM_) > std::max(30.0, planetAltitudeM_ * 0.14);
+    const bool needAdaptiveRebuild = (planetMeshRebuildCooldown_ <= 0.0) &&
+        (altChanged || glm::length(camWorld - planetLastCamWorld_) > moveThresh);
+
+    if (planetMeshDirty_ || needAdaptiveRebuild) {
+        // Camera-centered f64 floating origin -> zero float32 jitter even 25 m above Everest!
+        planetFloatingOrigin_ = camWorld;
+        const TerrainMeshData mesh = planetBuilder_.buildMesh(
+            camWorld,
+            planetFloatingOrigin_,
+            planetDem_,
+            planetConfig_,
+            &planetStats_,
+            planetActiveHiTile_.get());
+        planetMeshGpu_ = renderer_->uploadTerrainMesh(mesh);
+        planetLastCamWorld_ = camWorld;
+        planetLastAltM_ = planetAltitudeM_;
+        planetMeshRebuildCooldown_ = 0.06; // Cap mesh rebuilds at ~16 Hz; camera renders at full 60-144 FPS!
+        planetMeshDirty_ = false;
+    }
+}
+
+void App::renderPlanetOrbitFrame() {
+    const f64 R = planetConfig_.planet.radius;
+    const f32 aspect = static_cast<f32>(std::max(viewportWidth_, 1)) /
+                       static_cast<f32>(std::max(viewportHeight_, 1));
+    glm::dvec3 camWorld{0.0};
+    glm::vec3 targetRel{0.0f};
+    glm::vec3 camUp{0.0f, 1.0f, 0.0f};
+    f32 nearPlane = 1.0f;
+    f32 farPlane = 1000000.0f;
+    f64 displayAltM = planetAltitudeM_;
+    f64 displayTiltDeg = glm::degrees(planetTiltRad_);
+    f64 displayHdgRad = planetHeadingRad_;
+
+    if (planetGroundedMode_) {
+        camWorld = planetSurfacePatch_.frame.localToPlanetWorld(glm::dvec3(planetPlayerBody_.eyePosition()));
+        const f32 sy = std::sin(planetGroundYawRad_);
+        const f32 cy = std::cos(planetGroundYawRad_);
+        const f32 cp = std::cos(planetGroundPitchRad_);
+        const f32 sp = std::sin(planetGroundPitchRad_);
+        const glm::vec3 localFwd{sy * cp, sp, -cy * cp};
+        targetRel = planetSurfacePatch_.frame.localDirToPlanet(localFwd) * 10.0f;
+        camUp = glm::vec3(planetSurfacePatch_.frame.up);
+        nearPlane = 0.12f;
+        farPlane = static_cast<f32>(R * 3.0);
+        displayAltM = static_cast<f64>(planetPlayerBody_.eyeHeight);
+        displayTiltDeg = 90.0 + glm::degrees(static_cast<f64>(planetGroundPitchRad_));
+        displayHdgRad = static_cast<f64>(planetGroundYawRad_);
+    } else {
+        const glm::dvec3 targetDir = latLonToDir(planetLatRad_, planetLonRad_);
+        const f64 surfaceElev = std::max(0.0, planetGroundElevM_);
+        const glm::dvec3 targetWorld = targetDir * (R + surfaceElev);
+
+        const glm::dvec3 refNorth{0.0, 1.0, 0.0};
+        glm::dvec3 east = glm::cross(refNorth, targetDir);
+        const f64 eLen = glm::length(east);
+        east = (eLen > 1e-6) ? (east / eLen) : glm::dvec3{0.0, 0.0, -1.0};
+        const glm::dvec3 north = glm::normalize(glm::cross(targetDir, east));
+
+        const glm::dvec3 horizFwd = north * std::cos(planetHeadingRad_) + east * std::sin(planetHeadingRad_);
+        const glm::dvec3 camDir = glm::normalize(targetDir * std::cos(planetTiltRad_) - horizFwd * std::sin(planetTiltRad_));
+        camWorld = targetWorld + camDir * planetAltitudeM_;
+        camUp = glm::normalize(glm::vec3(
+            targetDir * std::sin(planetTiltRad_) + horizFwd * std::cos(planetTiltRad_)));
+        targetRel = toRenderRelative(targetWorld, planetFloatingOrigin_);
+        nearPlane = static_cast<f32>(std::clamp(planetAltitudeM_ * 0.02, 0.5, 250000.0));
+        farPlane = static_cast<f32>(planetAltitudeM_ + R * 3.0);
+    }
+
+    const glm::vec3 camRel = toRenderRelative(camWorld, planetFloatingOrigin_);
+    const glm::vec3 planetCenterRel = glm::vec3(-planetFloatingOrigin_);
+    const f32 fovDeg = planetGroundedMode_ ? 70.0f : 55.0f;
+    const glm::mat4 proj = glm::perspective(glm::radians(fovDeg), aspect, nearPlane, farPlane);
+    const glm::mat4 view = glm::lookAt(camRel, targetRel, camUp);
+    const glm::mat4 viewProj = proj * view;
+
+    const glm::vec3 sunDir = glm::normalize(glm::vec3(latLonToDir(
+        std::clamp(planetLatRad_ + 0.14, -1.0, 1.0),
+        planetLonRad_ - 0.58)));
+    f64 hdgDeg = std::fmod(glm::degrees(displayHdgRad), 360.0);
+    if (hdgDeg < 0.0) hdgDeg += 360.0;
+
+    // Smooth cross-fade from 3600x1800 GPU DEM sphere into real 3D Surface Nets voxel terrain (< 2.2 km)
+    f32 patchAlpha = 0.0f;
+    if (planetPatchBuilt_) {
+        if (planetGroundedMode_) {
+            patchAlpha = 1.0f;
+        } else {
+            const f32 t = std::clamp(static_cast<f32>((2200.0 - displayAltM) / (2200.0 - 950.0)), 0.0f, 1.0f);
+            patchAlpha = t * t * (3.0f - 2.0f * t);
+        }
+    }
+
+    const PlanetOrbitHud hud{
+        displayAltM / 1000.0,
+        planetGroundElevM_,
+        glm::degrees(planetLatRad_),
+        glm::degrees(planetLonRad_),
+        displayTiltDeg,
+        hdgDeg,
+        planetStats_.leafCount,
+        planetStats_.maxDepthReached,
+        planetStats_.triangles,
+        planetWireframe_,
+        planetDem_.hasDemData(),
+        patchAlpha > 0.05f,
+        displayAltM < 2500.0 && !planetGroundedMode_,
+        planetGroundedMode_,
+        planetActiveHiTileKey_.empty() ? nullptr : planetActiveHiTileKey_.c_str(),
+        planetHiDemStore_ ? planetHiDemStore_->availableTileCount() : 0U,
+    };
+
+    PlanetSurfaceOverlay surfaceOverlay{};
+    const PlanetSurfaceOverlay* overlayPtr = nullptr;
+    if (patchAlpha > 0.01f && planetPatchBuilt_) {
+        surfaceOverlay.voxelMesh = &planetPatchMeshGpu_;
+        surfaceOverlay.skirtMesh = &planetSkirtMeshGpu_;
+        surfaceOverlay.patchOffsetRel = glm::vec3(planetSurfacePatch_.frame.anchorWorld - planetFloatingOrigin_);
+        surfaceOverlay.patchAlpha = patchAlpha;
+        surfaceOverlay.coreHalfExtentM = planetSurfacePatch_.coreHalfExtentM;
+        surfaceOverlay.skirtRadiusM = planetSurfacePatch_.skirtRadiusM;
+        surfaceOverlay.timeSec = static_cast<f32>(elapsedSec_);
+        overlayPtr = &surfaceOverlay;
+    }
+
+    renderer_->renderPlanetOrbit(
+        planetMeshGpu_,
+        viewProj,
+        planetCenterRel,
+        camRel,
+        sunDir,
+        hud,
+        viewportWidth_,
+        viewportHeight_,
+        overlayPtr);
 }
 
 } // namespace voxel

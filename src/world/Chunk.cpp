@@ -32,6 +32,33 @@ void Chunk::compact() noexcept {
             lights_.reset();
         }
     }
+    if (waterMass_) {
+        bool anyWater = false;
+        for (const u8 m : *waterMass_) {
+            if (m > 0U) {
+                anyWater = true;
+                break;
+            }
+        }
+        if (!anyWater) {
+            waterMass_.reset();
+        }
+    }
+    if (carve_) {
+        bool anyCarve = false;
+        for (const u8 c : *carve_) {
+            if (c > 0U) {
+                anyCarve = true;
+                break;
+            }
+        }
+        if (!anyCarve) {
+            carve_.reset();
+        }
+    }
+    if (voronoi_ && voronoi_->empty()) {
+        voronoi_.reset();
+    }
 }
 
 std::shared_ptr<Chunk> Chunk::clone() const {
@@ -41,6 +68,15 @@ std::shared_ptr<Chunk> Chunk::clone() const {
     }
     if (lights_) {
         copy->lights_ = std::make_unique<LightArray>(*lights_);
+    }
+    if (waterMass_) {
+        copy->waterMass_ = std::make_unique<WaterMassArray>(*waterMass_);
+    }
+    if (carve_) {
+        copy->carve_ = std::make_unique<CarveArray>(*carve_);
+    }
+    if (voronoi_ && !voronoi_->empty()) {
+        copy->voronoi_ = std::make_unique<VoronoiStateMap>(*voronoi_);
     }
     return copy;
 }

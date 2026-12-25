@@ -320,59 +320,55 @@ void main() {
         vec3 flatNormal = normalize(cross(dFdx(v_WorldPos), dFdy(v_WorldPos)));
         if (dot(flatNormal, n) < 0.0) flatNormal = -flatNormal;
         n = normalize(mix(n, flatNormal, clamp(u_LowPolyAmount, 0.0, 1.0)));
-        // 0.125m (1/8) Stepped Micro-Voxel Terrain Material (Teardown / Cube World aesthetic)
-        vec3 voxPos = floor(v_WorldPos * 8.0 + 0.0005) * 0.125;
-        vec3 subUv  = fract(v_WorldPos * 8.0);
-        float isSide = 1.0 - step(0.5, abs(n.y));
+        // Subtle organic micro-detail (softened from harsh checkerboard so hills look lush & cohesive)
+        vec3 voxPos = floor(v_WorldPos * 4.0 + 0.0005) * 0.25;
+        vec3 subUv  = fract(v_WorldPos * 4.0);
+        float sideBlend = smoothstep(0.68, 0.34, abs(n.y));
         float colTopY = v_FlowVel.x;
         float depthBelowTop = max(0.0, colTopY - v_WorldPos.y);
 
-        float detailMacro = fbm2(voxPos.xz * 0.16 + vec2(4.2, -9.8));
+        float detailMacro = fbm2(v_WorldPos.xz * 0.09 + vec2(4.2, -9.8));
+        float detailMicro = fbm2(v_WorldPos.xz * 0.65 + vec2(-2.1, 7.3));
         float voxJitter   = hash21(voxPos.xz + vec2(voxPos.y * 7.3, voxPos.y * 3.1));
-        float rockStrata  = fbm2(vec2(voxPos.x * 0.18 + voxPos.z * 0.18, voxPos.y * 0.85));
+        float rockStrata  = fbm2(vec2(v_WorldPos.x * 0.18 + v_WorldPos.z * 0.18, v_WorldPos.y * 0.85));
 
-        vec3 grassCol = sampleBiomeGrassColor(voxPos) * mix(0.92, 1.08, voxJitter);
-        vec3 dirtCol  = vec3(0.43, 0.30, 0.19) * mix(0.84, 1.12, voxJitter);
-        vec3 sandCol  = vec3(0.82, 0.74, 0.52) * mix(0.91, 1.07, voxJitter);
-        vec3 rockCol  = mix(vec3(0.32, 0.35, 0.40), vec3(0.50, 0.52, 0.56), rockStrata) * mix(0.86, 1.10, voxJitter);
-        vec3 snowCol  = vec3(0.91, 0.95, 0.99) * mix(0.94, 1.04, voxJitter);
+        vec3 grassCol = sampleBiomeGrassColor(v_WorldPos) * mix(0.92, 1.08, detailMicro) * mix(0.97, 1.03, voxJitter);
+        vec3 dirtCol  = vec3(0.43, 0.30, 0.19) * mix(0.86, 1.12, detailMicro) * mix(0.95, 1.05, voxJitter);
+        vec3 sandCol  = vec3(0.82, 0.74, 0.52) * mix(0.92, 1.08, detailMicro);
+        vec3 rockCol  = mix(vec3(0.34, 0.36, 0.40), vec3(0.50, 0.52, 0.55), rockStrata) * mix(0.90, 1.09, detailMicro);
+        vec3 snowCol  = vec3(0.91, 0.95, 0.99) * mix(0.95, 1.04, detailMicro);
 
         float heightRelWater = v_WorldPos.y - u_WaterLevel;
-        float dirtMask = smoothstep(0.04, 0.32, v_PaintDirt);
-        float deepRock = smoothstep(0.76, 0.98, v_PaintDirt);
+        // Soften threshold so only genuinely exposed dug soil / paths show dirt (zero hill stripes!)
+        float dirtMask = smoothstep(0.18, 0.54, v_PaintDirt);
+        float deepRock = smoothstep(0.82, 0.99, v_PaintDirt);
 
-        vec3 baseColor = grassCol;
-        if (isSide > 0.5) {
-            // Vertical voxel terrace side: Grass lip -> thick brown Dirt strata -> Stone below!
-            float dirtDepthLimit = mix(2.25, 3.60, dirtMask);
-            if (depthBelowTop < 0.25 && dirtMask < 0.45) {
-                baseColor = grassCol * 0.88;
-            } else if (depthBelowTop < dirtDepthLimit || (dirtMask > 0.2 && deepRock < 0.5)) {
-                baseColor = dirtCol;
-            } else {
-                baseColor = rockCol;
-            }
-            // Subtle horizontal 0.25m layer shading for crisp Teardown-style strata
-            float layerBand = step(0.5, fract(voxPos.y * 2.0));
-            baseColor *= mix(0.94, 1.02, layerBand);
-        } else {
-            // Flat voxel top face
-            baseColor = mix(grassCol, dirtCol, dirtMask);
-            float sandMask = (1.0 - smoothstep(0.6, 2.8, heightRelWater + (detailMacro - 0.5) * 1.2)) * (1.0 - dirtMask * 0.65);
-            baseColor = mix(baseColor, sandCol, sandMask);
-            if (deepRock > 0.15) {
-                baseColor = mix(baseColor, rockCol, deepRock * 0.85);
-            }
-            // Slope-based realistic cliff rock exposure (warm sandstone in arid zones, cool granite elsewhere)
-            float cliffSlope = smoothstep(0.22, 0.48, 1.0 - clamp(n.y, 0.0, 1.0));
-            vec3 aridCliff = vec3(0.66, 0.46, 0.30) * mix(0.86, 1.10, rockStrata);
-            vec3 cliffCol = mix(rockCol, aridCliff, smoothstep(0.24, 0.42, v_Climate.x) * (1.0 - smoothstep(0.25, 0.45, v_Climate.y)));
-            baseColor = mix(baseColor, cliffCol, cliffSlope * 0.90);
-
-            float snowHeight = smoothstep(u_SnowLevel - 14.0, u_SnowLevel + 4.0, v_WorldPos.y + (detailMacro - 0.5) * 9.0);
-            float coldSnow = smoothstep(-0.36, -0.58, v_Climate.x) * smoothstep(u_WaterLevel + 6.0, u_WaterLevel + 18.0, v_WorldPos.y);
-            baseColor = mix(baseColor, snowCol, clamp(max(snowHeight, coldSnow * 0.78), 0.0, 1.0));
+        // Top face color (lush continuous biome grass -> exposed soil/sand -> rock/snow)
+        vec3 topColor = mix(grassCol, dirtCol, dirtMask);
+        float sandMask = (1.0 - smoothstep(0.6, 2.8, heightRelWater + (detailMacro - 0.5) * 1.2)) * (1.0 - dirtMask * 0.65);
+        topColor = mix(topColor, sandCol, sandMask);
+        if (deepRock > 0.10) {
+            topColor = mix(topColor, rockCol, deepRock * 0.88);
         }
+        // Slope-based realistic cliff rock exposure (warm sandstone in arid zones, cool granite elsewhere)
+        float cliffSlope = smoothstep(0.24, 0.52, 1.0 - clamp(n.y, 0.0, 1.0));
+        vec3 aridCliff = vec3(0.66, 0.46, 0.30) * mix(0.86, 1.10, rockStrata);
+        vec3 cliffCol = mix(rockCol, aridCliff, smoothstep(0.24, 0.42, v_Climate.x) * (1.0 - smoothstep(0.25, 0.45, v_Climate.y)));
+        topColor = mix(topColor, cliffCol, cliffSlope * 0.90);
+
+        float snowHeight = smoothstep(u_SnowLevel - 14.0, u_SnowLevel + 4.0, v_WorldPos.y + (detailMacro - 0.5) * 9.0);
+        float coldSnow = smoothstep(-0.36, -0.58, v_Climate.x) * smoothstep(u_WaterLevel + 6.0, u_WaterLevel + 18.0, v_WorldPos.y);
+        topColor = mix(topColor, snowCol, clamp(max(snowHeight, coldSnow * 0.78), 0.0, 1.0));
+
+        // Vertical cliff/terrace face color (smoothly blended with topColor — no harsh triangle cutoff!)
+        float dirtDepthLimit = mix(7.50, 11.50, dirtMask);
+        vec3 sideColor = (depthBelowTop < 0.35 && dirtMask < 0.45)
+            ? (grassCol * 0.88)
+            : ((depthBelowTop < dirtDepthLimit || (dirtMask > 0.2 && deepRock < 0.5)) ? dirtCol : cliffCol);
+        float strataBand = 0.96 + 0.04 * sin(v_WorldPos.y * 4.2 + detailMacro * 3.0);
+        sideColor *= strataBand;
+
+        vec3 baseColor = mix(topColor, sideColor, sideBlend);
 
         // Wet darkened shoreline band near sea level + persistent soil moisture darkening
         float wetShore = 1.0 - smoothstep(-0.3, 0.70, heightRelWater);
@@ -380,14 +376,14 @@ void main() {
         baseColor *= mix(1.0, 0.64, wetShore);
         baseColor *= mix(1.0, 0.72, soilMoisture * 0.85);
 
-        // Crisp 0.25m micro-voxel edge bevel (fades gently with distance to prevent aliasing)
-        float bevelFade = 1.0 - smoothstep(18.0, 58.0, dist);
-        vec2 faceUv = (isSide > 0.5)
+        // Very subtle surface bevel only on exposed dug/cliff facets (keeps rolling grass silky!)
+        float bevelFade = (1.0 - smoothstep(14.0, 40.0, dist)) * max(dirtMask, sideBlend * 0.5);
+        vec2 faceUv = (sideBlend > 0.5)
             ? vec2((abs(n.x) > 0.5) ? subUv.z : subUv.x, subUv.y)
             : subUv.xz;
         float edgeDist = min(min(faceUv.x, 1.0 - faceUv.x), min(faceUv.y, 1.0 - faceUv.y));
-        float edgeLine = (1.0 - smoothstep(0.0, 0.09, edgeDist));
-        baseColor *= mix(1.0, 0.91, edgeLine * 0.65 * bevelFade);
+        float edgeLine = (1.0 - smoothstep(0.0, 0.08, edgeDist));
+        baseColor *= mix(1.0, 0.95, edgeLine * 0.35 * bevelFade);
 
         // Subtle macro sunlight breakup across vast hills
         baseColor *= mix(0.93, 1.07, detailMacro);

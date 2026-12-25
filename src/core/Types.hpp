@@ -50,6 +50,10 @@ enum class BlockId : u8 {
     OreTin = 22,
     OreSilver = 23,
     OreGold = 24,
+    Clay = 25,
+    Charcoal = 26,
+    Farmland = 27,
+    FarmlandWet = 28,
 };
 
 /// BlockId (u8) bit layout:
@@ -61,7 +65,7 @@ constexpr u8 kBaseBlockMask = 0x1FU;
 constexpr u8 kSmoothTerrainBit = 0x80U;
 
 static_assert(
-    static_cast<u8>(BlockId::OreGold) <= kBaseBlockMask,
+    static_cast<u8>(BlockId::FarmlandWet) <= kBaseBlockMask,
     "Base BlockId values must fit within kBaseBlockMask (0..31)");
 
 [[nodiscard]] constexpr BlockId baseBlock(BlockId id) noexcept {
@@ -77,14 +81,10 @@ static_assert(
 }
 
 [[nodiscard]] constexpr BlockId makeSmoothTerrain(BlockId id, u8 subStep0to3) noexcept {
-    const BlockId base = baseBlock(id);
-    if (base == BlockId::Air || base == BlockId::Water || base == BlockId::Bedrock) {
-        return base;
-    }
-    return static_cast<BlockId>(
-        static_cast<u8>(base) |
-        static_cast<u8>((subStep0to3 & 3U) << kHeightShift) |
-        kSmoothTerrainBit);
+    // Stepped slabs removed: every terrain block is now a full 1x1x1 cube.
+    // The smooth-terrain bit and height-step bits are no longer emitted.
+    (void)subStep0to3;
+    return baseBlock(id);
 }
 
 [[nodiscard]] constexpr f32 blockTopHeight(BlockId id) noexcept {
@@ -236,8 +236,12 @@ struct LightChannels {
         case BlockId::OreIron:    return "Iron Ore";
         case BlockId::OreCoal:    return "Coal";
         case BlockId::OreTin:     return "Tin Ore";
-        case BlockId::OreSilver:  return "Silver Ore";
-        case BlockId::OreGold:    return "Gold Ore";
+        case BlockId::OreSilver:   return "Silver Ore";
+        case BlockId::OreGold:     return "Gold Ore";
+        case BlockId::Clay:        return "Clay";
+        case BlockId::Charcoal:    return "Charcoal";
+        case BlockId::Farmland:    return "Farmland";
+        case BlockId::FarmlandWet: return "Wet Farmland";
     }
     return "Unknown";
 }

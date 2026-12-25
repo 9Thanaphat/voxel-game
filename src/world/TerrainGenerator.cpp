@@ -856,7 +856,9 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
     auto chunk = std::make_shared<Chunk>(coord, BlockId::Air);
 
     for (i32 lx = 0; lx < kChunkSize; ++lx) {
+        const i32 wx = coord.x * kChunkSize + lx;
         for (i32 lz = 0; lz < kChunkSize; ++lz) {
+            const i32 wz = coord.z * kChunkSize + lz;
             const std::size_t colIdx = ColumnMeta::index(lx, lz);
             const i32 surfaceY = static_cast<i32>(column.surfaceHeight[colIdx]);
             const i32 localMinH = static_cast<i32>(column.localMinHeight[colIdx]);
@@ -874,12 +876,12 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
                 const i32 wy = chunkMinY + ly;
                 BlockId id = BlockId::Air;
 
-                // Evaluate 3D overhang density only near the terrain surface band
+                // Evaluate 3D overhang density only on steep rocky cliffs (never carve holes or floating shelves into grassy hills!)
                 f32 density = static_cast<f32>(surfaceY - wy);
-                if (sampleOverhang && overhangAmp > 0.25f &&
+                if (sampleOverhang && slopeVal >= 2.2f && overhangAmp > 0.35f &&
                     wy >= surfaceY - overhangReach &&
                     wy <= surfaceY + overhangReach &&
-                    wy > config_.waterLevel + 2) {
+                    wy > config_.waterLevel + 4) {
                     const f32 oh = sampleTrilinear<kGrid>(overhangGrid, lx, ly, lz);
                     density += oh * overhangAmp;
                 }
@@ -887,10 +889,10 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
                 const bool isGround = (density >= 0.0f);
 
                 if (!isGround) {
-                    // Overworld ocean and river surfaces are rendered by the
-                    // heightmap water mesh. Never bake water into an air voxel
-                    // from its altitude; underground water must arrive through
-                    // a connected, explicit water source.
+                    if (wy <= config_.waterLevel) {
+                        chunk->setWaterMass(lx, ly, lz, 255U);
+                        continue;
+                    }
                 } else if (wy <= bedrockTopY) {
                     id = BlockId::Bedrock;
                 } else {
@@ -899,23 +901,46 @@ std::shared_ptr<const Chunk> TerrainGenerator::generateChunk(
                         // Overhang rock or surface top layer
                         if (wy > surfaceY && slopeVal >= 2.0f) {
                             id = BlockId::Stone;
+                        } else if (wy <= config_.waterLevel + 3 && slopeVal < 1.8f &&
+                                   (biomeId == BiomeId::Swamp || biomeId == BiomeId::Beach ||
+                                    biomeId == BiomeId::Plains || biomeId == BiomeId::RedwoodForest) &&
+                                   ((static_cast<i32>(wx) * 19 + static_cast<i32>(wz) * 37) & 31) < 10) {
+                            // Visible shoreline clay patches along rivers/lakes/beaches
+                            id = makeSmoothTerrain(BlockId::Clay, (depth == 0) ? column.halfStep[colIdx] : 3U);
                         } else {
                             id = pickSurfaceBlock(wy, slopeVal, biomeId, temp);
                             const u8 subStep = (depth == 0) ? column.halfStep[colIdx] : 3U;
                             id = makeSmoothTerrain(id, subStep);
                         }
-                    } else if (depth <= 3 && slopeVal < 2.6f) {
+                    } else if (depth <= 4 && slopeVal < 2.6f) {
                         if (wy <= config_.waterLevel + 1 || biomeId == BiomeId::Desert ||
                             biomeId == BiomeId::Beach) {
                             id = BlockId::Sand;
                         } else if (wy >= config_.snowLevel + 18) {
                             id = BlockId::Stone;
+                        } else if (wy <= config_.waterLevel + 3 &&
+                                   ((static_cast<i32>(wx) * 13 + static_cast<i32>(wz) * 29) & 15) < 5) {
+                            id = BlockId::Clay;
                         } else {
                             id = BlockId::Dirt;
                         }
                         id = makeSmoothTerrain(id, 3U);
                     } else {
-                        id = makeSmoothTerrain(BlockId::Stone, 3U);
+                        // Deep rock with real 3D geological dipping ore veins (Coal, Copper, Tin, Iron, Silver, Gold)
+                        const OreSample ore = sampleOreVein(
+                            static_cast<f32>(wx),
+                            static_cast<f32>(wy),
+                            static_cast<f32>(wz),
+                            static_cast<f32>(surfaceY),
+                            biomeId);
+                        BlockId rockId = BlockId::Stone;
+                        if (ore.ore == ResourceId::Coal)           rockId = BlockId::OreCoal;
+                        else if (ore.ore == ResourceId::CopperOre) rockId = BlockId::OreCopper;
+                        else if (ore.ore == ResourceId::TinOre)    rockId = BlockId::OreTin;
+                        else if (ore.ore == ResourceId::IronOre)   rockId = BlockId::OreIron;
+                        else if (ore.ore == ResourceId::SilverOre) rockId = BlockId::OreSilver;
+                        else if (ore.ore == ResourceId::GoldOre)   rockId = BlockId::OreGold;
+                        id = makeSmoothTerrain(rockId, 3U);
                     }
                 }
 

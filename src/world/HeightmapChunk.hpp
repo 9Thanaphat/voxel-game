@@ -27,9 +27,9 @@ struct WaterSpringSettings {
 /// bit-identical boundary heights and normals with zero seams.
 constexpr i32 kTerrainSamplesPerSide = kChunkSize + 1;
 constexpr i32 kTerrainSampleCount = kTerrainSamplesPerSide * kTerrainSamplesPerSide;
-constexpr f32 kMaxDigDepth = 8.0f;
+constexpr f32 kMaxDigDepth = 20.0f;
 constexpr f32 kMaxRaiseHeight = 8.0f;
-constexpr f32 kSoilDigDepth = 4.0f;
+constexpr f32 kSoilDigDepth = 12.0f;
 
 /// Limits edits relative to the original terrain, including flatten operations.
 [[nodiscard]] constexpr f32 clampTerraformDelta(f32 delta) noexcept {

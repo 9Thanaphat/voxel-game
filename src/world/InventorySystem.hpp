@@ -2,6 +2,7 @@
 
 #include "core/Types.hpp"
 #include "world/StorageSystem.hpp"
+#include "world/ToolSystem.hpp"
 
 #include <glm/vec3.hpp>
 
@@ -30,6 +31,22 @@ enum class InventoryItemId : u8 {
     Coal = 14,
     TinOre = 15,
     SilverOre = 16,
+    Clay = 17,
+    FormingPlate = 18,
+    Kiln = 19,
+    RawPot = 20,
+    RawBowl = 21,
+    RawJar = 22,
+    RawCrucible = 23,
+    RawIngotMold = 24,
+    RawBrick = 25,
+    FiredPot = 26,
+    FiredBowl = 27,
+    FiredJar = 28,
+    FiredCrucible = 29,
+    FiredIngotMold = 30,
+    FiredBrick = 31,
+    WoodPlank = 32,
 };
 
 [[nodiscard]] const char* inventoryItemName(InventoryItemId id) noexcept;
@@ -85,6 +102,25 @@ public:
 
     /// Terraria-style slot click: pick up, place, merge stacks, or swap with `cursorHeld`.
     void clickSlot(std::size_t slotIndex, InventorySlot& cursorHeld) noexcept;
+
+    // Single Source of Truth ResourceId helpers (eliminates parallel PlayerMaterials bag)
+    [[nodiscard]] i32 getResource(ResourceId id) const noexcept {
+        return countOf(resourceToInventoryItem(id));
+    }
+    [[nodiscard]] bool hasResource(ResourceId id, i32 amount) const noexcept {
+        return hasItem(resourceToInventoryItem(id), amount);
+    }
+    void addResource(ResourceId id, i32 amount) noexcept {
+        (void)addItem(resourceToInventoryItem(id), amount);
+    }
+    bool consumeResource(ResourceId id, i32 amount) noexcept {
+        return consumeItem(resourceToInventoryItem(id), amount);
+    }
+    void setResource(ResourceId id, i32 value) noexcept {
+        setItemTotal(resourceToInventoryItem(id), value);
+    }
+    void setInfiniteForPrefab() noexcept;
+    [[nodiscard]] PlayerMaterials toMaterialsSnapshot() const noexcept;
 
 private:
     std::array<InventorySlot, kSlotCount> slots_{};

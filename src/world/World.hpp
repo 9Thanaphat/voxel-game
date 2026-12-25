@@ -11,6 +11,8 @@
 #include "world/MineDualHeightmap.hpp"
 #include "world/RiverSystem.hpp"
 #include "world/TerrainGenerator.hpp"
+#include "world/ToolSystem.hpp"
+#include "world/VoxelWaterSim.hpp"
 #include "world/WeatherSystem.hpp"
 
 #include <entt/entt.hpp>
@@ -27,6 +29,8 @@ namespace voxel {
 
 struct WorldConfig {
     WorldLayerId layer{};
+    bool useVoxelOverworld = true; // Full 3D Voxel Overworld (Single Source of Truth)
+    bool useSurfaceNets = true;    // Render the voxel world as a smooth Surface Nets mesh
     i32 seed = 1337;
     i32 horizontalRadius = 8;
     i32 verticalRadius = 6;
@@ -109,6 +113,20 @@ public:
     /// Race-free Copy-on-Write block edit on the main thread; queues immediate remesh.
     bool setBlock(i32 wx, i32 wy, i32 wz, BlockId id);
 
+    /// Astroneer-style gradual dig: adds one swing of `toolCarveAmount(tool, block)`
+    /// carve progress. Returns true if the block was fully carved away this swing.
+    bool carveVoxel(i32 wx, i32 wy, i32 wz, ToolType tool);
+    /// Breaks persistent 3D Voronoi shard(s) on the exact dug side of `(wx, wy, wz)`.
+    /// Returns true when the final shard breaks and the block is fully removed.
+    bool carveVoxelAt(
+        i32 wx,
+        i32 wy,
+        i32 wz,
+        ToolType tool,
+        const glm::vec3& localHit01,
+        const glm::vec3& hitNormal,
+        std::vector<glm::vec3>* outBrokenLocalShards = nullptr);
+
     /// Samples the highest non-air block at (wx, wz) across currently loaded vertical chunks.
     [[nodiscard]] std::optional<TopBlockSample> sampleTopBlock(i32 wx, i32 wz) const noexcept;
 
@@ -123,7 +141,10 @@ public:
 
     [[nodiscard]] const WorldConfig& config() const noexcept { return config_; }
     [[nodiscard]] bool isHeightmapMode() const noexcept {
-        return config_.layer.type == WorldLayerType::Overworld;
+        return !config_.useVoxelOverworld && config_.layer.type == WorldLayerType::Overworld;
+    }
+    [[nodiscard]] std::size_t activeWaterCells() const noexcept {
+        return waterSim_.activeCount();
     }
     [[nodiscard]] bool isDualHeightmapMode() const noexcept {
         return config_.layer.type == WorldLayerType::Mine;
@@ -171,6 +192,19 @@ public:
     /// Exact triangle height on loaded Overworld heightmap (nullopt if unloaded or in Mine).
     [[nodiscard]] std::optional<f32> sampleHeightmapY(f32 wx, f32 wz) const noexcept;
 
+    /// Top smooth Surface Nets terrain height at world (wx, wz) (nullopt if unloaded).
+    [[nodiscard]] std::optional<f32> sampleSurfaceNetsY(f32 wx, f32 wz) const noexcept;
+
+    /// Trilinear-interpolated Surface Nets solidity [0..1] at world (wx, wy, wz).
+    /// Matches ChunkSurfaceNets corner-averaged density field 1:1 (zero 0.5m offset).
+    [[nodiscard]] f32 sampleSolidity(f32 wx, f32 wy, f32 wz) const noexcept;
+
+    /// Returns true if the world point (wx, wy, wz) is actually inside water (sea or elevated pool).
+    [[nodiscard]] bool isWaterAt(f32 wx, f32 wy, f32 wz) const noexcept;
+
+    /// Returns true if the integer voxel (wx, wy, wz) has a partial persistent Voronoi fracture.
+    [[nodiscard]] bool hasPartialVoronoi(i32 wx, i32 wy, i32 wz) const noexcept;
+
     // -----------------------------------------------------------------------
     // Sparse 0.25m Overworld Voxel Carve Overlay (vertical shafts & tunnels)
     // Coupled to WaterSolver via effectiveBedY (pits) + CaveWaterSystem (tunnels).
@@ -199,6 +233,9 @@ public:
     [[nodiscard]] bool isCarveSolidWorld(f32 wx, f32 wy, f32 wz) const noexcept;
     [[nodiscard]] std::optional<CarveSupport> sampleCarveSupport(
         f32 wx, f32 yFeet, f32 wz, f32 headroom = 1.8f) const noexcept;
+    /// Floor + overhang ceiling support for the smooth Surface Nets terrain.
+    [[nodiscard]] std::optional<CarveSupport> sampleSurfaceNetsSupport(
+        f32 wx, f32 yFeet, f32 wz, f32 headroom) const noexcept;
     [[nodiscard]] std::optional<CarveRaycastHit> raycastCarveOrHeightmap(
         const glm::vec3& origin, const glm::vec3& dir, f32 maxDist) const noexcept;
     CarveResult applyCarveBrush(
@@ -306,6 +343,12 @@ private:
         const ChunkMeshData& mesh,
         entt::registry& registry,
         const Renderer& renderer);
+    void applyUploadedTerrainMesh(
+        ChunkCoord coord,
+        ChunkSlot& slot,
+        const TerrainMeshData& mesh,
+        entt::registry& registry,
+        const Renderer& renderer);
     void rebuildColumnOffsets();
     void drainCompletedColumns(ChunkCoord center);
     void drainGeneratedChunks();
@@ -347,6 +390,7 @@ private:
     std::unordered_map<ColumnCoord, HeightmapSlot, ColumnCoordHash> heightmapSlots_;
     std::unordered_map<ColumnCoord, CarveVolume, ColumnCoordHash> carveVolumes_; // Persists across unload/reload
     CaveWaterSystem caveWater_;
+    VoxelWaterSim waterSim_;
     std::unordered_map<ColumnCoord, MineDualSlot, ColumnCoordHash> mineDualSlots_;
     std::unordered_map<u64, DualHeightCell> mineCellEdits_;
     std::unordered_map<RegionCoord, RiverRegionSlot, RegionCoordHash> riverRegions_;

@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>voxel-game — Progress Hub & Tech Tree Editor</title>
+  <style>
+    :root {
+      --bg: #070709;
+      --panel: rgba(14, 14, 18, 0.90);
+      --panel-solid: #0f0f13;
+      --border: rgba(255, 255, 255, 0.18);
+      --border-strong: rgba(255, 255, 255, 0.36);
+      --btn: rgba(24, 24, 28, 0.88);
+      --btn-hover: rgba(56, 56, 64, 0.94);
+      --text: rgba(255, 255, 255, 0.96);
+      --muted: rgba(194, 194, 199, 0.78);
+      --done: #5be08a;
+      --wip: #f5c352;
+      --plan: #6cb8ff;
+      --danger: #ff6b6b;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", Roboto, sans-serif;
+      overflow: hidden;
+    }
+
+    header {
+      height: 54px;
+      background: rgba(6, 6, 8, 0.94);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      gap: 16px;
+      position: relative;
+      z-index: 30;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: 0.3px; font-size: 15px; }
+    .brand .dot { width: 9px; height: 9px; border-radius: 2px; background: #fff; box-shadow: 0 0 10px rgba(255,255,255,0.45); }
+    .brand .commit {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px; color: var(--muted);
+      border: 1px solid var(--border); padding: 2px 6px; border-radius: 4px;
+    }
+    .tabs { display: flex; gap: 6px; background: rgba(255,255,255,0.04); padding: 4px; border-radius: 7px; border: 1px solid var(--border); }
+    .tab {
+      background: transparent; border: 1px solid transparent; color: var(--muted);
+      padding: 6px 14px; border-radius: 5px; font-size: 13px; cursor: pointer; transition: all 0.14s ease;
+    }
+    .tab:hover { color: var(--text); background: rgba(255,255,255,0.06); }
+    .tab.active { color: #fff; background: var(--btn-hover); border-color: var(--border-strong); font-weight: 500; }
+    .header-actions { display: flex; align-items: center; gap: 8px; }
+    button.btn {
+      background: var(--btn); color: var(--text); border: 1px solid var(--border);
+      border-radius: 5px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    button.btn:hover { background: var(--btn-hover); border-color: var(--border-strong); }
+    button.btn.primary { background: rgba(255,255,255,0.14); border-color: rgba(255,255,255,0.42); font-weight: 500; }
+    button.btn.danger:hover { background: rgba(255, 86, 86, 0.24); border-color: var(--danger); color: #ffd0d0; }
+
+    main { height: calc(100vh - 54px); position: relative; overflow: hidden; }
+    .view { display: none; width: 100%; height: 100%; }
+    .view.active { display: flex; flex-direction: column; }
+
+    /* ================= PROGRESS HUB ================= */
+    #view-progress { overflow-y: auto; padding: 20px 24px 40px; gap: 18px; }
+    .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+    .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+    .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }
+    .kpi .value { font-size: 26px; font-weight: 600; margin-top: 4px; }
+    .kpi .bar { height: 4px; border-radius: 2px; background: rgba(255,255,255,0.10); margin-top: 10px; overflow: hidden; }
+    .kpi .bar > span { display: block; height: 100%; background: var(--done); }
+
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .filters { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pill {
+      background: var(--btn); border: 1px solid var(--border); color: var(--muted);
+      font-size: 12px; padding: 5px 11px; border-radius: 999px; cursor: pointer;
+    }
+    .pill:hover { color: #fff; border-color: var(--border-strong); }
+    .pill.active { color: #fff; background: rgba(255,255,255,0.16); border-color: rgba(255,255,255,0.45); }
+    .search-box {
+      background: var(--panel); border: 1px solid var(--border); color: var(--text);
+      padding: 6px 12px; border-radius: 6px; font-size: 12.5px; width: 240px; outline: none;
+    }
+    .search-box:focus { border-color: var(--border-strong); }
+
+    .cards-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
+    .sys-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      padding: 14px 15px; display: flex; flex-direction: column; gap: 8px;
+      transition: border-color 0.14s ease, transform 0.12s ease;
+    }
+    .sys-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+    .sys-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .sys-title { font-size: 14px; font-weight: 600; line-height: 1.3; }
+    .sys-cat { font-size: 11px; color: var(--muted); }
+    .status-badge {
+      font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      border: 1px solid; cursor: pointer; white-space: nowrap; user-select: none;
+    }
+    .status-done { color: var(--done); border-color: rgba(91,224,138,0.45); background: rgba(91,224,138,0.10); }
+    .status-wip  { color: var(--wip);  border-color: rgba(245,195,82,0.45); background: rgba(245,195,82,0.10); }
+    .status-plan { color: var(--plan); border-color: rgba(108,184,255,0.45); background: rgba(108,184,255,0.10); }
+    .sys-desc { font-size: 12.5px; color: rgba(235,235,240,0.86); line-height: 1.48; }
+    .sys-files { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+    .file-chip {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10.5px; color: var(--muted);
+      background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.11); padding: 2px 6px; border-radius: 4px;
+    }
+    .sys-footer {
+      display: flex; justify-content: space-between; align-items: center; margin-top: auto;
+      padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.07); font-size: 11px; color: var(--muted);
+    }
+    .sys-footer button { background: transparent; border: none; color: var(--muted); font-size: 11px; cursor: pointer; }
+    .sys-footer button:hover { color: var(--danger); }
+
+    /* ================= TECH TREE NODE EDITOR ================= */
+    #view-tech { flex-direction: row; position: relative; }
+    .canvas-wrap {
+      flex: 1; position: relative; overflow: hidden;
+      background-color: #07070a;
+      background-image: radial-gradient(rgba(255,255,255,0.13) 1px, transparent 1px);
+      background-size: 28px 28px;
+      cursor: grab; user-select: none;
+    }
+    .canvas-wrap.panning { cursor: grabbing; }
+    #viewport { position: absolute; inset: 0; transform-origin: 0 0; }
+
+    /* Civ-style era lanes */
+    #eras-layer { position: absolute; left: 0; top: 0; pointer-events: none; }
+    .era-band {
+      position: absolute; top: 0;
+      border-left: 1px dashed rgba(255,255,255,0.12);
+      background: rgba(255,255,255,0.012);
+    }
+    .era-band.alt { background: rgba(255,255,255,0.034); }
+    .era-label {
+      position: absolute; top: 14px; left: 16px;
+      display: flex; align-items: center; gap: 8px;
+      font-size: 14px; font-weight: 700; letter-spacing: 1.6px; text-transform: uppercase;
+      color: rgba(255,255,255,0.70);
+    }
+    .era-label span {
+      font-size: 11px; letter-spacing: 0.5px; padding: 2px 7px; border-radius: 4px;
+      border: 1px solid rgba(255,255,255,0.30); color: #fff;
+    }
+
+    /* Framed category boxes */
+    #groups-layer { position: absolute; left: 0; top: 0; pointer-events: none; }
+    .cat-group {
+      position: absolute;
+      border-radius: 14px;
+      border: 1.5px solid var(--grp-border, rgba(255,255,255,0.28));
+      background: var(--grp-bg, rgba(255,255,255,0.03));
+      box-shadow: inset 0 0 0 1px rgba(255,255,255,0.03);
+      transition: opacity 0.16s ease, border-color 0.16s ease;
+    }
+    .cat-group.dim { opacity: 0.14; }
+    .cat-group.active {
+      border-width: 2px;
+      box-shadow: 0 0 26px var(--grp-glow, rgba(255,255,255,0.12)), inset 0 0 0 1px rgba(255,255,255,0.08);
+    }
+    .cat-group-label {
+      position: absolute; top: -13px; left: 14px;
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 3px 10px; border-radius: 999px;
+      background: #0d0d12;
+      border: 1px solid var(--grp-border, rgba(255,255,255,0.35));
+      color: var(--grp-color, #fff);
+      font-size: 11px; font-weight: 600; letter-spacing: 0.3px;
+      white-space: nowrap;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.55);
+    }
+    .cat-group-label > i {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: var(--grp-color, #fff); display: inline-block;
+    }
+    .cat-group-label .grp-stats {
+      display: inline-flex; align-items: center; gap: 6px;
+      margin-left: 2px; padding-left: 7px;
+      border-left: 1px solid rgba(255,255,255,0.16);
+      font-size: 10px; font-weight: 600;
+    }
+    .grp-stat { display: inline-flex; align-items: center; gap: 3px; }
+    .grp-stat i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+    .grp-stat.done { color: var(--done); }
+    .grp-stat.done i { background: var(--done); }
+    .grp-stat.wip { color: var(--wip); }
+    .grp-stat.wip i { background: var(--wip); }
+    .grp-stat.plan { color: var(--plan); }
+    .grp-stat.plan i { background: var(--plan); }
+    .cat-group-bar {
+      position: absolute; left: 12px; right: 12px; bottom: 0; height: 3px;
+      border-radius: 3px; overflow: hidden; display: flex;
+      background: rgba(255,255,255,0.06);
+    }
+    .cat-group-bar span.seg-done { background: var(--done); height: 100%; }
+    .cat-group-bar span.seg-wip  { background: var(--wip);  height: 100%; }
+    .cat-group-bar span.seg-plan { background: rgba(108,184,255,0.35); height: 100%; }
+
+    svg#edges {
+      position: absolute; left: 0; top: 0; width: 6000px; height: 4000px;
+      overflow: visible; pointer-events: none;
+    }
+    svg#edges path.edge {
+      fill: none; stroke-width: 2.4px; stroke-opacity: 0.50;
+      pointer-events: stroke; cursor: pointer;
+      transition: stroke-opacity 0.12s ease, stroke-width 0.12s ease;
+    }
+    svg#edges path.edge:hover { stroke-opacity: 1; stroke-width: 3.6px; }
+    svg#edges path.edge.dim { stroke-opacity: 0.07; }
+    svg#edges path.edge.path { stroke-opacity: 1; stroke-width: 3.4px; }
+    svg#edges path.edge.selected { stroke: var(--danger); stroke-opacity: 1; stroke-width: 3.6px; stroke-dasharray: 6 4; }
+    svg#edges path.edge-preview {
+      fill: none; stroke: rgba(255,255,255,0.80); stroke-width: 2.2px; stroke-dasharray: 5 5; pointer-events: none;
+    }
+
+    .node {
+      position: absolute; width: 232px;
+      background: rgba(15, 15, 20, 0.95);
+      border: 1px solid var(--border); border-radius: 8px;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.55);
+      cursor: move; overflow: visible;
+      transition: border-color 0.12s ease, box-shadow 0.12s ease, opacity 0.14s ease;
+    }
+    .node:hover { border-color: var(--border-strong); }
+    .node.selected { border-color: #fff; box-shadow: 0 0 0 1px rgba(255,255,255,0.55), 0 14px 34px rgba(0,0,0,0.68); }
+    .node.prereq { border-color: rgba(255,255,255,0.62); }
+    .node.unlocks { border-color: rgba(255,255,255,0.40); border-style: dashed; }
+    .node.dim { opacity: 0.26; }
+    .node-stripe { height: 4px; border-radius: 7px 7px 0 0; }
+    .node-body { padding: 10px 12px 11px; }
+    .node-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; font-size: 10.5px; color: var(--muted); }
+    .tier-tag { border: 1px solid rgba(255,255,255,0.18); padding: 1px 5px; border-radius: 4px; font-weight: 600; color: #fff; }
+    .node-title { font-size: 13.5px; font-weight: 600; margin-bottom: 4px; line-height: 1.25; }
+    .node-desc {
+      font-size: 11.5px; color: var(--muted); line-height: 1.42;
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .node-cost {
+      margin-top: 7px; font-size: 10.5px; color: rgba(255,255,255,0.82);
+      border-top: 1px solid rgba(255,255,255,0.08); padding-top: 5px;
+    }
+
+    .port {
+      position: absolute; width: 14px; height: 14px; border-radius: 50%;
+      background: #141418; border: 2px solid rgba(255,255,255,0.68);
+      top: 50%; transform: translateY(-50%); cursor: crosshair; z-index: 4;
+      transition: transform 0.1s ease, background 0.1s ease, border-color 0.1s ease;
+    }
+    .port:hover { background: #fff; border-color: #fff; transform: translateY(-50%) scale(1.22); }
+    .port.in { left: -7px; }
+    .port.out { right: -7px; }
+
+    .canvas-hud {
+      position: absolute; left: 14px; bottom: 14px;
+      display: flex; align-items: center; gap: 6px;
+      background: rgba(8, 8, 12, 0.90); border: 1px solid var(--border);
+      padding: 6px 8px; border-radius: 7px; z-index: 10; font-size: 11.5px; color: var(--muted);
+    }
+    .canvas-hud input {
+      background: rgba(255,255,255,0.05); border: 1px solid var(--border); color: var(--text);
+      border-radius: 5px; padding: 5px 8px; font-size: 12px; width: 170px; outline: none;
+    }
+    .canvas-hud input:focus { border-color: var(--border-strong); }
+    .canvas-hint {
+      position: absolute; left: 14px; top: 12px;
+      background: rgba(8, 8, 12, 0.84); border: 1px solid var(--border);
+      padding: 6px 10px; border-radius: 6px; font-size: 11.5px; color: var(--muted);
+      z-index: 10; pointer-events: none; max-width: calc(100% - 260px);
+    }
+    .legend {
+      position: absolute; right: 14px; bottom: 14px; z-index: 10;
+      background: rgba(8, 8, 12, 0.90); border: 1px solid var(--border);
+      border-radius: 7px; padding: 8px 10px;
+      display: grid; grid-template-columns: 1fr 1fr; gap: 4px 14px;
+      font-size: 11px; color: var(--muted);
+    }
+    .legend div {
+      display: flex; align-items: center; gap: 6px; white-space: nowrap;
+      padding: 2px 5px; border-radius: 4px; cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+    }
+    .legend div:hover { background: rgba(255,255,255,0.08); color: #fff; }
+    .legend div.active { background: rgba(255,255,255,0.14); color: #fff; font-weight: 600; }
+    .legend div.dim { opacity: 0.40; }
+    .legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+    aside#inspector {
+      width: 310px; background: var(--panel-solid); border-left: 1px solid var(--border);
+      padding: 16px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto;
+    }
+    aside#inspector h3 {
+      font-size: 13px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted);
+      padding-bottom: 8px; border-bottom: 1px solid var(--border);
+    }
+    #inspector-content { display: flex; flex-direction: column; gap: 12px; }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label { font-size: 11.5px; color: var(--muted); }
+    .field input, .field textarea, .field select {
+      background: rgba(255,255,255,0.05); border: 1px solid var(--border); color: var(--text);
+      border-radius: 5px; padding: 7px 9px; font-size: 12.5px; font-family: inherit; outline: none;
+    }
+    .field textarea { min-height: 76px; resize: vertical; }
+    .field input:focus, .field textarea:focus, .field select:focus { border-color: var(--border-strong); }
+    .inspector-empty { font-size: 12.5px; color: var(--muted); line-height: 1.6; }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .link-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .chip-link {
+      font-size: 11px; color: #fff; background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.20); border-radius: 4px; padding: 3px 7px; cursor: pointer;
+    }
+    .chip-link:hover { background: rgba(255,255,255,0.14); border-color: rgba(255,255,255,0.45); }
+    .chip-none { font-size: 11px; color: var(--muted); }
+
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.68); display: none; align-items: center; justify-content: center; z-index: 60; }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 440px; max-width: 92vw; background: var(--panel-solid);
+      border: 1px solid var(--border-strong); border-radius: 10px; padding: 18px 20px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .modal h3 { font-size: 15px; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+    .toast {
+      position: fixed; right: 18px; bottom: 18px;
+      background: rgba(20, 20, 26, 0.96); border: 1px solid var(--border-strong); color: #fff;
+      font-size: 12px; padding: 8px 14px; border-radius: 6px;
+      opacity: 0; pointer-events: none; transition: opacity 0.2s ease; z-index: 80;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot"></span>
+      <span>voxel-game Hub</span>
+      <span class="commit">develop @ 76da8ea</span>
+    </div>
+    <div class="tabs">
+      <button class="tab active" data-tab="progress">Progress ระบบ</button>
+      <button class="tab" data-tab="tech">Tech Tree (Dr. Stone × Civ)</button>
+    </div>
+    <div class="header-actions">
+      <button class="btn" id="btn-export">Export JSON</button>
+      <button class="btn" id="btn-import">Import JSON</button>
+      <input type="file" id="file-import" accept=".json" hidden />
+      <button class="btn danger" id="btn-reset">Reset Default</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="view-progress" class="view active">
+      <div class="kpi-row" id="kpi-row"></div>
+      <div class="toolbar">
+        <div class="filters" id="category-filters"></div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <input class="search-box" id="progress-search" placeholder="ค้นหาระบบ หรือชื่อไฟล์..." />
+          <button class="btn primary" id="btn-add-progress">+ เพิ่มรายการ</button>
+        </div>
+      </div>
+      <div class="cards-grid" id="progress-grid"></div>
+    </section>
+
+    <section id="view-tech" class="view">
+      <div class="canvas-wrap" id="canvas-wrap">
+        <div class="canvas-hint">
+          คลิก Node เพื่อดูเส้นทาง prerequisite ทั้งสาย • ลากจาก ● ขวา → ● ซ้าย เพื่อเชื่อม • ลากพื้นหลังเพื่อเลื่อน • Scroll ซูม • Del ลบ
+        </div>
+        <div id="viewport">
+          <div id="eras-layer"></div>
+          <div id="groups-layer"></div>
+          <svg id="edges" xmlns="http://www.w3.org/2000/svg"></svg>
+          <div id="nodes-layer"></div>
+        </div>
+        <div class="canvas-hud">
+          <button class="btn primary" id="btn-add-node">+ Node</button>
+          <button class="btn" id="btn-auto-layout">Auto Layout</button>
+          <button class="btn" id="btn-fit">Fit All</button>
+          <button class="btn primary" id="btn-toggle-groups" title="เปิด/ปิดกรอบแบ่งหมวดหมู่">กรอบหมวดหมู่: ON</button>
+          <input id="tech-search" placeholder="ค้นหา Tech แล้วกด Enter" />
+          <span id="zoom-label">62%</span>
+          <span id="tech-stats"></span>
+        </div>
+        <div class="legend" id="legend"></div>
+      </div>
+      <aside id="inspector">
+        <h3>Node Inspector</h3>
+        <div id="inspector-content"></div>
+      </aside>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="modal-progress">
+    <div class="modal">
+      <h3>เพิ่มรายการ Progress ใหม่</h3>
+      <div class="field">
+        <label>ชื่อระบบ</label>
+        <input id="mp-title" placeholder="เช่น Furnace & Smelting System" />
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>หมวดหมู่</label>
+          <select id="mp-category">
+            <option>World & Biomes</option>
+            <option>Building & Logs</option>
+            <option>Mining & Ores</option>
+            <option>Water & Physics</option>
+            <option>UI & Maps</option>
+            <option>NPC & Colony</option>
+            <option>Survival & Tools</option>
+            <option>Tech & Research</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>สถานะ</label>
+          <select id="mp-status">
+            <option value="plan">Planned</option>
+            <option value="wip">In Progress</option>
+            <option value="done">Done</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>รายละเอียด</label>
+        <textarea id="mp-desc" placeholder="อธิบายสิ่งที่ทำ หรือแผนที่ต้องการทำ"></textarea>
+      </div>
+      <div class="field">
+        <label>ไฟล์ที่เกี่ยวข้อง (คั่นด้วย ,)</label>
+        <input id="mp-files" placeholder="src/world/SmeltSystem.cpp, src/core/App.cpp" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="mp-cancel">ยกเลิก</button>
+        <button class="btn primary" id="mp-save">บันทึก</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

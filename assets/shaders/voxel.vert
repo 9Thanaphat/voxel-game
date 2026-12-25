@@ -57,8 +57,16 @@ vec3 blockColor(uint blockId, uint face) {
     if (blockId == 18u) {                              // Mine Shaft Portal
         return (face == 2u) ? vec3(0.95, 0.72, 0.25) : vec3(0.42, 0.26, 0.14);
     }
-    if (blockId == 19u) return vec3(0.76, 0.44, 0.24); // Copper Ore
-    if (blockId == 20u) return vec3(0.78, 0.72, 0.66); // Iron Ore
+    if (blockId == 19u) return vec3(0.84, 0.46, 0.22); // Copper Ore
+    if (blockId == 20u) return vec3(0.76, 0.34, 0.32); // Iron Ore
+    if (blockId == 21u) return vec3(0.18, 0.18, 0.21); // Coal
+    if (blockId == 22u) return vec3(0.56, 0.72, 0.74); // Tin Ore
+    if (blockId == 23u) return vec3(0.82, 0.88, 0.96); // Silver Ore
+    if (blockId == 24u) return vec3(0.96, 0.82, 0.24); // Gold Ore
+    if (blockId == 25u) return vec3(0.62, 0.47, 0.38); // Clay
+    if (blockId == 26u) return vec3(0.12, 0.11, 0.11); // Charcoal
+    if (blockId == 27u) return vec3(0.36, 0.24, 0.14); // Farmland (dry)
+    if (blockId == 28u) return vec3(0.20, 0.13, 0.08); // Farmland (wet)
     return vec3(1.0, 0.0, 1.0);
 }
 

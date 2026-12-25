@@ -1,6 +1,7 @@
 #include "gfx/Renderer.hpp"
 #include "gfx/Frustum.hpp"
 #include "gfx/Shader.hpp"
+#include "world/PlanetFrame.hpp"
 
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -319,6 +320,10 @@ void appendTextString(
         case BlockId::OreTin:     return {0.64f, 0.67f, 0.70f};
         case BlockId::OreSilver:  return {0.83f, 0.88f, 0.94f};
         case BlockId::OreGold:    return {0.94f, 0.78f, 0.26f};
+        case BlockId::Clay:        return {0.62f, 0.47f, 0.38f};
+        case BlockId::Charcoal:    return {0.12f, 0.11f, 0.11f};
+        case BlockId::Farmland:    return {0.36f, 0.24f, 0.14f};
+        case BlockId::FarmlandWet: return {0.20f, 0.13f, 0.08f};
         case BlockId::Air:        return {0.0f, 0.0f, 0.0f};
     }
     return {1.0f, 0.0f, 1.0f};
@@ -824,7 +829,19 @@ Renderer::Renderer(
           shaderDir / "shadow.frag")),
       shadowTreeProgram_(gl::loadShaderProgram(
           shaderDir / "shadow_tree.vert",
-          shaderDir / "shadow_tree.frag")) {
+          shaderDir / "shadow_tree.frag")),
+      animalProgram_(gl::loadShaderProgram(
+          shaderDir / "animal.vert",
+          shaderDir / "animal.frag")),
+      clayProgram_(gl::loadShaderProgram(
+          shaderDir / "clay.vert",
+          shaderDir / "clay.frag")),
+      planetProgram_(gl::loadShaderProgram(
+          shaderDir / "planet.vert",
+          shaderDir / "planet.frag")),
+      planetSurfaceProgram_(gl::loadShaderProgram(
+          shaderDir / "planet_surface.vert",
+          shaderDir / "planet_surface.frag")) {
     locViewProj_ = glGetUniformLocation(voxelProgram_.id(), "u_ViewProj");
     locChunkOrigin_ = glGetUniformLocation(voxelProgram_.id(), "u_ChunkOrigin");
     locCameraPos_ = glGetUniformLocation(voxelProgram_.id(), "u_CameraPos");
@@ -982,6 +999,52 @@ Renderer::Renderer(
         throw std::runtime_error("Missing required uniform in shadow_terrain shader program");
     }
 
+    locPlanetViewProj_ = glGetUniformLocation(planetProgram_.id(), "u_ViewProj");
+    locPlanetOffset_ = glGetUniformLocation(planetProgram_.id(), "u_PlanetOffset");
+    locPlanetCameraRelPos_ = glGetUniformLocation(planetProgram_.id(), "u_CameraRelPos");
+    locPlanetSunDir_ = glGetUniformLocation(planetProgram_.id(), "u_SunDir");
+    locPlanetIsWaterPass_ = glGetUniformLocation(planetProgram_.id(), "u_IsWaterPass");
+    locPlanetWireframe_ = glGetUniformLocation(planetProgram_.id(), "u_Wireframe");
+    locPlanetHasDemTex_ = glGetUniformLocation(planetProgram_.id(), "u_HasDemTex");
+    locPlanetAltitudeKm_ = glGetUniformLocation(planetProgram_.id(), "u_AltitudeKm");
+    locPlanetDemMinElev_ = glGetUniformLocation(planetProgram_.id(), "u_DemMinElev");
+    locPlanetDemMaxElev_ = glGetUniformLocation(planetProgram_.id(), "u_DemMaxElev");
+    locPlanetDemTex_ = glGetUniformLocation(planetProgram_.id(), "u_DemTex");
+    locPlanetHasHiDemTex_ = glGetUniformLocation(planetProgram_.id(), "u_HasHiDemTex");
+    locPlanetHiDemBounds_ = glGetUniformLocation(planetProgram_.id(), "u_HiDemBounds");
+    locPlanetHiDemTex_ = glGetUniformLocation(planetProgram_.id(), "u_HiDemTex");
+    locPlanetPatchActive_ = glGetUniformLocation(planetProgram_.id(), "u_PatchActive");
+    locPlanetPatchCenterRel_ = glGetUniformLocation(planetProgram_.id(), "u_PatchCenterRel");
+    locPlanetCoreHideRadius_ = glGetUniformLocation(planetProgram_.id(), "u_CoreHideRadius");
+    if (locPlanetDemTex_ >= 0) {
+        glProgramUniform1i(planetProgram_.id(), locPlanetDemTex_, 0);
+    }
+    if (locPlanetHiDemTex_ >= 0) {
+        glProgramUniform1i(planetProgram_.id(), locPlanetHiDemTex_, 1);
+    }
+    if (locPlanetViewProj_ < 0 || locPlanetOffset_ < 0 || locPlanetCameraRelPos_ < 0 ||
+        locPlanetSunDir_ < 0 || locPlanetIsWaterPass_ < 0 || locPlanetWireframe_ < 0) {
+        throw std::runtime_error("Missing required uniform in planet shader program");
+    }
+
+    locPSurfViewProj_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_ViewProj");
+    locPSurfPatchOffset_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_PatchOffset");
+    locPSurfPlanetCenter_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_PlanetCenter");
+    locPSurfCameraRelPos_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_CameraRelPos");
+    locPSurfSunDir_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_SunDir");
+    locPSurfPatchAlpha_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_PatchAlpha");
+    locPSurfSkirtRadius_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_SkirtRadius");
+    locPSurfCoreHalfExtent_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_CoreHalfExtent");
+    locPSurfTimeSec_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_TimeSec");
+    locPSurfIsWaterPass_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_IsWaterPass");
+    locPSurfWireframe_ = glGetUniformLocation(planetSurfaceProgram_.id(), "u_Wireframe");
+    if (locPSurfViewProj_ < 0 || locPSurfPatchOffset_ < 0 || locPSurfPlanetCenter_ < 0 ||
+        locPSurfCameraRelPos_ < 0 || locPSurfSunDir_ < 0 || locPSurfPatchAlpha_ < 0 ||
+        locPSurfSkirtRadius_ < 0 || locPSurfTimeSec_ < 0 ||
+        locPSurfIsWaterPass_ < 0 || locPSurfWireframe_ < 0) {
+        throw std::runtime_error("Missing required uniform in planet_surface shader program");
+    }
+
     locRiverViewProj_ = glGetUniformLocation(riverProgram_.id(), "u_ViewProj");
     locRiverCameraPos_ = glGetUniformLocation(riverProgram_.id(), "u_CameraPos");
     locRiverSkyColor_ = glGetUniformLocation(riverProgram_.id(), "u_SkyColor");
@@ -994,6 +1057,89 @@ Renderer::Renderer(
         locRiverSunDir_ < 0 || locRiverSunIntensity_ < 0 || locRiverFogStart_ < 0 ||
         locRiverFogEnd_ < 0 || locRiverTimeSec_ < 0) {
         throw std::runtime_error("Missing required uniform in river shader program");
+    }
+
+    locAnimalViewProj_ = glGetUniformLocation(animalProgram_.id(), "uViewProj");
+    locAnimalModel_ = glGetUniformLocation(animalProgram_.id(), "uModel");
+    locAnimalBones_ = glGetUniformLocation(animalProgram_.id(), "uBones[0]");
+    locAnimalTex_ = glGetUniformLocation(animalProgram_.id(), "uTexture");
+    locAnimalCameraPos_ = glGetUniformLocation(animalProgram_.id(), "uCameraPos");
+    locAnimalSkyColor_ = glGetUniformLocation(animalProgram_.id(), "uSkyColor");
+    locAnimalSunDir_ = glGetUniformLocation(animalProgram_.id(), "uSunDir");
+    locAnimalSunIntensity_ = glGetUniformLocation(animalProgram_.id(), "uSunIntensity");
+    locAnimalFogStart_ = glGetUniformLocation(animalProgram_.id(), "uFogStart");
+    locAnimalFogEnd_ = glGetUniformLocation(animalProgram_.id(), "uFogEnd");
+    locAnimalSkyLight_ = glGetUniformLocation(animalProgram_.id(), "uSkyLight");
+    locAnimalBlockLight_ = glGetUniformLocation(animalProgram_.id(), "uBlockLight");
+    if (locAnimalTex_ >= 0) {
+        glProgramUniform1i(animalProgram_.id(), locAnimalTex_, 0);
+    }
+
+    auto loadAnimalGpu = [&](const std::filesystem::path& modelPath) -> BbModelGpu {
+        BbModelGpu out{};
+        auto loaded = loadBbModel(modelPath);
+        if (!loaded) {
+            return out;
+        }
+        out.cpu = std::move(*loaded);
+        out.texture = loadRgbaTexture2DFromMemory(out.cpu.texturePngBytes, true);
+        if (out.texture.id() == 0U || out.cpu.indices.empty()) {
+            return out;
+        }
+        out.vao = gl::createVertexArray();
+        out.vbo = gl::createBuffer();
+        out.ebo = gl::createBuffer();
+        glNamedBufferStorage(
+            out.vbo.id(),
+            static_cast<GLsizeiptr>(out.cpu.vertices.size() * sizeof(BbVertex)),
+            out.cpu.vertices.data(),
+            0);
+        glNamedBufferStorage(
+            out.ebo.id(),
+            static_cast<GLsizeiptr>(out.cpu.indices.size() * sizeof(u32)),
+            out.cpu.indices.data(),
+            0);
+        glVertexArrayVertexBuffer(out.vao.id(), 0, out.vbo.id(), 0, static_cast<GLsizei>(sizeof(BbVertex)));
+        glVertexArrayElementBuffer(out.vao.id(), out.ebo.id());
+        // location 0: position
+        glEnableVertexArrayAttrib(out.vao.id(), 0);
+        glVertexArrayAttribFormat(out.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(BbVertex, position)));
+        glVertexArrayAttribBinding(out.vao.id(), 0, 0);
+        // location 1: normal
+        glEnableVertexArrayAttrib(out.vao.id(), 1);
+        glVertexArrayAttribFormat(out.vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(BbVertex, normal)));
+        glVertexArrayAttribBinding(out.vao.id(), 1, 0);
+        // location 2: uv
+        glEnableVertexArrayAttrib(out.vao.id(), 2);
+        glVertexArrayAttribFormat(out.vao.id(), 2, 2, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(BbVertex, uv)));
+        glVertexArrayAttribBinding(out.vao.id(), 2, 0);
+        // location 3: uint boneIndex
+        glEnableVertexArrayAttrib(out.vao.id(), 3);
+        glVertexArrayAttribIFormat(out.vao.id(), 3, 1, GL_UNSIGNED_INT, static_cast<GLuint>(offsetof(BbVertex, boneIndex)));
+        glVertexArrayAttribBinding(out.vao.id(), 3, 0);
+        out.indexCount = static_cast<u32>(out.cpu.indices.size());
+        out.stateAnimIdx[0] = out.cpu.findAnimation("idle");
+        out.stateAnimIdx[1] = out.cpu.findAnimation("walk");
+        out.stateAnimIdx[2] = out.cpu.findAnimation("run");
+        out.stateAnimIdx[3] = out.cpu.findAnimation("eat");
+        return out;
+    };
+    const std::filesystem::path modelsDir = textureDir.parent_path() / "models";
+    animalModels_[0] = loadAnimalGpu(modelsDir / "deer.bbmodel");
+    animalModels_[1] = loadAnimalGpu(modelsDir / "rabbit.bbmodel");
+
+    locClayViewProj_ = glGetUniformLocation(clayProgram_.id(), "uViewProj");
+    locClayModel_ = glGetUniformLocation(clayProgram_.id(), "uModel");
+    locClayBaseColor_ = glGetUniformLocation(clayProgram_.id(), "uBaseColor");
+    locClayAlpha_ = glGetUniformLocation(clayProgram_.id(), "uAlpha");
+    locClayCameraPos_ = glGetUniformLocation(clayProgram_.id(), "uCameraPos");
+    locClaySkyColor_ = glGetUniformLocation(clayProgram_.id(), "uSkyColor");
+    locClaySunDir_ = glGetUniformLocation(clayProgram_.id(), "uSunDir");
+    locClaySunIntensity_ = glGetUniformLocation(clayProgram_.id(), "uSunIntensity");
+    locClayFogStart_ = glGetUniformLocation(clayProgram_.id(), "uFogStart");
+    locClayFogEnd_ = glGetUniformLocation(clayProgram_.id(), "uFogEnd");
+    for (std::size_t ri = 0; ri < kClayRecipeCount; ++ri) {
+        clayGhostMeshes_[ri] = uploadClayMesh(buildClayGhostMesh(allClayRecipeIds()[ri]));
     }
 
     shadowDepthTex_ = gl::createTexture(GL_TEXTURE_2D);
@@ -1416,6 +1562,39 @@ RiverGpuMesh Renderer::uploadRiverMesh(const RiverRibbonMeshData& meshData) cons
     glVertexArrayAttribFormat(gpu.vao.id(), 3, 1, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(RiverRibbonVertex, edgeFade)));
     glVertexArrayAttribBinding(gpu.vao.id(), 3, 0);
 
+    gpu.indexCount = static_cast<u32>(meshData.indices.size());
+    return gpu;
+}
+
+ClayMeshGpu Renderer::uploadClayMesh(const ClayMeshData& meshData) const {
+    ClayMeshGpu gpu{};
+    if (meshData.empty()) {
+        return gpu;
+    }
+    gpu.vao = gl::createVertexArray();
+    gpu.vbo = gl::createBuffer();
+    gpu.ebo = gl::createBuffer();
+    glNamedBufferStorage(
+        gpu.vbo.id(),
+        static_cast<GLsizeiptr>(meshData.vertices.size() * sizeof(ClayVertex)),
+        meshData.vertices.data(),
+        0);
+    glNamedBufferStorage(
+        gpu.ebo.id(),
+        static_cast<GLsizeiptr>(meshData.indices.size() * sizeof(u32)),
+        meshData.indices.data(),
+        0);
+    glVertexArrayVertexBuffer(gpu.vao.id(), 0, gpu.vbo.id(), 0, static_cast<GLsizei>(sizeof(ClayVertex)));
+    glVertexArrayElementBuffer(gpu.vao.id(), gpu.ebo.id());
+    glEnableVertexArrayAttrib(gpu.vao.id(), 0);
+    glVertexArrayAttribFormat(gpu.vao.id(), 0, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(ClayVertex, pos)));
+    glVertexArrayAttribBinding(gpu.vao.id(), 0, 0);
+    glEnableVertexArrayAttrib(gpu.vao.id(), 1);
+    glVertexArrayAttribFormat(gpu.vao.id(), 1, 3, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(ClayVertex, normal)));
+    glVertexArrayAttribBinding(gpu.vao.id(), 1, 0);
+    glEnableVertexArrayAttrib(gpu.vao.id(), 2);
+    glVertexArrayAttribFormat(gpu.vao.id(), 2, 1, GL_FLOAT, GL_FALSE, static_cast<GLuint>(offsetof(ClayVertex, excess)));
+    glVertexArrayAttribBinding(gpu.vao.id(), 2, 0);
     gpu.indexCount = static_cast<u32>(meshData.indices.size());
     return gpu;
 }
@@ -1868,6 +2047,7 @@ RenderStats Renderer::renderFrame(
     glm::mat4 lightSpace{1.0f};
     const auto chunkView = registry.view<const ChunkTag, const ChunkGpuMesh>();
     const auto terrainView = registry.view<const TerrainChunkTag, const TerrainChunkGpuMesh>();
+    const auto terrain3dView = registry.view<const TerrainChunk3DTag, const TerrainChunkGpuMesh>();
 
     if (shadowsEnabled) {
         constexpr f32 kShadowHalfExtent = 56.0f;
@@ -1924,8 +2104,8 @@ RenderStats Renderer::renderFrame(
                 nullptr);
         }
 
-        // Heightmap Overworld terrain chunks into shadow map
-        if (terrainView.begin() != terrainView.end()) {
+        // Heightmap Overworld + 3D voxel Surface Nets terrain chunks into shadow map
+        if (terrainView.begin() != terrainView.end() || terrain3dView.begin() != terrain3dView.end()) {
             glUseProgram(shadowTerrainProgram_.id());
             glProgramUniformMatrix4fv(
                 shadowTerrainProgram_.id(), locShadowTerrainLightSpace_, 1, GL_FALSE,
@@ -1942,6 +2122,28 @@ RenderStats Renderer::renderFrame(
                 const glm::vec3 mn{origin.x, tag.minHeight - 1.0f, origin.z};
                 const glm::vec3 mx{origin.x + chunkExtent.x, tag.maxHeight + 1.0f, origin.z + chunkExtent.z};
                 if (!shadowFrustum.intersectsAabb(mn, mx)) {
+                    continue;
+                }
+                glProgramUniform3fv(
+                    shadowTerrainProgram_.id(), locShadowTerrainChunkOrigin_, 1, glm::value_ptr(origin));
+                glBindVertexArray(gpuMesh.terrain.vao.id());
+                glDrawElements(
+                    GL_TRIANGLES,
+                    static_cast<GLsizei>(gpuMesh.terrain.indexCount),
+                    GL_UNSIGNED_INT,
+                    nullptr);
+            }
+
+            for (const auto [entity, tag, gpuMesh] : terrain3dView.each()) {
+                if (gpuMesh.terrain.empty()) {
+                    continue;
+                }
+                const glm::vec3 origin{
+                    static_cast<f32>(tag.coord.x * kChunkSize),
+                    static_cast<f32>(tag.coord.y * kChunkSize),
+                    static_cast<f32>(tag.coord.z * kChunkSize),
+                };
+                if (!shadowFrustum.intersectsAabb(origin, origin + chunkExtent)) {
                     continue;
                 }
                 glProgramUniform3fv(
@@ -2042,8 +2244,8 @@ RenderStats Renderer::renderFrame(
     waterDraws_.clear();
     terrainWaterDraws_.clear();
 
-    // ---------------- Pass 1A: Valheim-style Overworld Heightmap chunks ----------------
-    if (terrainView.begin() != terrainView.end()) {
+    // ---------------- Pass 1A: Valheim-style Overworld Heightmap + 3D Surface Nets chunks ----------------
+    if (terrainView.begin() != terrainView.end() || terrain3dView.begin() != terrain3dView.end()) {
         glUseProgram(terrainProgram_.id());
         glProgramUniformMatrix4fv(
             terrainProgram_.id(), locTerrainViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
@@ -2144,6 +2346,46 @@ RenderStats Renderer::renderFrame(
 
             if (!gpuMesh.water.empty()) {
                 const glm::vec3 center{origin.x + 8.0f, daylight.waterLevel, origin.z + 8.0f};
+                const glm::vec3 d = center - camTransform.position;
+                terrainWaterDraws_.push_back(WaterDraw{&gpuMesh.water, origin, glm::dot(d, d)});
+            }
+
+            if (gpuMesh.terrain.empty()) {
+                continue;
+            }
+
+            glProgramUniform3fv(
+                terrainProgram_.id(), locTerrainChunkOrigin_, 1, glm::value_ptr(origin));
+            glBindVertexArray(gpuMesh.terrain.vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(gpuMesh.terrain.indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+            stats.trianglesDrawn += gpuMesh.terrain.indexCount / 3U;
+        }
+
+        // 3D voxel Surface Nets chunks (same terrain program, 3D origin + culling).
+        for (const auto [entity, tag, gpuMesh] : terrain3dView.each()) {
+            if (gpuMesh.empty()) {
+                continue;
+            }
+            ++stats.chunksTotal;
+
+            const glm::vec3 origin{
+                static_cast<f32>(tag.coord.x * kChunkSize),
+                static_cast<f32>(tag.coord.y * kChunkSize),
+                static_cast<f32>(tag.coord.z * kChunkSize),
+            };
+            if (!frustum.intersectsAabb(origin, origin + chunkExtent)) {
+                ++stats.chunksCulled;
+                continue;
+            }
+            ++stats.chunksDrawn;
+
+            // Queue Surface Nets water sub-mesh (even for pure-ocean chunks with empty terrain!).
+            if (!gpuMesh.water.empty()) {
+                const glm::vec3 center = origin + chunkExtent * 0.5f;
                 const glm::vec3 d = center - camTransform.position;
                 terrainWaterDraws_.push_back(WaterDraw{&gpuMesh.water, origin, glm::dot(d, d)});
             }
@@ -3061,6 +3303,264 @@ RenderStats Renderer::renderFrame(
             }
         }
 
+        // ---------------- Pass 1.584b: Animated Blockbench animals (Deer / Rabbit) ----------------
+        {
+            bool boundAnimalShader = false;
+            const auto animalView = registry.view<const AnimalEntity>();
+            for (const auto [entity, animal] : animalView.each()) {
+                (void)entity;
+                const std::size_t idx = std::min(static_cast<std::size_t>(animal.species), animalModels_.size() - 1U);
+                const BbModelGpu& gpu = animalModels_[idx];
+                if (!gpu.valid()) {
+                    continue;
+                }
+                if (!frustum.intersectsAabb(
+                        animal.position - glm::vec3{1.8f * animal.scale, 0.2f, 1.8f * animal.scale},
+                        animal.position + glm::vec3{1.8f * animal.scale, 2.6f * animal.scale, 1.8f * animal.scale})) {
+                    continue;
+                }
+                if (!boundAnimalShader) {
+                    glUseProgram(animalProgram_.id());
+                    glProgramUniformMatrix4fv(animalProgram_.id(), locAnimalViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                    glProgramUniform3fv(animalProgram_.id(), locAnimalCameraPos_, 1, glm::value_ptr(camTransform.position));
+                    glProgramUniform3fv(animalProgram_.id(), locAnimalSkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                    glProgramUniform3fv(animalProgram_.id(), locAnimalSunDir_, 1, glm::value_ptr(daylight.sunDir));
+                    glProgramUniform1f(animalProgram_.id(), locAnimalSunIntensity_, daylight.sunIntensity);
+                    glProgramUniform1f(animalProgram_.id(), locAnimalFogStart_, daylight.fogStart);
+                    glProgramUniform1f(animalProgram_.id(), locAnimalFogEnd_, daylight.fogEnd);
+                    boundAnimalShader = true;
+                    boundEntityShader = false;
+                }
+                const std::size_t stIdx = std::min(static_cast<std::size_t>(std::max(0, animal.animState)), gpu.stateAnimIdx.size() - 1U);
+                evaluateBbPose(gpu.cpu, gpu.stateAnimIdx[stIdx], animal.animTime, animalBoneScratch_);
+                if (animalBoneScratch_.size() < kMaxBbBones) {
+                    animalBoneScratch_.resize(kMaxBbBones, glm::mat4{1.0f});
+                }
+                glProgramUniformMatrix4fv(
+                    animalProgram_.id(),
+                    locAnimalBones_,
+                    static_cast<GLsizei>(kMaxBbBones),
+                    GL_FALSE,
+                    glm::value_ptr(animalBoneScratch_[0]));
+
+                glm::mat4 mAnimal{1.0f};
+                mAnimal = glm::translate(mAnimal, animal.position);
+                mAnimal = glm::rotate(mAnimal, animal.yawRad, glm::vec3{0.0f, 1.0f, 0.0f});
+                mAnimal = glm::scale(mAnimal, glm::vec3{animal.scale});
+                glProgramUniformMatrix4fv(animalProgram_.id(), locAnimalModel_, 1, GL_FALSE, glm::value_ptr(mAnimal));
+                glProgramUniform1f(animalProgram_.id(), locAnimalSkyLight_, static_cast<f32>(lightChannel(animal.light, 3)) / 15.0f);
+                const f32 blk = static_cast<f32>(std::max({lightChannel(animal.light, 0), lightChannel(animal.light, 1), lightChannel(animal.light, 2)})) / 15.0f;
+                glProgramUniform1f(animalProgram_.id(), locAnimalBlockLight_, blk);
+
+                glBindTextureUnit(0, gpu.texture.id());
+                glBindVertexArray(gpu.vao.id());
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(gpu.indexCount), GL_UNSIGNED_INT, nullptr);
+                stats.trianglesDrawn += gpu.indexCount / 3U;
+            }
+        }
+
+        // ---------------- Pass 1.584c: Clay Forming Plates & Permanent Kilns ----------------
+        {
+            const auto plateView = registry.view<const ClayPlateEntity>();
+            const auto kilnView = registry.view<const KilnEntity>();
+
+            // Draw solid wooden/stone Forming Plate bases and Kiln blocks using entityProgram_
+            const auto ensureEntityShader = [&]() {
+                if (!boundEntityShader) {
+                    glUseProgram(entityProgram_.id());
+                    glProgramUniformMatrix4fv(entityProgram_.id(), locEntityViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                    glProgramUniform3fv(entityProgram_.id(), locEntityCameraPos_, 1, glm::value_ptr(camTransform.position));
+                    glProgramUniform3fv(entityProgram_.id(), locEntitySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                    glProgramUniform3fv(entityProgram_.id(), locEntitySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                    glProgramUniform1f(entityProgram_.id(), locEntitySunIntensity_, daylight.sunIntensity);
+                    glProgramUniform1f(entityProgram_.id(), locEntityFogStart_, daylight.fogStart);
+                    glProgramUniform1f(entityProgram_.id(), locEntityFogEnd_, daylight.fogEnd);
+                    glProgramUniformMatrix4fv(entityProgram_.id(), locEntityLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
+                    glProgramUniform1i(entityProgram_.id(), locEntityShadowsEnabled_, shadowsEnabled ? 1 : 0);
+                    glProgramUniform3f(entityProgram_.id(), locEntityBlockLight_, 0.0f, 0.0f, 0.0f);
+                    glProgramUniform1f(entityProgram_.id(), locEntitySkyLight_, 1.0f);
+                    boundEntityShader = true;
+                }
+            };
+
+            for (const auto [entity, plate] : plateView.each()) {
+                (void)entity;
+                if (!frustum.intersectsAabb(
+                        plate.basePos - glm::vec3{0.6f, 0.1f, 0.6f},
+                        plate.basePos + glm::vec3{0.6f, 0.8f, 0.6f})) {
+                    continue;
+                }
+                ensureEntityShader();
+                glBindVertexArray(cubeVao_.id());
+                glm::mat4 mBase = glm::translate(glm::mat4{1.0f}, plate.basePos);
+                mBase = glm::scale(mBase, glm::vec3{0.72f, 0.055f, 0.72f});
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mBase));
+                const glm::vec3 plateCol{0.62f, 0.54f, 0.44f};
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(plateCol));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+            }
+
+            // Grid-snapped 1m x 1m tilled farmland plots (furrowed soil + wheat growth stages)
+            const auto farmView = registry.view<const FarmlandPlotEntity>();
+            for (const auto [entity, plot] : farmView.each()) {
+                (void)entity;
+                if (!frustum.intersectsAabb(
+                        plot.worldPos - glm::vec3{0.6f, 0.1f, 0.6f},
+                        plot.worldPos + glm::vec3{0.6f, 1.0f, 0.6f})) {
+                    continue;
+                }
+                ensureEntityShader();
+                glBindVertexArray(cubeVao_.id());
+                const glm::vec3 baseCol = plot.wet
+                    ? glm::vec3{0.19f, 0.12f, 0.08f}
+                    : glm::vec3{0.34f, 0.22f, 0.13f};
+                const glm::vec3 ridgeCol = plot.wet
+                    ? glm::vec3{0.25f, 0.16f, 0.10f}
+                    : glm::vec3{0.42f, 0.28f, 0.17f};
+
+                // Base soil pad
+                glm::mat4 mPad = glm::translate(glm::mat4{1.0f}, plot.worldPos);
+                mPad = glm::scale(mPad, glm::vec3{0.94f, 0.055f, 0.94f});
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mPad));
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(baseCol));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+
+                // 3 crisp plowed ridges along X
+                for (i32 ri = -1; ri <= 1; ++ri) {
+                    glm::mat4 mRidge = glm::translate(
+                        glm::mat4{1.0f},
+                        plot.worldPos + glm::vec3{0.0f, 0.045f, static_cast<f32>(ri) * 0.28f});
+                    mRidge = glm::scale(mRidge, glm::vec3{0.90f, 0.055f, 0.16f});
+                    glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mRidge));
+                    glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(ridgeCol));
+                    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                    stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+                }
+
+                // Crop stalks when planted
+                if (plot.planted) {
+                    const f32 cropH = (plot.growthStage == 0) ? 0.14f
+                                    : (plot.growthStage == 1) ? 0.28f
+                                    : (plot.growthStage == 2) ? 0.48f
+                                                              : 0.64f;
+                    const bool lowN = (plot.soil.n < 70U);
+                    const glm::vec3 cropCol = (plot.growthStage >= 3)
+                        ? glm::vec3{0.92f, 0.78f, 0.24f}  // Ripe golden grain
+                        : lowN
+                            ? glm::vec3{0.78f, 0.76f, 0.28f} // Pale yellow (Nitrogen deficiency!)
+                            : (plot.growthStage >= 2)
+                                ? glm::vec3{0.46f, 0.76f, 0.24f}
+                                : glm::vec3{0.34f, 0.68f, 0.28f};
+                    for (i32 cz = -1; cz <= 1; cz += 2) {
+                        for (i32 cx = -1; cx <= 1; cx += 2) {
+                            glm::mat4 mCrop = glm::translate(
+                                glm::mat4{1.0f},
+                                plot.worldPos + glm::vec3{static_cast<f32>(cx) * 0.22f, 0.08f, static_cast<f32>(cz) * 0.22f});
+                            mCrop = glm::scale(mCrop, glm::vec3{0.11f, cropH, 0.11f});
+                            glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mCrop));
+                            glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(cropCol));
+                            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                            stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+                        }
+                    }
+                }
+            }
+
+            for (const auto [entity, ke] : kilnView.each()) {
+                (void)entity;
+                const KilnStation& k = ke.kiln;
+                if (!frustum.intersectsAabb(
+                        k.worldPos - glm::vec3{0.8f, 0.1f, 0.8f},
+                        k.worldPos + glm::vec3{0.8f, 1.5f, 0.8f})) {
+                    continue;
+                }
+                ensureEntityShader();
+                glBindVertexArray(cubeVao_.id());
+                // Outer stone/terracotta kiln body
+                glm::mat4 mBody = glm::translate(glm::mat4{1.0f}, k.worldPos);
+                mBody = glm::scale(mBody, glm::vec3{1.12f, 0.92f, 1.12f});
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mBody));
+                const glm::vec3 kilnCol{0.48f, 0.36f, 0.28f};
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(kilnCol));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+                // Tapered chimney cap
+                glm::mat4 mCap = glm::translate(glm::mat4{1.0f}, k.worldPos + glm::vec3{0.0f, 0.92f, 0.0f});
+                mCap = glm::scale(mCap, glm::vec3{0.72f, 0.36f, 0.72f});
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mCap));
+                const glm::vec3 capCol{0.38f, 0.29f, 0.23f};
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(capCol));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+                // Glowing firebox window when lit
+                glm::mat4 mFire = glm::translate(glm::mat4{1.0f}, k.worldPos + glm::vec3{0.0f, 0.16f, 0.56f});
+                mFire = glm::scale(mFire, glm::vec3{0.44f, 0.34f, 0.05f});
+                glProgramUniformMatrix4fv(entityProgram_.id(), locEntityModel_, 1, GL_FALSE, glm::value_ptr(mFire));
+                const glm::vec3 fireCol = k.burning() ? glm::vec3{1.0f, 0.52f, 0.14f} : glm::vec3{0.10f, 0.08f, 0.08f};
+                glProgramUniform3fv(entityProgram_.id(), locEntityColor_, 1, glm::value_ptr(fireCol));
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(kUnitCubeVerts.size()));
+                stats.trianglesDrawn += static_cast<u32>(kUnitCubeVerts.size() / 3U);
+            }
+
+            // Draw smooth Surface Nets sculpted clay + translucent ghost guides
+            bool boundClayShader = false;
+            const auto ensureClayShader = [&]() {
+                if (!boundClayShader) {
+                    glUseProgram(clayProgram_.id());
+                    glProgramUniformMatrix4fv(clayProgram_.id(), locClayViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+                    glProgramUniform3fv(clayProgram_.id(), locClayCameraPos_, 1, glm::value_ptr(camTransform.position));
+                    glProgramUniform3fv(clayProgram_.id(), locClaySkyColor_, 1, glm::value_ptr(daylight.skyColor));
+                    glProgramUniform3fv(clayProgram_.id(), locClaySunDir_, 1, glm::value_ptr(daylight.sunDir));
+                    glProgramUniform1f(clayProgram_.id(), locClaySunIntensity_, daylight.sunIntensity);
+                    glProgramUniform1f(clayProgram_.id(), locClayFogStart_, daylight.fogStart);
+                    glProgramUniform1f(clayProgram_.id(), locClayFogEnd_, daylight.fogEnd);
+                    boundClayShader = true;
+                    boundEntityShader = false;
+                }
+            };
+
+            // Opaque sculpted clay first
+            for (const auto [entity, plate] : plateView.each()) {
+                (void)entity;
+                if (!plate.work.has_value() || plate.workMesh.empty()) {
+                    continue;
+                }
+                ensureClayShader();
+                const glm::mat4 mClay = glm::translate(glm::mat4{1.0f}, plate.basePos + glm::vec3{0.0f, 0.055f, 0.0f});
+                glProgramUniformMatrix4fv(clayProgram_.id(), locClayModel_, 1, GL_FALSE, glm::value_ptr(mClay));
+                const glm::vec3 wetClay{0.62f, 0.49f, 0.40f};
+                glProgramUniform3fv(clayProgram_.id(), locClayBaseColor_, 1, glm::value_ptr(wetClay));
+                glProgramUniform1f(clayProgram_.id(), locClayAlpha_, 1.0f);
+                glBindVertexArray(plate.workMesh.vao.id());
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(plate.workMesh.indexCount), GL_UNSIGNED_INT, nullptr);
+                stats.trianglesDrawn += plate.workMesh.indexCount / 3U;
+            }
+
+            // Translucent current-layer ghost guide (Vintage Story style: only missing cells on active layer!)
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDepthMask(GL_FALSE);
+            for (const auto [entity, plate] : plateView.each()) {
+                (void)entity;
+                if (!plate.work.has_value() || plate.layerGhostMesh.empty()) {
+                    continue;
+                }
+                ensureClayShader();
+                const glm::mat4 mGhost = glm::translate(glm::mat4{1.0f}, plate.basePos + glm::vec3{0.0f, 0.055f, 0.0f});
+                glProgramUniformMatrix4fv(clayProgram_.id(), locClayModel_, 1, GL_FALSE, glm::value_ptr(mGhost));
+                const glm::vec3 ghostCol{0.96f, 0.96f, 0.99f};
+                glProgramUniform3fv(clayProgram_.id(), locClayBaseColor_, 1, glm::value_ptr(ghostCol));
+                glProgramUniform1f(clayProgram_.id(), locClayAlpha_, 0.34f);
+                glBindVertexArray(plate.layerGhostMesh.vao.id());
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(plate.layerGhostMesh.indexCount), GL_UNSIGNED_INT, nullptr);
+                stats.trianglesDrawn += plate.layerGhostMesh.indexCount / 3U;
+            }
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+        }
+
         // ---------------- Pass 1.585: flying 0.125m Teardown-style wood debris chips ----------------
         const auto debrisView = registry.view<const WoodDebris>();
         for (const auto [entity, deb] : debrisView.each()) {
@@ -3401,6 +3901,8 @@ RenderStats Renderer::renderFrame(
             terrainProgram_.id(), locTerrainLightSpace_, 1, GL_FALSE, glm::value_ptr(lightSpace));
         glProgramUniform1i(terrainProgram_.id(), locTerrainShadowsEnabled_, shadowsEnabled ? 1 : 0);
 
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
         glDisable(GL_CULL_FACE);
 
@@ -3811,10 +4313,19 @@ RenderStats Renderer::renderFrame(
     }
 
     if (brushRing.has_value() && brushRingVertCount_ > 0U) {
-        glm::mat4 model = glm::translate(glm::mat4{1.0f}, brushRing->center);
+        const f32 nLen = glm::length(brushRing->normal);
+        const glm::vec3 up = (nLen > 1e-4f) ? (brushRing->normal / nLen) : glm::vec3{0.0f, 1.0f, 0.0f};
+        const glm::vec3 ref = (std::abs(up.y) < 0.95f) ? glm::vec3{0.0f, 1.0f, 0.0f} : glm::vec3{1.0f, 0.0f, 0.0f};
+        const glm::vec3 right = glm::normalize(glm::cross(ref, up));
+        const glm::vec3 fwd = glm::normalize(glm::cross(up, right));
+        glm::mat4 rot{1.0f};
+        rot[0] = glm::vec4(right, 0.0f);
+        rot[1] = glm::vec4(up, 0.0f);
+        rot[2] = glm::vec4(fwd, 0.0f);
+        glm::mat4 model = glm::translate(glm::mat4{1.0f}, brushRing->center) * rot;
         model = glm::scale(model, glm::vec3{brushRing->radius, 1.0f, brushRing->radius});
         const glm::mat4 mvp = viewProj * model;
-        const glm::vec4 ringColor{brushRing->color, 0.85f};
+        const glm::vec4 ringColor{brushRing->color, 0.72f};
         glProgramUniformMatrix4fv(
             overlayProgram_.id(), locOverlayMvp_, 1, GL_FALSE, glm::value_ptr(mvp));
         glProgramUniform4fv(overlayProgram_.id(), locOverlayColor_, 1, glm::value_ptr(ringColor));
@@ -4162,8 +4673,8 @@ RenderStats Renderer::renderFrame(
     if (renderWorldScene && !drawMap && !menuOpen && !loadingOpen) {
         if (const auto* ctrl = registry.try_get<PlayerController>(cameraEntity)) {
             const auto& v = ctrl->vitals;
-            constexpr f32 kBarW = 196.0f;
-            constexpr f32 kBarH = 14.0f;
+            constexpr f32 kBarW = 228.0f;
+            constexpr f32 kBarH = 22.0f;
             constexpr f32 kBarGap = 6.0f;
             constexpr f32 kPad = 10.0f;
             constexpr f32 kPanelW = kBarW + kPad * 2.0f;
@@ -4186,7 +4697,7 @@ RenderStats Renderer::renderFrame(
                 }
                 char vBuf[32]{};
                 std::snprintf(vBuf, sizeof(vBuf), "%s %d", label, static_cast<int>(std::lround(val)));
-                appendTextString(uiFont_, uiVerts, bx + 6.0f, by + 2.5f, 0.90f, vBuf, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
+                appendTextString(uiFont_, uiVerts, bx + 8.0f, by + 4.5f, 1.45f, vBuf, glm::vec4{1.0f, 1.0f, 1.0f, 0.96f});
             };
             drawVitalBar(0, "HP",   v.health,  v.maxHealth,  glm::vec4{0.84f, 0.24f, 0.24f, 0.94f});
             drawVitalBar(1, "FOOD", v.hunger,  v.maxHunger,  glm::vec4{0.86f, 0.58f, 0.20f, 0.94f});
@@ -4456,10 +4967,10 @@ RenderStats Renderer::renderFrame(
         } else {
             std::snprintf(mBuf, sizeof(mBuf), "MOISTURE DEBUG [F9]");
         }
-        constexpr f32 kMScale = 1.05f;
+        constexpr f32 kMScale = 1.40f;
         const f32 textW = uiFont_.textWidth(mBuf, kMScale);
-        const f32 boxW = std::max(textW + 24.0f, 260.0f);
-        const f32 boxH = 44.0f;
+        const f32 boxW = std::max(textW + 28.0f, 290.0f);
+        const f32 boxH = 52.0f;
         const f32 bx = 14.0f;
         const f32 by = 14.0f;
         appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f, kFontSolidGlyph, kUiBorder);
@@ -4493,10 +5004,10 @@ RenderStats Renderer::renderFrame(
             const char* itemName = (drop.block == BlockId::Wood) ? "Wood" : "Item";
             char pBuf[64]{};
             std::snprintf(pBuf, sizeof(pBuf), "[F] Pick up %s x%d", itemName, drop.amount);
-            constexpr f32 kPScale = 1.05f;
+            constexpr f32 kPScale = 1.40f;
             const f32 tw = uiFont_.textWidth(pBuf, kPScale);
-            const f32 boxW = tw + 20.0f;
-            const f32 boxH = 26.0f;
+            const f32 boxW = tw + 24.0f;
+            const f32 boxH = 32.0f;
             const f32 bx = std::floor((vw - boxW) * 0.5f);
             const f32 by = std::floor(vh * 0.5f + 26.0f);
             appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f, kFontSolidGlyph, kUiBorder);
@@ -4511,10 +5022,10 @@ RenderStats Renderer::renderFrame(
         const char* pBuf = daylight.isMineLayer
             ? "[E] Return to Overworld"
             : "[E] Enter Mine  |  [Shift+X] Pick up";
-        constexpr f32 kPScale = 1.0f;
+        constexpr f32 kPScale = 1.40f;
         const f32 tw = uiFont_.textWidth(pBuf, kPScale);
-        const f32 boxW = tw + 20.0f;
-        const f32 boxH = 26.0f;
+        const f32 boxW = tw + 24.0f;
+        const f32 boxH = 32.0f;
         const f32 bx = std::floor((vw - boxW) * 0.5f);
         const f32 by = std::floor(vh * 0.5f + 56.0f);
         appendTextQuad(uiVerts, bx - 1.0f, by - 1.0f, boxW + 2.0f, boxH + 2.0f, kFontSolidGlyph, kUiBorder);
@@ -5276,6 +5787,7 @@ RenderStats Renderer::renderFrame(
         };
 
         drawMenuBtn(layout.playButtonRect, "PLAY", mainMenuUi->hoveredButton() == 0);
+        drawMenuBtn(layout.previewButtonRect, "PREVIEW", mainMenuUi->hoveredButton() == 6);
         drawMenuBtn(layout.prefabButtonRect, "PREFAB", mainMenuUi->hoveredButton() == 1);
         drawMenuBtn(layout.animationButtonRect, "ANIMATION", mainMenuUi->hoveredButton() == 2);
         drawMenuBtn(layout.skinButtonRect, "SKIN EDITOR", mainMenuUi->hoveredButton() == 3);
@@ -6208,6 +6720,327 @@ void Renderer::renderIsoMapPreview(const IsoMapView& view, i32 width, i32 height
                      "WASD / Arrows: Pan   |   Wheel: Zoom   |   [<] / [,]: Close   |   ESC: Close",
                      {0.76f, 0.76f, 0.78f, 0.88f});
     flushVerts();
+
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
+    glBindVertexArray(0);
+}
+
+void Renderer::uploadPlanetDemTexture(const EarthDemSource& dem) {
+    if (!dem.hasDemData() || dem.rawSamples().empty()) {
+        planetDemUploaded_ = false;
+        return;
+    }
+    gl::Texture tex = gl::createTexture(GL_TEXTURE_2D);
+    glTextureStorage2D(tex.id(), 1, GL_R16, dem.width(), dem.height());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+    glTextureSubImage2D(
+        tex.id(), 0, 0, 0,
+        dem.width(), dem.height(),
+        GL_RED, GL_UNSIGNED_SHORT,
+        dem.rawSamples().data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTextureParameteri(tex.id(), GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTextureParameteri(tex.id(), GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(tex.id(), GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTextureParameteri(tex.id(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    planetDemTex_ = std::move(tex);
+    planetDemMinElev_ = static_cast<f32>(dem.minElevMeters());
+    planetDemMaxElev_ = static_cast<f32>(dem.maxElevMeters());
+    planetDemUploaded_ = true;
+}
+
+void Renderer::uploadPlanetHiDemTile(const Etopo15sTile& tile) {
+    if (tile.samples.empty()) {
+        planetHiDemUploaded_ = false;
+        return;
+    }
+    if (planetHiDemUploaded_ && planetHiDemUploadedGen_ == tile.generation) {
+        return;
+    }
+    if (planetHiDemTex_.id() == 0U) {
+        gl::Texture tex = gl::createTexture(GL_TEXTURE_2D);
+        glTextureStorage2D(tex.id(), 1, GL_R16, Etopo15sTile::kWidth, Etopo15sTile::kHeight);
+        glTextureParameteri(tex.id(), GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(tex.id(), GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(tex.id(), GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTextureParameteri(tex.id(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        planetHiDemTex_ = std::move(tex);
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+    glTextureSubImage2D(
+        planetHiDemTex_.id(), 0, 0, 0,
+        Etopo15sTile::kWidth, Etopo15sTile::kHeight,
+        GL_RED, GL_UNSIGNED_SHORT,
+        tile.samples.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    constexpr f64 kDeg = kPi64 / 180.0;
+    planetHiDemBounds_ = glm::vec4{
+        static_cast<f32>(static_cast<f64>(tile.lonMinDeg) * kDeg),
+        static_cast<f32>(static_cast<f64>(tile.latMaxDeg - 15) * kDeg),
+        static_cast<f32>(static_cast<f64>(tile.lonMinDeg + 15) * kDeg),
+        static_cast<f32>(static_cast<f64>(tile.latMaxDeg) * kDeg),
+    };
+    planetHiDemUploadedGen_ = tile.generation;
+    planetHiDemUploaded_ = true;
+}
+
+void Renderer::clearPlanetHiDemTile() noexcept {
+    planetHiDemUploaded_ = false;
+    planetHiDemUploadedGen_ = 0U;
+}
+
+void Renderer::renderPlanetOrbit(
+    const TerrainChunkGpuMesh& planetMesh,
+    const glm::mat4& viewProj,
+    const glm::vec3& planetCenterRel,
+    const glm::vec3& cameraRelPos,
+    const glm::vec3& sunDir,
+    const PlanetOrbitHud& hud,
+    i32 width,
+    i32 height,
+    const PlanetSurfaceOverlay* surfaceOverlay) const {
+    const i32 w = std::max(width, 1);
+    const i32 h = std::max(height, 1);
+    const f32 fw = static_cast<f32>(w);
+    const f32 fh = static_cast<f32>(h);
+
+    glViewport(0, 0, w, h);
+    // Deep orbital space backdrop transitioning cleanly into sky-blue atmosphere near ground
+    const f32 atmoFade = std::clamp(static_cast<f32>(1.0 - hud.altitudeKm / 120.0), 0.0f, 1.0f);
+    glClearColor(
+        0.01f + 0.34f * atmoFade,
+        0.015f + 0.56f * atmoFade,
+        0.03f + 0.84f * atmoFade,
+        1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_CULL_FACE);
+    glPolygonMode(GL_FRONT_AND_BACK, hud.wireframe ? GL_LINE : GL_FILL);
+
+    glUseProgram(planetProgram_.id());
+    glProgramUniformMatrix4fv(planetProgram_.id(), locPlanetViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+    glProgramUniform3fv(planetProgram_.id(), locPlanetOffset_, 1, glm::value_ptr(planetCenterRel));
+    glProgramUniform3fv(planetProgram_.id(), locPlanetCameraRelPos_, 1, glm::value_ptr(cameraRelPos));
+    glProgramUniform3fv(planetProgram_.id(), locPlanetSunDir_, 1, glm::value_ptr(sunDir));
+    glProgramUniform1i(planetProgram_.id(), locPlanetWireframe_, hud.wireframe ? 1 : 0);
+    const bool useDemTex = planetDemUploaded_ && planetDemTex_.id() != 0U;
+    if (locPlanetHasDemTex_ >= 0) {
+        glProgramUniform1i(planetProgram_.id(), locPlanetHasDemTex_, useDemTex ? 1 : 0);
+    }
+    if (locPlanetAltitudeKm_ >= 0) {
+        glProgramUniform1f(planetProgram_.id(), locPlanetAltitudeKm_, static_cast<f32>(hud.altitudeKm));
+    }
+    if (locPlanetDemMinElev_ >= 0) {
+        glProgramUniform1f(planetProgram_.id(), locPlanetDemMinElev_, planetDemMinElev_);
+    }
+    if (locPlanetDemMaxElev_ >= 0) {
+        glProgramUniform1f(planetProgram_.id(), locPlanetDemMaxElev_, planetDemMaxElev_);
+    }
+    const bool hideCore = surfaceOverlay != nullptr && surfaceOverlay->patchAlpha >= 0.99f;
+    if (locPlanetPatchActive_ >= 0) {
+        glProgramUniform1i(planetProgram_.id(), locPlanetPatchActive_, hideCore ? 1 : 0);
+    }
+    if (locPlanetPatchCenterRel_ >= 0 && surfaceOverlay != nullptr) {
+        glProgramUniform3fv(planetProgram_.id(), locPlanetPatchCenterRel_, 1, glm::value_ptr(surfaceOverlay->patchOffsetRel));
+    }
+    if (locPlanetCoreHideRadius_ >= 0 && surfaceOverlay != nullptr) {
+        glProgramUniform1f(planetProgram_.id(), locPlanetCoreHideRadius_, std::max(0.0f, surfaceOverlay->coreHalfExtentM - 4.0f));
+    }
+    if (useDemTex) {
+        glBindTextureUnit(0, planetDemTex_.id());
+    }
+    const bool useHiDem = planetHiDemUploaded_ && planetHiDemTex_.id() != 0U;
+    if (locPlanetHasHiDemTex_ >= 0) {
+        glProgramUniform1i(planetProgram_.id(), locPlanetHasHiDemTex_, useHiDem ? 1 : 0);
+    }
+    if (locPlanetHiDemBounds_ >= 0 && useHiDem) {
+        glProgramUniform4fv(planetProgram_.id(), locPlanetHiDemBounds_, 1, glm::value_ptr(planetHiDemBounds_));
+    }
+    if (useHiDem) {
+        glBindTextureUnit(1, planetHiDemTex_.id());
+    }
+
+    // Watertight planet surface pass (per-pixel DEM coastlines + bathymetry when DEM texture is bound!)
+    if (!planetMesh.terrain.empty()) {
+        glDisable(GL_BLEND);
+        glProgramUniform1i(planetProgram_.id(), locPlanetIsWaterPass_, 0);
+        glBindVertexArray(planetMesh.terrain.vao.id());
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(planetMesh.terrain.indexCount), GL_UNSIGNED_INT, nullptr);
+    }
+
+    // Legacy spherical sea-level water shell pass only when no GPU DEM texture is uploaded
+    if (!useDemTex && !planetMesh.water.empty()) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glProgramUniform1i(planetProgram_.id(), locPlanetIsWaterPass_, 1);
+        glBindVertexArray(planetMesh.water.vao.id());
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(planetMesh.water.indexCount), GL_UNSIGNED_INT, nullptr);
+    }
+
+    // Seamless < 2.2 km Real 3D Surface Nets Voxel Terrain + curved outer skirt
+    if (surfaceOverlay != nullptr && surfaceOverlay->patchAlpha > 0.01f) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthFunc(GL_LEQUAL);
+        glUseProgram(planetSurfaceProgram_.id());
+        glProgramUniformMatrix4fv(planetSurfaceProgram_.id(), locPSurfViewProj_, 1, GL_FALSE, glm::value_ptr(viewProj));
+        glProgramUniform3fv(planetSurfaceProgram_.id(), locPSurfPatchOffset_, 1, glm::value_ptr(surfaceOverlay->patchOffsetRel));
+        glProgramUniform3fv(planetSurfaceProgram_.id(), locPSurfPlanetCenter_, 1, glm::value_ptr(planetCenterRel));
+        glProgramUniform3fv(planetSurfaceProgram_.id(), locPSurfCameraRelPos_, 1, glm::value_ptr(cameraRelPos));
+        glProgramUniform3fv(planetSurfaceProgram_.id(), locPSurfSunDir_, 1, glm::value_ptr(sunDir));
+        glProgramUniform1f(planetSurfaceProgram_.id(), locPSurfPatchAlpha_, surfaceOverlay->patchAlpha);
+        glProgramUniform1f(planetSurfaceProgram_.id(), locPSurfSkirtRadius_, surfaceOverlay->skirtRadiusM);
+        if (locPSurfCoreHalfExtent_ >= 0) {
+            glProgramUniform1f(planetSurfaceProgram_.id(), locPSurfCoreHalfExtent_, surfaceOverlay->coreHalfExtentM);
+        }
+        glProgramUniform1f(planetSurfaceProgram_.id(), locPSurfTimeSec_, surfaceOverlay->timeSec);
+        glProgramUniform1i(planetSurfaceProgram_.id(), locPSurfWireframe_, hud.wireframe ? 1 : 0);
+
+        // Seamless curved outer DEM + micro-relief skirt ring
+        if (surfaceOverlay->skirtMesh != nullptr && !surfaceOverlay->skirtMesh->terrain.empty()) {
+            glProgramUniform1i(planetSurfaceProgram_.id(), locPSurfIsWaterPass_, 0);
+            glBindVertexArray(surfaceOverlay->skirtMesh->terrain.vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(surfaceOverlay->skirtMesh->terrain.indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+        }
+        // Real 1m 3D Surface Nets voxel core (overhangs, caves, strata)
+        if (surfaceOverlay->voxelMesh != nullptr && !surfaceOverlay->voxelMesh->terrain.empty()) {
+            if (surfaceOverlay->patchAlpha >= 0.99f) {
+                glDisable(GL_BLEND);
+            } else {
+                glEnable(GL_BLEND);
+            }
+            glProgramUniform1i(planetSurfaceProgram_.id(), locPSurfIsWaterPass_, 0);
+            glBindVertexArray(surfaceOverlay->voxelMesh->terrain.vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(surfaceOverlay->voxelMesh->terrain.indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+        }
+        // Sea-level water surface clipped to underwater voxel columns
+        if (surfaceOverlay->voxelMesh != nullptr && !surfaceOverlay->voxelMesh->water.empty()) {
+            glEnable(GL_BLEND);
+            glProgramUniform1i(planetSurfaceProgram_.id(), locPSurfIsWaterPass_, 1);
+            glBindVertexArray(surfaceOverlay->voxelMesh->water.vao.id());
+            glDrawElements(
+                GL_TRIANGLES,
+                static_cast<GLsizei>(surfaceOverlay->voxelMesh->water.indexCount),
+                GL_UNSIGNED_INT,
+                nullptr);
+        }
+        glDepthFunc(GL_LESS);
+    }
+
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glBindVertexArray(0);
+
+    // Unified monochrome HUD overlay (AGENTS.md §6)
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    std::vector<TextVertex> verts;
+    verts.reserve(1280);
+    const glm::vec4 bg{0.02f, 0.02f, 0.03f, 0.78f};
+    const glm::vec4 border{1.0f, 1.0f, 1.0f, 0.24f};
+    const glm::vec4 textPrimary{1.0f, 1.0f, 1.0f, 0.96f};
+    const glm::vec4 textMuted{0.76f, 0.76f, 0.78f, 0.88f};
+
+    auto pushBox = [&](f32 x, f32 y, f32 bw, f32 bh) {
+        appendTextQuad(verts, x, y, bw, bh, kFontSolidGlyph, bg);
+        appendTextQuad(verts, x, y, bw, 1.0f, kFontSolidGlyph, border);
+        appendTextQuad(verts, x, y + bh - 1.0f, bw, 1.0f, kFontSolidGlyph, border);
+        appendTextQuad(verts, x, y, 1.0f, bh, kFontSolidGlyph, border);
+        appendTextQuad(verts, x + bw - 1.0f, y, 1.0f, bh, kFontSolidGlyph, border);
+    };
+
+    const char* modeLabel = hud.grounded
+        ? "GROUNDED - SURFACE NETS VOXELS"
+        : (hud.surfaceNetsActive
+            ? "SURFACE NETS + ETOPO2v2c DEM"
+            : (hud.usingDem ? "16-bit ETOPO2v2c DEM" : "3D Procedural"));
+    char line1[192]{};
+    if (hud.hiDemTileKey != nullptr && hud.hiDemTileCount > 0U) {
+        std::snprintf(
+            line1, sizeof(line1),
+            "EARTH PREVIEW  R=6,371 km  [%s | 15s:%s (%zu/288)]",
+            modeLabel, hud.hiDemTileKey, hud.hiDemTileCount);
+    } else {
+        std::snprintf(line1, sizeof(line1), "EARTH PREVIEW  R=6,371 km  [%s]", modeLabel);
+    }
+    char line2[160]{};
+    if (hud.altitudeKm < 10.0) {
+        std::snprintf(
+            line2, sizeof(line2),
+            "ALT: %.0f m   |   GND: %+.0f m   |   LAT: %+.4f  LON: %+.4f",
+            hud.altitudeKm * 1000.0, hud.groundElevM, hud.latDeg, hud.lonDeg);
+    } else {
+        std::snprintf(
+            line2, sizeof(line2),
+            "ALT: %.1f km   |   GND: %+.0f m   |   LAT: %+.2f  LON: %+.2f",
+            hud.altitudeKm, hud.groundElevM, hud.latDeg, hud.lonDeg);
+    }
+    char line3[160]{};
+    std::snprintf(
+        line3, sizeof(line3),
+        "TILT: %.0f deg   |   HDG: %.0f deg   |   LOD: %zu (d%d)   |   Tris: %u   |   Wire: %s",
+        hud.tiltDeg, hud.headingDeg, hud.leafCount, hud.maxDepth, hud.triangles, hud.wireframe ? "ON" : "OFF");
+
+    pushBox(18.0f, 18.0f, 680.0f, 88.0f);
+    appendTextString(uiFont_, verts, 30.0f, 30.0f, 1.25f, line1, textPrimary);
+    appendTextString(uiFont_, verts, 30.0f, 56.0f, 1.12f, line2, textPrimary);
+    appendTextString(uiFont_, verts, 30.0f, 80.0f, 1.02f, line3, textMuted);
+
+    // Subtle center reticle (solid crosshair when grounded, soft ring guide in Google Earth view)
+    const f32 cx = std::floor(fw * 0.5f);
+    const f32 cy = std::floor(fh * 0.5f);
+    const glm::vec4 retCol{1.0f, 1.0f, 1.0f, hud.grounded ? 0.85f : 0.42f};
+    appendTextQuad(verts, cx - 7.0f, cy - 0.5f, 5.0f, 1.0f, kFontSolidGlyph, retCol);
+    appendTextQuad(verts, cx + 2.0f, cy - 0.5f, 5.0f, 1.0f, kFontSolidGlyph, retCol);
+    appendTextQuad(verts, cx - 0.5f, cy - 7.0f, 1.0f, 5.0f, kFontSolidGlyph, retCol);
+    appendTextQuad(verts, cx - 0.5f, cy + 2.0f, 1.0f, 5.0f, kFontSolidGlyph, retCol);
+
+    // Prompt pill when close enough to land directly on real Surface Nets terrain
+    if (hud.canLand && !hud.grounded) {
+        const f32 pillW = 310.0f;
+        pushBox((fw - pillW) * 0.5f, fh - 86.0f, pillW, 30.0f);
+        appendTextString(
+            uiFont_, verts,
+            (fw - pillW) * 0.5f + 16.0f, fh - 78.0f, 1.10f,
+            "[ENTER]  LAND & WALK ON TERRAIN",
+            textPrimary);
+    }
+
+    const char* footer = hud.grounded
+        ? "WASD: Walk  |  Shift: Sprint  |  Space: Jump  |  Mouse: Look  |  X: Wire  |  ENTER/ESC: Lift Off"
+        : "LMB/WASD: Pan  |  RMB: Tilt  |  Wheel: Zoom  |  1:Inthanon 2:Fuji 3:Everest 4:Alps 5:Bangkok  |  ESC: Back";
+    const f32 footerW = 940.0f;
+    pushBox((fw - footerW) * 0.5f, fh - 46.0f, footerW, 30.0f);
+    appendTextString(
+        uiFont_, verts,
+        (fw - footerW) * 0.5f + 16.0f, fh - 38.0f, 1.02f,
+        footer,
+        textPrimary);
+
+    if (!verts.empty()) {
+        glNamedBufferSubData(
+            textVbo_.id(), 0,
+            static_cast<GLsizeiptr>(verts.size() * sizeof(TextVertex)),
+            verts.data());
+        glUseProgram(textProgram_.id());
+        glProgramUniform2f(textProgram_.id(), locTextViewport_, fw, fh);
+        glBindTextureUnit(0, fontTexture_.id());
+        glBindVertexArray(textVao_.id());
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(verts.size()));
+    }
 
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);

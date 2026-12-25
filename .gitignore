@@ -23,6 +23,9 @@ compile_commands.json
 *.a
 *.lib
 
+# Large local real-Earth DEM tile cache (~7.1 GB ETOPO 2022 15s)
+/data/dem_etopo15s/
+
 # OS files
 .DS_Store
 Thumbs.db

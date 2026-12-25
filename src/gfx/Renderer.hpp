@@ -16,8 +16,13 @@
 #include "gfx/GlHandle.hpp"
 #include "gfx/TextureLoader.hpp"
 #include "gfx/UiFont.hpp"
+#include "world/AnimationSystem.hpp"
+#include "world/BbModelSystem.hpp"
+#include "world/ClayFormingSystem.hpp"
 #include "world/ChunkMesher.hpp"
 #include "world/ColonySystem.hpp"
+#include "world/EarthDemLoader.hpp"
+#include "world/Etopo15sTileStore.hpp"
 #include "world/HeightmapMesher.hpp"
 #include "world/RiverSystem.hpp"
 #include "world/WaterwheelSystem.hpp"
@@ -65,6 +70,7 @@ struct BrushRingOverlay {
     glm::vec3 center{0.0f};
     f32 radius = 2.5f;
     glm::vec3 color{1.0f, 0.88f, 0.35f};
+    glm::vec3 normal{0.0f, 1.0f, 0.0f};
 };
 
 struct BuildGhostOverlay {
@@ -115,6 +121,35 @@ struct PrefabBoundsOverlay {
     glm::vec3 worldMax{0.0f};
 };
 
+struct PlanetOrbitHud {
+    f64 altitudeKm = 0.0;
+    f64 groundElevM = 0.0;
+    f64 latDeg = 0.0;
+    f64 lonDeg = 0.0;
+    f64 tiltDeg = 0.0;
+    f64 headingDeg = 0.0;
+    std::size_t leafCount = 0;
+    i32 maxDepth = 0;
+    u32 triangles = 0;
+    bool wireframe = false;
+    bool usingDem = false;
+    bool surfaceNetsActive = false;
+    bool canLand = false;
+    bool grounded = false;
+    const char* hiDemTileKey = nullptr;
+    std::size_t hiDemTileCount = 0;
+};
+
+struct PlanetSurfaceOverlay {
+    const TerrainChunkGpuMesh* voxelMesh = nullptr;
+    const TerrainChunkGpuMesh* skirtMesh = nullptr;
+    glm::vec3 patchOffsetRel{0.0f};
+    f32 patchAlpha = 0.0f;
+    f32 coreHalfExtentM = 64.0f;
+    f32 skirtRadiusM = 1800.0f;
+    f32 timeSec = 0.0f;
+};
+
 /// Main-thread OpenGL 4.6 DSA renderer with 3D view-frustum culling,
 /// block selection outline, and HUD crosshair.
 /// All methods MUST be called on the thread owning the OpenGL context.
@@ -133,6 +168,19 @@ public:
     void renderAnimationEditor(const AnimationEditor& editor, i32 width, i32 height, const std::string& number,
         std::optional<std::size_t> imported = std::nullopt) const;
     void renderIsoMapPreview(const IsoMapView& view, i32 width, i32 height) const;
+    void uploadPlanetDemTexture(const EarthDemSource& dem);
+    void uploadPlanetHiDemTile(const Etopo15sTile& tile);
+    void clearPlanetHiDemTile() noexcept;
+    void renderPlanetOrbit(
+        const TerrainChunkGpuMesh& planetMesh,
+        const glm::mat4& viewProj,
+        const glm::vec3& planetCenterRel,
+        const glm::vec3& cameraRelPos,
+        const glm::vec3& sunDir,
+        const PlanetOrbitHud& hud,
+        i32 width,
+        i32 height,
+        const PlanetSurfaceOverlay* surfaceOverlay = nullptr) const;
 
     /// Re-reads assets/textures/foliage_*.png and re-uploads the texture array (F5).
     void reloadFoliageTextures();
@@ -149,6 +197,7 @@ public:
     /// Uploads a carved 0.125m micro-voxel build piece mesh into GPU buffers (DSA).
     [[nodiscard]] BuildPieceGpuMesh uploadBuildPieceMesh(const BuildPieceMeshData& meshData) const;
     [[nodiscard]] SlicedMeshGpu uploadSlicedMesh(const SliceMesh& meshData) const;
+    [[nodiscard]] ClayMeshGpu uploadClayMesh(const ClayMeshData& meshData) const;
 
     /// Uploads or updates the 2D RGBA8 top-down map texture on the main thread.
     void updateMapTexture(i32 width, i32 height, const u8* rgbaPixels);
@@ -383,6 +432,85 @@ private:
     GLint locShadowTreeIsFoliage_ = -1;
     gl::Framebuffer shadowFbo_;
     gl::Texture shadowDepthTex_;
+
+    struct BbModelGpu {
+        BbModel cpu;
+        gl::VertexArray vao;
+        gl::Buffer vbo;
+        gl::Buffer ebo;
+        gl::Texture texture;
+        u32 indexCount = 0;
+        std::array<i32, 4> stateAnimIdx{{-1, -1, -1, -1}}; // idle, walk, run, eat
+        [[nodiscard]] bool valid() const noexcept { return indexCount > 0U && texture.id() != 0U; }
+    };
+    gl::Program animalProgram_;
+    GLint locAnimalViewProj_ = -1;
+    GLint locAnimalModel_ = -1;
+    GLint locAnimalBones_ = -1;
+    GLint locAnimalTex_ = -1;
+    GLint locAnimalCameraPos_ = -1;
+    GLint locAnimalSkyColor_ = -1;
+    GLint locAnimalSunDir_ = -1;
+    GLint locAnimalSunIntensity_ = -1;
+    GLint locAnimalFogStart_ = -1;
+    GLint locAnimalFogEnd_ = -1;
+    GLint locAnimalSkyLight_ = -1;
+    GLint locAnimalBlockLight_ = -1;
+    std::array<BbModelGpu, 2> animalModels_; // 0=Deer, 1=Rabbit
+    mutable std::vector<glm::mat4> animalBoneScratch_;
+
+    gl::Program clayProgram_;
+    GLint locClayViewProj_ = -1;
+    GLint locClayModel_ = -1;
+    GLint locClayBaseColor_ = -1;
+    GLint locClayAlpha_ = -1;
+    GLint locClayCameraPos_ = -1;
+    GLint locClaySkyColor_ = -1;
+    GLint locClaySunDir_ = -1;
+    GLint locClaySunIntensity_ = -1;
+    GLint locClayFogStart_ = -1;
+    GLint locClayFogEnd_ = -1;
+    std::array<ClayMeshGpu, kClayRecipeCount> clayGhostMeshes_{};
+
+    gl::Program planetProgram_;
+    GLint locPlanetViewProj_ = -1;
+    GLint locPlanetOffset_ = -1;
+    GLint locPlanetCameraRelPos_ = -1;
+    GLint locPlanetSunDir_ = -1;
+    GLint locPlanetIsWaterPass_ = -1;
+    GLint locPlanetWireframe_ = -1;
+    GLint locPlanetHasDemTex_ = -1;
+    GLint locPlanetAltitudeKm_ = -1;
+    GLint locPlanetDemMinElev_ = -1;
+    GLint locPlanetDemMaxElev_ = -1;
+    GLint locPlanetDemTex_ = -1;
+    GLint locPlanetHasHiDemTex_ = -1;
+    GLint locPlanetHiDemBounds_ = -1;
+    GLint locPlanetHiDemTex_ = -1;
+    GLint locPlanetPatchActive_ = -1;
+    GLint locPlanetPatchCenterRel_ = -1;
+    GLint locPlanetCoreHideRadius_ = -1;
+    gl::Texture planetDemTex_;
+    gl::Texture planetHiDemTex_;
+    glm::vec4 planetHiDemBounds_{0.0f};
+    u64 planetHiDemUploadedGen_ = 0U;
+    bool planetHiDemUploaded_ = false;
+    f32 planetDemMinElev_ = -11000.0f;
+    f32 planetDemMaxElev_ = 8850.0f;
+    bool planetDemUploaded_ = false;
+
+    gl::Program planetSurfaceProgram_;
+    GLint locPSurfViewProj_ = -1;
+    GLint locPSurfPatchOffset_ = -1;
+    GLint locPSurfPlanetCenter_ = -1;
+    GLint locPSurfCameraRelPos_ = -1;
+    GLint locPSurfSunDir_ = -1;
+    GLint locPSurfPatchAlpha_ = -1;
+    GLint locPSurfSkirtRadius_ = -1;
+    GLint locPSurfCoreHalfExtent_ = -1;
+    GLint locPSurfTimeSec_ = -1;
+    GLint locPSurfIsWaterPass_ = -1;
+    GLint locPSurfWireframe_ = -1;
 
     glm::vec3 skyColor_{0.56f, 0.78f, 0.96f};
 };

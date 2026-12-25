@@ -13,11 +13,13 @@ enum class MainMenuAction : u8 {
     AnimationEditor = 4,
     SkinEditor = 5,
     AssetBrowser = 6,
+    PlanetPreview = 7,
 };
 
 struct MainMenuLayout {
     UiRect panelRect{};
     UiRect playButtonRect{};
+    UiRect previewButtonRect{};
     UiRect prefabButtonRect{};
     UiRect exitButtonRect{};
     UiRect animationButtonRect{};

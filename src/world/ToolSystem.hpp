@@ -53,7 +53,7 @@ enum class HoldStyle : u8 {
         case 2U: return ToolType::Shovel;
         case 3U: return ToolType::Chisel;
         case 4U: return ToolType::CratePlacer;
-        case 5U: return ToolType::Waterwheel;
+        case 5U: return ToolType::None; // Waterwheel disabled temporarily
         case 6U: return ToolType::MineShaft;
         case 7U: return ToolType::Torch;
         default: return ToolType::None;
@@ -115,9 +115,72 @@ enum class HoldStyle : u8 {
     }
 }
 
+/// Material digging class: determines which tool carves a block and how fast.
+enum class DigClass : u8 {
+    None = 0,
+    Dirt = 1,   // Shovel is strong, Pickaxe is weak
+    Stone = 2,  // Pickaxe is strong, Shovel cannot dig
+    Wood = 3,   // Axe is strong
+    Bedrock = 4,// Unbreakable
+};
+
+[[nodiscard]] constexpr DigClass blockDigClass(BlockId id) noexcept {
+    switch (baseBlock(id)) {
+        case BlockId::Dirt:
+        case BlockId::Grass:
+        case BlockId::Sand:
+        case BlockId::Gravel:
+        case BlockId::Clay:
+        case BlockId::Farmland:
+        case BlockId::FarmlandWet:
+            return DigClass::Dirt;
+        case BlockId::Stone:
+        case BlockId::DeepStone:
+        case BlockId::OreCopper:
+        case BlockId::OreIron:
+        case BlockId::OreCoal:
+        case BlockId::OreTin:
+        case BlockId::OreSilver:
+        case BlockId::OreGold:
+            return DigClass::Stone;
+        case BlockId::Wood:
+            return DigClass::Wood;
+        case BlockId::Bedrock:
+            return DigClass::Bedrock;
+        default:
+            return DigClass::None;
+    }
+}
+
+/// How much carve progress [0..255] one swing adds to `block` with `tool`.
+/// 0 = this tool cannot dig this material. Values ~96..128 break a block in 2-3 hits.
+[[nodiscard]] constexpr u8 toolCarveAmount(ToolType tool, BlockId block) noexcept {
+    if (baseBlock(block) == BlockId::Air) {
+        return 0U;
+    }
+    const DigClass cls = blockDigClass(block);
+    if (cls == DigClass::Bedrock) {
+        return 0U;
+    }
+    if (tool == ToolType::Shovel) {
+        if (cls == DigClass::Dirt) return 96U;    // strong on soil
+        if (cls == DigClass::Stone) return 0U;    // cannot dig rock
+        return 24U;
+    }
+    if (tool == ToolType::Pickaxe) {
+        if (cls == DigClass::Stone) return 128U;  // strong on rock
+        if (cls == DigClass::Dirt) return 40U;    // weak on soil
+        return 56U;
+    }
+    if (tool == ToolType::Axe) {
+        return (cls == DigClass::Wood) ? 128U : 32U;
+    }
+    return 48U; // bare hands
+}
+
 /// Pure-CPU material bag carried by the player (used directly by Build Mode & Storage Crates).
 struct PlayerMaterials {
-    static constexpr std::size_t kResourceCount = 14;
+    static constexpr std::size_t kResourceCount = 27;
     std::array<i32, kResourceCount> counts{};
 
     [[nodiscard]] i32 get(ResourceId id) const noexcept {
@@ -174,6 +237,8 @@ struct PlayerMaterials {
         set(ResourceId::SilverOre, 999);
         set(ResourceId::GoldOre, 999);
         set(ResourceId::Food, 999);
+        set(ResourceId::Clay, 999);
+        set(ResourceId::FiredBrick, 999);
     }
 };
 

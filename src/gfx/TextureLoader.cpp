@@ -1,5 +1,6 @@
 #include "gfx/TextureLoader.hpp"
 
+#include <SDL3/SDL_iostream.h>
 #include <SDL3/SDL_pixels.h>
 
 #include <algorithm>
@@ -511,6 +512,50 @@ gl::Texture loadRgbaTexture2D(
     glTextureParameteri(texture.id(), GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTextureParameteri(texture.id(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     return texture;
+}
+
+gl::Texture loadRgbaTexture2DFromMemory(
+    const std::vector<u8>& pngBytes,
+    bool pixelArtFilter) {
+    if (pngBytes.empty()) {
+        return {};
+    }
+    SDL_IOStream* io = SDL_IOFromConstMem(pngBytes.data(), pngBytes.size());
+    if (io == nullptr) {
+        return {};
+    }
+    UniqueSdlSurface loaded(SDL_LoadPNG_IO(io, true));
+    if (!loaded) {
+        return {};
+    }
+    UniqueSdlSurface converted(SDL_ConvertSurface(loaded.get(), SDL_PIXELFORMAT_RGBA32));
+    if (!converted) {
+        return {};
+    }
+    const i32 w = converted->w;
+    const i32 h = converted->h;
+    if (w <= 0 || h <= 0) {
+        return {};
+    }
+    std::vector<u8> pixels(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U);
+    const auto* srcBytes = static_cast<const u8*>(converted->pixels);
+    const std::size_t rowBytes = static_cast<std::size_t>(w) * 4U;
+    for (i32 y = 0; y < h; ++y) {
+        std::copy_n(
+            srcBytes + static_cast<std::size_t>(y) * static_cast<std::size_t>(converted->pitch),
+            rowBytes,
+            pixels.data() + static_cast<std::size_t>(y) * rowBytes);
+    }
+
+    gl::Texture tex = gl::createTexture(GL_TEXTURE_2D);
+    glTextureStorage2D(tex.id(), 1, GL_RGBA8, w, h);
+    glTextureSubImage2D(tex.id(), 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    const GLint filter = pixelArtFilter ? GL_NEAREST : GL_LINEAR;
+    glTextureParameteri(tex.id(), GL_TEXTURE_MIN_FILTER, filter);
+    glTextureParameteri(tex.id(), GL_TEXTURE_MAG_FILTER, filter);
+    glTextureParameteri(tex.id(), GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTextureParameteri(tex.id(), GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return tex;
 }
 
 } // namespace voxel

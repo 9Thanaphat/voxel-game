@@ -1,10 +1,12 @@
 #pragma once
 
 #include "core/Types.hpp"
+#include "world/VoronoiFracture.hpp"
 
 #include <array>
 #include <cassert>
 #include <memory>
+#include <unordered_map>
 
 namespace voxel {
 
@@ -107,6 +109,107 @@ public:
         }
     }
 
+    /// Lazy water mass [0..255] per voxel for Mass-Conserving 3D Voxel Water.
+    /// Zero heap memory is allocated for chunks without water.
+    [[nodiscard]] bool hasWaterMassStorage() const noexcept { return waterMass_ != nullptr; }
+    [[nodiscard]] u8 getWaterMass(i32 x, i32 y, i32 z) const noexcept {
+        if (!inBounds(x, y, z)) {
+            return 0U;
+        }
+        if (!waterMass_) {
+            return (baseBlock(get(x, y, z)) == BlockId::Water) ? 255U : 0U;
+        }
+        return (*waterMass_)[index(x, y, z)];
+    }
+    void setWaterMass(i32 x, i32 y, i32 z, u8 mass) {
+        assert(inBounds(x, y, z));
+        if (mass == 0U) {
+            if (waterMass_) {
+                (*waterMass_)[index(x, y, z)] = 0U;
+            }
+            if (baseBlock(get(x, y, z)) == BlockId::Water) {
+                set(x, y, z, BlockId::Air);
+            }
+            return;
+        }
+        if (!waterMass_) {
+            waterMass_ = std::make_unique<WaterMassArray>();
+            waterMass_->fill(0U);
+            // Seed existing uniform/dense Water blocks as full 255 mass.
+            for (i32 py = 0; py < kChunkSize; ++py) {
+                for (i32 pz = 0; pz < kChunkSize; ++pz) {
+                    for (i32 px = 0; px < kChunkSize; ++px) {
+                        if (baseBlock(get(px, py, pz)) == BlockId::Water) {
+                            (*waterMass_)[index(px, py, pz)] = 255U;
+                        }
+                    }
+                }
+            }
+        }
+        (*waterMass_)[index(x, y, z)] = mass;
+        set(x, y, z, BlockId::Water);
+    }
+
+    /// Lazy per-voxel carve amount [0..255] for Astroneer-style gradual digging.
+    /// 0 = intact block, 255 = fully carved away. Zero heap for untouched chunks.
+    [[nodiscard]] bool hasCarveStorage() const noexcept { return carve_ != nullptr; }
+    [[nodiscard]] u8 getCarve(i32 x, i32 y, i32 z) const noexcept {
+        if (!inBounds(x, y, z) || !carve_) {
+            return 0U;
+        }
+        return (*carve_)[index(x, y, z)];
+    }
+    void setCarve(i32 x, i32 y, i32 z, u8 amount) {
+        assert(inBounds(x, y, z));
+        if (!carve_) {
+            if (amount == 0U) {
+                return;
+            }
+            carve_ = std::make_unique<CarveArray>();
+            carve_->fill(0U);
+        }
+        (*carve_)[index(x, y, z)] = amount;
+    }
+
+    /// Lazy sparse per-block persistent 3D Voronoi fracture state.
+    /// Zero heap memory is allocated for untouched chunks!
+    using VoronoiStateMap = std::unordered_map<u16, BlockVoronoiState>;
+    [[nodiscard]] bool hasVoronoiStates() const noexcept { return voronoi_ != nullptr && !voronoi_->empty(); }
+    [[nodiscard]] const VoronoiStateMap* voronoiStates() const noexcept { return voronoi_.get(); }
+    [[nodiscard]] BlockVoronoiState getVoronoiState(i32 x, i32 y, i32 z) const noexcept {
+        if (!inBounds(x, y, z) || !voronoi_) {
+            return BlockVoronoiState{};
+        }
+        const auto it = voronoi_->find(static_cast<u16>(index(x, y, z)));
+        return (it != voronoi_->end()) ? it->second : BlockVoronoiState{};
+    }
+    void setVoronoiState(i32 x, i32 y, i32 z, const BlockVoronoiState& state) {
+        assert(inBounds(x, y, z));
+        const u16 key = static_cast<u16>(index(x, y, z));
+        if (state.intact()) {
+            if (voronoi_) {
+                voronoi_->erase(key);
+                if (voronoi_->empty()) {
+                    voronoi_.reset();
+                }
+            }
+            return;
+        }
+        if (!voronoi_) {
+            voronoi_ = std::make_unique<VoronoiStateMap>();
+        }
+        (*voronoi_)[key] = state;
+    }
+    void clearVoronoiState(i32 x, i32 y, i32 z) noexcept {
+        if (!inBounds(x, y, z) || !voronoi_) {
+            return;
+        }
+        voronoi_->erase(static_cast<u16>(index(x, y, z)));
+        if (voronoi_->empty()) {
+            voronoi_.reset();
+        }
+    }
+
     /// Collapses dense block/light storage back to uniform if all 4096 voxels share one value.
     void compact() noexcept;
 
@@ -116,12 +219,17 @@ public:
 private:
     using BlockArray = std::array<BlockId, static_cast<std::size_t>(kChunkVolume)>;
     using LightArray = std::array<LightSample, static_cast<std::size_t>(kChunkVolume)>;
+    using WaterMassArray = std::array<u8, static_cast<std::size_t>(kChunkVolume)>;
+    using CarveArray = std::array<u8, static_cast<std::size_t>(kChunkVolume)>;
 
     ChunkCoord coord_{};
     BlockId uniformBlock_{BlockId::Air};
     LightSample uniformLight_{0};
     std::unique_ptr<BlockArray> blocks_;
     std::unique_ptr<LightArray> lights_;
+    std::unique_ptr<WaterMassArray> waterMass_;
+    std::unique_ptr<CarveArray> carve_;
+    std::unique_ptr<VoronoiStateMap> voronoi_;
 };
 
 } // namespace voxel

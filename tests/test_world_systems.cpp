@@ -13,6 +13,16 @@
 #include "world/BuildSystem.hpp"
 #include "world/MeshSlicer.hpp"
 #include "world/AnimationSystem.hpp"
+#include "world/BbModelSystem.hpp"
+#include "world/ClayFormingSystem.hpp"
+#include "world/KilnSystem.hpp"
+#include "world/VoxelWaterSim.hpp"
+#include "world/PlanetFrame.hpp"
+#include "world/EarthDemLoader.hpp"
+#include "world/Etopo15sTileStore.hpp"
+#include "world/CubeSpherePlanet.hpp"
+#include "world/PlanetSurfacePatch.hpp"
+#include "world/VoronoiFracture.hpp"
 #include "world/ColonySystem.hpp"
 #include "world/DayNightCycle.hpp"
 #include "world/PrefabSystem.hpp"
@@ -20,6 +30,7 @@
 #include "world/ToolSystem.hpp"
 #include "world/Chunk.hpp"
 #include "world/ChunkMesher.hpp"
+#include "world/ChunkSurfaceNets.hpp"
 #include "world/ChunkWorkerPool.hpp"
 #include "world/HeightmapChunk.hpp"
 #include "world/HeightmapMesher.hpp"
@@ -119,12 +130,12 @@ void testTerraformDepthLimits() {
     CHECK(clampTerraformDelta(-100.0f) == -kMaxDigDepth);
     CHECK(clampTerraformDelta(20.0f) == kMaxRaiseHeight);
     CHECK(clampTerraformDelta(0.0f) == 0.0f);
-    CHECK(limitExcavation(-5.0f, -3.9f, kSoilDigDepth) == -kSoilDigDepth);
-    CHECK(limitExcavation(-9.0f, -8.0f, kSoilDigDepth) == -8.0f);
-    CHECK(limitExcavation(-9.0f, -8.0f, kMaxDigDepth) == -8.0f);
+    CHECK(limitExcavation(-kSoilDigDepth - 1.0f, -kSoilDigDepth + 0.1f, kSoilDigDepth) == -kSoilDigDepth);
+    CHECK(limitExcavation(-kMaxDigDepth - 1.0f, -kMaxDigDepth, kSoilDigDepth) == -kMaxDigDepth);
+    CHECK(limitExcavation(-kMaxDigDepth - 1.0f, -kMaxDigDepth, kMaxDigDepth) == -kMaxDigDepth);
     CHECK(soilTransferAmount(10.0f, 10.0f, 7.0f, 7.0f) == 0.0f);
     CHECK(soilTransferAmount(10.0f, 10.0f, 6.0f, 10.0f) > 0.0f);
-    CHECK(soilTransferAmount(6.0f, 10.0f, 0.0f, 10.0f) == 0.0f);
+    CHECK(soilTransferAmount(10.0f - kSoilDigDepth, 10.0f, 0.0f, 10.0f) == 0.0f);
 }
 
 void testSurfaceOnlyOverworldAndMineLayer() {
@@ -185,7 +196,8 @@ void testSurfaceOnlyOverworldAndMineLayer() {
             }
         }
     }
-    CHECK(!generatedVoxelWater);
+    // Full 3D Voxel Overworld now bakes ocean/lake water directly into chunks with waterMass=255.
+    CHECK(generatedVoxelWater);
 
     // 2. Mine Layer: infinite horizontal width, Bedrock ceiling/floor, central MineShaft + lanterns,
     //    3D caverns, Copper/Iron ores, and strictly SkyLight == 0
@@ -406,6 +418,125 @@ void testNoPartialBlockSlabs() {
     }
     CHECK(body.position.x < 1.0f);
     CHECK(std::abs(body.position.y - 1.0f) < 0.05f);
+}
+
+void testChunkSurfaceNets() {
+    using namespace voxel;
+
+    // 1. Flat terrain surface: Stone below y=8, Air above -> one smooth sheet at y≈8.
+    auto chunk = std::make_shared<Chunk>(ChunkCoord{0, 0, 0}, BlockId::Air);
+    for (i32 y = 0; y < 8; ++y) {
+        for (i32 z = 0; z < kChunkSize; ++z) {
+            for (i32 x = 0; x < kChunkSize; ++x) {
+                chunk->set(x, y, z, BlockId::Stone);
+            }
+        }
+    }
+    ChunkNeighborhood nb;
+    nb.setNeighbor(0, 0, 0, chunk);
+    const TerrainMeshData mesh = buildChunkSurfaceNets(nb);
+    CHECK(!mesh.vertices.empty());
+    CHECK(!mesh.indices.empty());
+    // The flat top surface must reach exactly y=8; side/bottom faces (exposed by
+    // the absent neighbor chunks) sit lower and are expected.
+    f32 maxY = -1e9f;
+    for (const TerrainVertex& v : mesh.vertices) {
+        CHECK(std::isfinite(v.position.x));
+        CHECK(std::isfinite(v.normal.y));
+        CHECK(v.position.y <= 8.0f + 1e-3f);
+        maxY = std::max(maxY, v.position.y);
+    }
+    CHECK(std::abs(maxY - 8.0f) < 1e-3f);
+
+    // Top-surface vertices must face outward (+Y, toward air) — guards the quad winding.
+    i32 topCount = 0;
+    for (const TerrainVertex& v : mesh.vertices) {
+        if (std::abs(v.position.y - 8.0f) < 1e-3f) {
+            CHECK(v.normal.y > 0.5f);
+            ++topCount;
+        }
+    }
+    CHECK(topCount > 0);
+
+    // 2. Determinism: identical input rebuilds the identical vertex/index counts.
+    const TerrainMeshData again = buildChunkSurfaceNets(nb);
+    CHECK(again.vertices.size() == mesh.vertices.size());
+    CHECK(again.indices.size() == mesh.indices.size());
+
+    // 3. Fully Air chunk -> empty mesh.
+    auto air = std::make_shared<Chunk>(ChunkCoord{0, 0, 0}, BlockId::Air);
+    ChunkNeighborhood airNb;
+    airNb.setNeighbor(0, 0, 0, air);
+    CHECK(buildChunkSurfaceNets(airNb).empty());
+}
+
+void testToolDiggingHardness() {
+    using namespace voxel;
+
+    // Shovel digs soil but cannot dig rock.
+    CHECK(toolCarveAmount(ToolType::Shovel, BlockId::Dirt) > 0U);
+    CHECK(toolCarveAmount(ToolType::Shovel, BlockId::Grass) > 0U);
+    CHECK(toolCarveAmount(ToolType::Shovel, BlockId::Stone) == 0U);
+    CHECK(toolCarveAmount(ToolType::Shovel, BlockId::DeepStone) == 0U);
+
+    // Pickaxe digs rock strongly and soil weakly.
+    CHECK(toolCarveAmount(ToolType::Pickaxe, BlockId::Stone) > toolCarveAmount(ToolType::Pickaxe, BlockId::Dirt));
+    CHECK(toolCarveAmount(ToolType::Pickaxe, BlockId::Dirt) > 0U);
+    CHECK(toolCarveAmount(ToolType::Pickaxe, BlockId::OreIron) > 0U);
+
+    // Bedrock is unbreakable by any tool.
+    CHECK(toolCarveAmount(ToolType::Pickaxe, BlockId::Bedrock) == 0U);
+    CHECK(toolCarveAmount(ToolType::Shovel, BlockId::Bedrock) == 0U);
+
+    // Chunk carve storage: set/get, clone isolation, compact clears all-zero.
+    auto chunk = std::make_shared<Chunk>(ChunkCoord{0, 0, 0}, BlockId::Stone);
+    chunk->setCarve(1, 2, 3, 120U);
+    CHECK(chunk->getCarve(1, 2, 3) == 120U);
+    CHECK(chunk->getCarve(4, 5, 6) == 0U);
+
+    auto cloned = chunk->clone();
+    CHECK(cloned->getCarve(1, 2, 3) == 120U);
+    cloned->setCarve(1, 2, 3, 200U);
+    CHECK(chunk->getCarve(1, 2, 3) == 120U); // original unchanged
+
+    cloned->setCarve(1, 2, 3, 0U);
+    cloned->compact();
+    CHECK(!cloned->hasCarveStorage());
+}
+
+void testSurfaceNetsPhysics() {
+    using namespace voxel;
+
+    // Flat ground at y=8: player falls and settles on top.
+    auto ground = [](f32 /*wx*/, f32 wy, f32 /*wz*/) noexcept -> f32 {
+        return (wy < 8.0f) ? 1.0f : 0.0f;
+    };
+    PlayerBody body{};
+    body.position = glm::vec3{0.5f, 12.0f, 0.5f};
+    MoveInput idle{};
+    for (int i = 0; i < 120; ++i) {
+        stepPlayerPhysicsSurfaceNets(body, idle, 1.0f / 60.0f, ground);
+    }
+    CHECK(body.onGround);
+    CHECK(std::abs(body.position.y - 8.0f) < 0.5f);
+
+    // Vertical wall at x>=4: player walking +X is blocked before the wall.
+    auto wall = [](f32 wx, f32 wy, f32 /*wz*/) noexcept -> f32 {
+        if (wx >= 4.0f) {
+            return 1.0f;
+        }
+        return (wy < 8.0f) ? 1.0f : 0.0f;
+    };
+    PlayerBody w{};
+    w.position = glm::vec3{1.0f, 8.0f, 0.5f};
+    w.onGround = true;
+    MoveInput right{};
+    right.wishHorizontal = glm::vec3{1.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 180; ++i) {
+        stepPlayerPhysicsSurfaceNets(w, right, 1.0f / 60.0f, wall);
+    }
+    CHECK(w.position.x > 1.5f);
+    CHECK(w.position.x < 3.9f);
 }
 
 void testRpgRegionMeta() {
@@ -1307,118 +1438,6 @@ void testWorldGenUiSlidersAndActions() {
     const f32 closeCx = layout.closeButtonRect.x + layout.closeButtonRect.w * 0.5f;
     const f32 closeCy = layout.closeButtonRect.y + layout.closeButtonRect.h * 0.5f;
     CHECK(ui.onMouseDown(closeCx, closeCy, 1280, 720) == WorldGenUiAction::Close);
-}
-
-void testSmoothTerrainMeshingAndWalking() {
-    using namespace voxel;
-
-    // 1. Multi-block slope across 2x2 columns spanning Y = 5, 6, 7 (with buried Dirt underneath):
-    //    - All 4 +Y quads sharing corner (8, 8) must decode to the EXACT same world Y height
-    //    - Zero buried Dirt +Y faces and zero internal side faces between connected columns
-    auto chunk = std::make_shared<Chunk>(ChunkCoord{0, 0, 0}, BlockId::Air);
-    for (i32 z = 6; z <= 9; ++z) {
-        for (i32 x = 6; x <= 9; ++x) {
-            const i32 topY = 4 + ((x - 6) + (z - 6)) / 2; // spans 4..7 across 1-block steps
-            const u8 subStep = static_cast<u8>(((x + z) * 3) & 3);
-            for (i32 y = 1; y < topY; ++y) {
-                chunk->set(x, y, z, makeSmoothTerrain(BlockId::Dirt, 3U));
-            }
-            chunk->set(x, topY, z, makeSmoothTerrain(BlockId::Grass, subStep));
-        }
-    }
-
-    ChunkNeighborhood nb;
-    nb.setNeighbor(0, 0, 0, chunk);
-    const ChunkMeshData mesh = buildChunkMesh(nb);
-    CHECK(!mesh.vertices.empty());
-
-    std::size_t sharedCornerMatches = 0;
-    f32 firstSharedCornerY = 0.0f;
-    bool hasFirstCorner = false;
-    std::size_t buriedDirtTopVerts = 0;
-
-    for (const PackedVoxelVertex& v : mesh.vertices) {
-        const u32 lx = v.data0 & 31U;
-        const u32 ly = (v.data0 >> 5U) & 31U;
-        const u32 lz = (v.data0 >> 10U) & 31U;
-        const u32 face = (v.data0 >> 15U) & 7U;
-        const auto baseId = static_cast<BlockId>(((v.data0 >> 20U) & 255U) & kBaseBlockMask);
-        const u32 flags = (v.data0 >> 28U) & 15U;
-
-        f32 wy = static_cast<f32>(ly);
-        if (flags == kVertexFlagSmoothOffset) {
-            const auto rawFixed = static_cast<i16>(static_cast<u16>(v.data1 >> 16U));
-            wy += decodeSmoothOffsetFixed(rawFixed);
-        }
-
-        if (face == 2U && baseId == BlockId::Dirt) {
-            ++buriedDirtTopVerts;
-        }
-        if (face == 2U && lx == 8U && lz == 8U) {
-            if (!hasFirstCorner) {
-                firstSharedCornerY = wy;
-                hasFirstCorner = true;
-            } else {
-                CHECK(std::abs(wy - firstSharedCornerY) < 1e-5f);
-            }
-            ++sharedCornerMatches;
-        }
-    }
-    CHECK(buriedDirtTopVerts == 0U);
-    CHECK(sharedCornerMatches == 4U);
-
-    // 2. Continuous smooth slope walking: player walks uphill & downhill across multi-block
-    //    smooth terrain without jumping, tracking the exact triangle height continuously.
-    auto slopeWorld = [](i32 x, i32 y, i32 /*z*/) -> BlockId {
-        if (y < 0) {
-            return BlockId::Bedrock;
-        }
-        // Gentle continuous 0.5-block-per-meter ramp along +X (x in [0..16])
-        const f32 h = 3.0f + std::clamp(static_cast<f32>(x), 0.0f, 16.0f) * 0.5f;
-        const i32 sy = static_cast<i32>(std::floor(h));
-        const f32 frac = h - std::floor(h);
-        const auto step = static_cast<u8>(std::clamp(static_cast<i32>(std::floor(frac * 4.0f)), 0, 3));
-        if (y < sy) {
-            return makeSmoothTerrain(BlockId::Dirt, 3U);
-        }
-        if (y == sy) {
-            return makeSmoothTerrain(BlockId::Grass, step);
-        }
-        return BlockId::Air;
-    };
-
-    const auto startSurf = sampleSmoothSurfaceY(1.5f, 4.0f, 0.5f, slopeWorld);
-    CHECK(startSurf.has_value());
-
-    PlayerBody body{};
-    body.position = glm::vec3{1.5f, startSurf.value_or(4.0f), 0.5f};
-    body.onGround = true;
-
-    MoveInput walkUp{};
-    walkUp.wishHorizontal = glm::vec3{1.0f, 0.0f, 0.0f};
-    for (int i = 0; i < 90; ++i) {
-        stepPlayerPhysics(body, walkUp, 1.0f / 60.0f, slopeWorld);
-        CHECK(body.onGround);
-    }
-    CHECK(body.position.x > 6.0f);
-    const auto midSurf = sampleSmoothSurfaceY(body.position.x, body.position.y, body.position.z, slopeWorld);
-    CHECK(midSurf.has_value());
-    if (midSurf.has_value()) {
-        CHECK(std::abs(body.position.y - *midSurf) < 0.03f);
-    }
-
-    // Walk back downhill smoothly without micro-falling off the ground
-    MoveInput walkDown{};
-    walkDown.wishHorizontal = glm::vec3{-1.0f, 0.0f, 0.0f};
-    for (int i = 0; i < 60; ++i) {
-        stepPlayerPhysics(body, walkDown, 1.0f / 60.0f, slopeWorld);
-        CHECK(body.onGround);
-    }
-    const auto downSurf = sampleSmoothSurfaceY(body.position.x, body.position.y, body.position.z, slopeWorld);
-    CHECK(downSurf.has_value());
-    if (downSurf.has_value()) {
-        CHECK(std::abs(body.position.y - *downSurf) < 0.03f);
-    }
 }
 
 void testValheimHeightmapSystem() {
@@ -3067,6 +3086,9 @@ int main() {
     testTreePlacementAndRaycast();
     testDynamicTreeGrowthAndBranching();
     testNoPartialBlockSlabs();
+    testChunkSurfaceNets();
+    testToolDiggingHardness();
+    testSurfaceNetsPhysics();
     testRpgRegionMeta();
     testNeighborhoodMesherAndFastPaths();
     testFrustumCulling();
@@ -3082,7 +3104,6 @@ int main() {
     testMobWanderAiAndStepJump();
     testRealisticMountains();
     testWorldGenUiSlidersAndActions();
-    testSmoothTerrainMeshingAndWalking();
     testValheimHeightmapSystem();
     testSplineRiverAndDynamicWater();
     testFortniteBuildSystem();
@@ -3109,6 +3130,419 @@ int main() {
     testPlanarMeshSlicing();
     testVoronoiFracture();
     testCarveWedgeNotches();
+
+    // Blockbench 5.0 animal models (deer.bbmodel & rabbit.bbmodel)
+    {
+        const std::array<std::pair<const char*, std::size_t>, 2> kFiles = {{
+            {"assets/models/deer.bbmodel", 18U},
+            {"assets/models/rabbit.bbmodel", 14U},
+        }};
+        for (const auto& [relPath, expectedBones] : kFiles) {
+            std::filesystem::path p = relPath;
+            if (!std::filesystem::exists(p)) {
+                p = std::filesystem::path("..") / ".." / relPath;
+            }
+            const auto modelOpt = voxel::loadBbModel(p);
+            CHECK(modelOpt.has_value());
+            if (!modelOpt) continue;
+            CHECK(modelOpt->bones.size() == expectedBones);
+            CHECK(!modelOpt->indices.empty());
+            CHECK(modelOpt->texturePngBytes.size() > 64U);
+            CHECK(modelOpt->findAnimation("idle") >= 0);
+            CHECK(modelOpt->findAnimation("walk") >= 0);
+            CHECK(modelOpt->findAnimation("run") >= 0);
+            CHECK(modelOpt->findAnimation("eat") >= 0);
+            std::vector<glm::mat4> mats;
+            voxel::evaluateBbPose(*modelOpt, modelOpt->findAnimation("walk"), 0.35f, mats);
+            CHECK(mats.size() == expectedBones);
+            for (const glm::mat4& m : mats) {
+                for (int c = 0; c < 4; ++c) {
+                    for (int r = 0; r < 4; ++r) {
+                        CHECK(std::isfinite(m[c][r]));
+                    }
+                }
+            }
+        }
+    }
+
+    // Vintage Story-style Voxel Clay Forming & Permanent Kiln
+    {
+        for (voxel::ClayRecipeId rid : voxel::allClayRecipeIds()) {
+            const voxel::ClayRecipe& rec = voxel::clayRecipe(rid);
+            CHECK(rec.layers > 0);
+            CHECK(rec.totalVoxels > 0);
+            const voxel::ClayMeshData ghost = voxel::buildClayGhostMesh(rid);
+            CHECK(!ghost.empty());
+        }
+        voxel::ClayWorkpiece w = voxel::makeClayWorkpiece(voxel::ClayRecipeId::Bowl);
+        voxel::recomputeClayState(w);
+        CHECK(w.currentLayer == 0);
+        CHECK(!voxel::isClayWorkpieceComplete(w));
+        CHECK(!voxel::buildClayLayerGhostMesh(w).empty());
+
+        // Fill exact target mask -> completes cleanly
+        const voxel::ClayRecipe& bowl = voxel::clayRecipe(voxel::ClayRecipeId::Bowl);
+        w.voxels = bowl.mask;
+        voxel::recomputeClayState(w);
+        CHECK(w.matchPercent >= 99.9f);
+        CHECK(w.excessCount == 0);
+        CHECK(voxel::isClayWorkpieceComplete(w));
+
+        // Add 1 extra voxel -> no longer complete until removed
+        CHECK(voxel::applyClayVoxelBrush(w, 0, 0, 0, 1, false) == 1);
+        CHECK(w.excessCount == 1);
+        CHECK(!voxel::isClayWorkpieceComplete(w));
+        CHECK(voxel::applyClayVoxelBrush(w, 0, 0, 0, 1, true) == -1);
+        CHECK(voxel::isClayWorkpieceComplete(w));
+
+        // Kiln conversion & cooking
+        CHECK(voxel::firedVersionOf(voxel::ResourceId::RawPot) == voxel::ResourceId::FiredPot);
+        CHECK(voxel::firedVersionOf(voxel::ResourceId::RawBowl) == voxel::ResourceId::FiredBowl);
+        CHECK(voxel::firedVersionOf(voxel::ResourceId::RawJar) == voxel::ResourceId::FiredJar);
+        CHECK(voxel::firedVersionOf(voxel::ResourceId::RawCrucible) == voxel::ResourceId::FiredCrucible);
+        CHECK(voxel::firedVersionOf(voxel::ResourceId::RawIngotMold) == voxel::ResourceId::FiredIngotMold);
+        CHECK(voxel::firedVersionOf(voxel::ResourceId::RawBrick) == voxel::ResourceId::FiredBrick);
+
+        voxel::KilnStation kiln{};
+        kiln.input = voxel::ItemSlot{voxel::ResourceId::RawPot, 1};
+        kiln.fuel = voxel::ItemSlot{voxel::ResourceId::Wood, 1};
+        voxel::stepKiln(kiln, 10.0f);
+        CHECK(kiln.burning());
+        CHECK(kiln.output.empty());
+        voxel::stepKiln(kiln, 10.0f);
+        CHECK(kiln.input.empty());
+        CHECK(kiln.output.item == voxel::ResourceId::FiredPot);
+        CHECK(kiln.output.count == 1);
+    }
+
+    // Full 3D Voxel Mass-Conserving Active-Cell Water & Lazy Chunk waterMass
+    {
+        voxel::Chunk emptyAir(voxel::ChunkCoord{0, 0, 0}, voxel::BlockId::Air);
+        CHECK(!emptyAir.hasWaterMassStorage());
+        CHECK(emptyAir.getWaterMass(1, 1, 1) == 0U);
+
+        voxel::Chunk tank(voxel::ChunkCoord{0, 0, 0}, voxel::BlockId::Air);
+        // Solid floor at y=0, water pool at (4,1,4) with mass 255
+        for (voxel::i32 z = 0; z < voxel::kChunkSize; ++z) {
+            for (voxel::i32 x = 0; x < voxel::kChunkSize; ++x) {
+                tank.set(x, 0, z, voxel::BlockId::Stone);
+            }
+        }
+        tank.setWaterMass(4, 1, 4, 255U);
+        CHECK(tank.hasWaterMassStorage());
+
+        voxel::VoxelWaterAccess access{};
+        access.isLoaded = [](voxel::i32 x, voxel::i32 y, voxel::i32 z) noexcept {
+            return voxel::Chunk::inBounds(x, y, z);
+        };
+        access.getBlock = [&tank](voxel::i32 x, voxel::i32 y, voxel::i32 z) noexcept {
+            return tank.get(x, y, z);
+        };
+        access.getWaterMass = [&tank](voxel::i32 x, voxel::i32 y, voxel::i32 z) noexcept {
+            return tank.getWaterMass(x, y, z);
+        };
+        access.setWaterMass = [&tank](voxel::i32 x, voxel::i32 y, voxel::i32 z, voxel::u8 m) {
+            tank.setWaterMass(x, y, z, m);
+        };
+
+        voxel::VoxelWaterSim sim;
+        voxel::VoxelWaterConfig cfg{};
+        cfg.infiniteSea = false;
+        cfg.maxUpdatesPerTick = 512;
+        sim.notifyChanged(4, 1, 4);
+        for (int i = 0; i < 40; ++i) {
+            (void)sim.step(access, cfg);
+        }
+        voxel::i32 totalMass = 0;
+        for (voxel::i32 y = 0; y < voxel::kChunkSize; ++y) {
+            for (voxel::i32 z = 0; z < voxel::kChunkSize; ++z) {
+                for (voxel::i32 x = 0; x < voxel::kChunkSize; ++x) {
+                    totalMass += static_cast<voxel::i32>(tank.getWaterMass(x, y, z));
+                }
+            }
+        }
+        // Mass strictly conserved when infiniteSea == false!
+        CHECK(totalMass == 255);
+        // Water spread laterally to neighbors
+        CHECK(tank.getWaterMass(4, 1, 4) < 255U);
+
+        // Waterfall test: drop water from y=5 down to floor y=1
+        tank.setWaterMass(10, 5, 10, 200U);
+        sim.notifyChanged(10, 5, 10);
+        for (int i = 0; i < 20; ++i) {
+            (void)sim.step(access, cfg);
+        }
+        CHECK(tank.getWaterMass(10, 5, 10) == 0U);
+    }
+
+    // Phase 1 & 2: Real-Earth-Scale (R = 6,371 km) PlanetFrame, EarthDemLoader & CubeSpherePlanet
+    {
+        // 1. f64 Floating Origin precision @ 6,371,000 m (< 0.1 mm error, zero float32 jitter!)
+        const glm::dvec3 earthSurface{voxel::kEarthRadiusMeters + 0.1234, 0.0, 0.0};
+        const glm::dvec3 origin{voxel::kEarthRadiusMeters, 0.0, 0.0};
+        const glm::vec3 rel = voxel::toRenderRelative(earthSurface, origin);
+        CHECK(std::abs(rel.x - 0.1234f) < 1e-4f);
+        CHECK(std::abs(voxel::planetAltitude(earthSurface, voxel::kEarthRadiusMeters) - 0.1234) < 1e-5);
+
+        voxel::FloatingOrigin fo;
+        fo.origin = origin;
+        glm::dvec3 shift{0.0};
+        CHECK(!fo.recenterIfNeeded(origin + glm::dvec3{100.0, 0.0, 0.0}, 512.0, &shift));
+        CHECK(fo.recenterIfNeeded(origin + glm::dvec3{600.0, 0.0, 0.0}, 512.0, &shift));
+        CHECK(std::abs(shift.x - 600.0) < 1e-6);
+
+        // 2. Cube-sphere direction normalization & pole-safe alignToUp determinant == +1
+        for (int f = 0; f < 6; ++f) {
+            const glm::dvec3 d = voxel::cubeFaceUvToDir(f, 0.3, -0.7);
+            CHECK(std::abs(glm::length(d) - 1.0) < 1e-12);
+        }
+        const glm::mat3 basisNorth = voxel::alignToUp(glm::vec3{0.0f, 1.0f, 0.0f}, glm::vec3{0.0f, 1.0f, 0.0f});
+        const glm::mat3 basisSouth = voxel::alignToUp(glm::vec3{0.0f, -1.0f, 0.0f}, glm::vec3{0.0f, -1.0f, 0.0f});
+        CHECK(std::abs(glm::determinant(basisNorth) - 1.0f) < 1e-4f);
+        CHECK(std::abs(glm::determinant(basisSouth) - 1.0f) < 1e-4f);
+
+        // 2b. Right-handed Y-up globe coordinates (East = +lon = -Z, no mirror!)
+        const glm::dvec3 dirPrime = voxel::latLonToDir(0.0, 0.0);
+        const glm::dvec3 dirEast90 = voxel::latLonToDir(0.0, voxel::kPi64 * 0.5);
+        CHECK(dirPrime.x > 0.999 && std::abs(dirPrime.z) < 1e-9);
+        CHECK(dirEast90.z < -0.999 && std::abs(dirEast90.x) < 1e-9);
+        const glm::dvec2 rtLL = voxel::dirToLatLon(voxel::latLonToDir(0.24, 1.75)); // Thailand
+        CHECK(std::abs(rtLL.x - 0.24) < 1e-9 && std::abs(rtLL.y - 1.75) < 1e-9);
+
+        // 3. 16-bit Earth DEM loader (bilinear interpolation + antimeridian wrap-around)
+        voxel::EarthDemSource dem;
+        std::vector<voxel::u16> mockDem = {
+            0U, 65535U, 0U, 65535U,
+            32768U, 32768U, 32768U, 32768U,
+        };
+        dem.loadFromMemory16(4, 2, mockDem, -1000.0, 1000.0);
+        CHECK(dem.hasDemData());
+        const voxel::f64 poleN = dem.sampleDemMeters(voxel::kPi64 * 0.5, 0.0);
+        const voxel::f64 wrapA = dem.sampleDemMeters(0.0, -voxel::kPi64);
+        const voxel::f64 wrapB = dem.sampleDemMeters(0.0,  voxel::kPi64);
+        CHECK(std::isfinite(poleN));
+        CHECK(std::abs(wrapA - wrapB) < 1e-3);
+
+        // 4. Cube-Sphere Quadtree LOD @ R = 6,371 km (bounded node count, zero NaNs)
+        voxel::CubeSpherePlanet planet;
+        voxel::CubeSphereConfig pCfg{};
+        pCfg.maxLeaves = 64U;
+        pCfg.patchRes = 4;
+        voxel::CubeSphereStats pStats{};
+        const glm::dvec3 camOrbit{0.0, voxel::kEarthRadiusMeters + 1200000.0, 0.0};
+        const voxel::TerrainMeshData pMesh = planet.buildMesh(camOrbit, camOrbit, dem, pCfg, &pStats);
+        CHECK(pStats.leafCount >= 6U && pStats.leafCount <= 64U);
+        CHECK(!pMesh.indices.empty());
+        for (const voxel::TerrainVertex& v : pMesh.vertices) {
+            CHECK(std::isfinite(v.position.x) && std::isfinite(v.position.y) && std::isfinite(v.position.z));
+        }
+
+        // 5. Real-Earth ETOPO2v2c 16-bit DEM asset spot-checks (when present in repo)
+        std::filesystem::path realDemPath = "assets/dem/earth_etopo2_3600x1800.r16";
+        if (!std::filesystem::exists(realDemPath)) {
+            realDemPath = "../../assets/dem/earth_etopo2_3600x1800.r16";
+        }
+        if (std::filesystem::exists(realDemPath)) {
+            voxel::EarthDemSource realDem;
+            CHECK(realDem.loadRaw16(realDemPath, 3600, 1800, -11000.0, 8850.0, false));
+            const auto degToRad = [](voxel::f64 deg) { return deg * (voxel::kPi64 / 180.0); };
+            const voxel::f64 everest = realDem.sampleDemMeters(degToRad(27.99), degToRad(86.93));
+            const voxel::f64 bangkok = realDem.sampleDemMeters(degToRad(13.75), degToRad(100.50));
+            const voxel::f64 gulf = realDem.sampleDemMeters(degToRad(10.00), degToRad(101.00));
+            const voxel::f64 mariana = realDem.sampleDemMeters(degToRad(11.35), degToRad(142.20));
+            CHECK(everest > 5000.0);
+            CHECK(bangkok > -25.0 && bangkok < 60.0);
+            CHECK(gulf < 0.0);
+            CHECK(mariana < -7000.0);
+
+            // 6. Phase 3: Seamless Surface Nets local patch from real-Earth DEM (Doi Inthanon, Thailand)
+            voxel::PlanetSurfacePatchConfig spCfg{};
+            spCfg.halfChunksXZ = 2; // compact 64x64m patch for fast unit test
+            spCfg.verticalChunks = 4;
+            spCfg.skirtGridSteps = 16;
+            const voxel::PlanetSurfacePatch patch = voxel::buildPlanetSurfacePatch(
+                degToRad(18.59), degToRad(98.49), realDem, spCfg);
+            CHECK(patch.valid());
+            CHECK(!patch.voxelMesh.indices.empty());
+            CHECK(!patch.skirtMesh.indices.empty());
+            // Round-trip tangent ENU frame -> planet f64 world -> local ENU (< 1 mm error @ 6,371 km)
+            const glm::dvec3 testLocal{12.5, 3.25, -18.75};
+            const glm::dvec3 back = patch.frame.planetWorldToLocal(patch.frame.localToPlanetWorld(testLocal));
+            CHECK(glm::length(back - testLocal) < 1e-3);
+            // Solid voxel exists right beneath surface Y
+            const voxel::f32 surfY = patch.findSurfaceLocalY(0.5f, 0.5f);
+            CHECK(patch.sampleSolidityLocal(0.5f, surfY - 0.5f, 0.5f) > 0.5f);
+        }
+
+        // 7. Phase 3: Radial gravity spherical player physics on R = 6,371 km Earth
+        {
+            voxel::SphericalBody sb{};
+            sb.worldPos = glm::dvec3{0.0, -(voxel::kEarthRadiusMeters + 5.0), 0.0}; // South Pole!
+            sb.onGround = false;
+            const auto flatGround = [](const glm::dvec3&) -> voxel::f64 { return 0.0; };
+            for (int i = 0; i < 60; ++i) {
+                voxel::stepPlayerPhysicsSpherical(sb, glm::vec2{1.0f, 0.0f}, false, false, 0.02f, voxel::kEarthRadiusMeters, flatGround);
+            }
+            CHECK(sb.onGround);
+            CHECK(std::abs(voxel::planetAltitude(sb.worldPos, voxel::kEarthRadiusMeters)) < 0.05);
+        }
+
+        // 8. ETOPO 2022 15s tile key mapping (upper-left corner convention verified from GeoTIFF)
+        {
+            voxel::i32 latMax = 0, lonMin = 0;
+            CHECK(voxel::Etopo15sTileStore::tileKeyForLatLon(35.3606, 138.7274, &latMax, &lonMin) == "N45E135");
+            CHECK(latMax == 45 && lonMin == 135);
+            CHECK(voxel::Etopo15sTileStore::tileKeyForLatLon(18.5879, 98.4867) == "N30E090");
+            CHECK(voxel::Etopo15sTileStore::tileKeyForLatLon(13.75, 100.50) == "N15E090");
+            CHECK(voxel::Etopo15sTileStore::tileKeyForLatLon(27.9881, 86.9250) == "N30E075");
+            CHECK(voxel::Etopo15sTileStore::tileKeyForLatLon(45.9765, 7.6586) == "N60E000");
+            CHECK(voxel::Etopo15sTileStore::tileKeyForLatLon(-14.9, -70.0) == "N00W075");
+            CHECK(voxel::Etopo15sTileStore::tileKeyForLatLon(-15.1, -70.0) == "S15W075");
+        }
+
+        // 9. Persistent per-block 3D Voronoi fracture digging
+        {
+            voxel::BlockVoronoiState vs{};
+            CHECK(vs.intact() && !vs.fullyBroken());
+            std::vector<glm::vec3> brokenCentroids;
+            // Hit near the (+X, +Y, +Z) corner: broken shard centroids must favor that dug side!
+            const voxel::u8 broke = voxel::fractureVoronoiAtHit(
+                vs, 10, 20, 30,
+                glm::vec3{0.92f, 0.90f, 0.91f},
+                glm::vec3{1.0f, 0.0f, 0.0f},
+                3U,
+                &brokenCentroids);
+            CHECK(broke == 3U);
+            CHECK(vs.removedCount() == 3U && !vs.intact() && !vs.fullyBroken());
+            glm::vec3 avgBroken{0.0f};
+            for (const glm::vec3& c : brokenCentroids) {
+                avgBroken += c;
+            }
+            avgBroken /= static_cast<voxel::f32>(brokenCentroids.size());
+            CHECK(avgBroken.x > 0.55f && avgBroken.y > 0.55f && avgBroken.z > 0.55f);
+
+            // State persists cleanly across Chunk::clone() and Chunk::compact()
+            auto ch = std::make_shared<voxel::Chunk>(voxel::ChunkCoord{0, 0, 0}, voxel::BlockId::Stone);
+            ch->setVoronoiState(4, 5, 6, vs);
+            ch->setCarve(4, 5, 6, vs.carveAmount());
+            ch->compact();
+            auto cloned = ch->clone();
+            CHECK(cloned->hasVoronoiStates());
+            CHECK(cloned->getVoronoiState(4, 5, 6).removedMask == vs.removedMask);
+
+            // Mesh extraction via ChunkSurfaceNets produces crisp, finite Voronoi fracture facets
+            voxel::ChunkNeighborhood nb;
+            nb.setNeighbor(0, 0, 0, cloned);
+            const voxel::TerrainMeshData mesh = voxel::buildChunkSurfaceNets(nb);
+            CHECK(!mesh.indices.empty());
+            for (const voxel::TerrainVertex& v : mesh.vertices) {
+                CHECK(std::isfinite(v.position.x) && std::isfinite(v.position.y) && std::isfinite(v.position.z));
+                CHECK(std::isfinite(v.normal.x) && std::isfinite(v.normal.y) && std::isfinite(v.normal.z));
+            }
+
+            // Breaking all remaining shards finishes the block cleanly
+            const voxel::u8 brokeRest = voxel::fractureVoronoiAtHit(
+                vs, 10, 20, 30,
+                glm::vec3{0.1f, 0.1f, 0.1f},
+                glm::vec3{-1.0f, 0.0f, 0.0f},
+                12U);
+            CHECK(brokeRest == 9U);
+            CHECK(vs.fullyBroken());
+            CHECK(vs.carveAmount() == 255U);
+        }
+
+        // 10. Surface Nets physics & raycast alignment regression tests
+        {
+            // Flat ground with solid blocks y <= 7 -> corner-averaged surface sits at EXACTLY y = 8.0
+            const auto cornerSolidityFlat = [](voxel::f32 /*x*/, voxel::f32 y, voxel::f32 /*z*/) -> voxel::f32 {
+                // Equivalent to avg of 8 surrounding voxels: corner y<=7 is 1.0, y=8 is 0.5, y>=9 is 0.0
+                if (y <= 7.0f) return 1.0f;
+                if (y >= 9.0f) return 0.0f;
+                return 1.0f - (y - 7.0f) * 0.5f;
+            };
+
+            // (a) Dry pit below waterLevelY (10.0) stays WALK when queryWater returns false!
+            voxel::PlayerBody pb{};
+            pb.position = glm::vec3{4.5f, 8.2f, 4.5f};
+            pb.onGround = false;
+            const auto dryWater = [](voxel::f32, voxel::f32, voxel::f32) { return false; };
+            for (int i = 0; i < 20; ++i) {
+                voxel::stepPlayerPhysicsSurfaceNets(pb, voxel::MoveInput{}, 0.02f, cornerSolidityFlat, voxel::PhysicsParams{}, 10.0f, dryWater);
+            }
+            CHECK(!pb.inWater);
+            CHECK(pb.onGround);
+            CHECK(std::abs(pb.position.y - 8.0f) < 0.02f);
+
+            // (b) Stepping off a 2.5m ledge does NOT teleport down to y=8.0 in a single tick
+            voxel::PlayerBody cliffBody{};
+            cliffBody.position = glm::vec3{4.5f, 10.5f, 4.5f};
+            cliffBody.onGround = true;
+            cliffBody.velocity = glm::vec3{0.0f};
+            voxel::stepPlayerPhysicsSurfaceNets(cliffBody, voxel::MoveInput{}, 0.016f, cornerSolidityFlat, voxel::PhysicsParams{}, -100.0f, dryWater);
+            CHECK(cliffBody.position.y > 10.0f);
+            CHECK(!cliffBody.onGround);
+
+            // (c) Walking uphill on a smooth 45-degree slope keeps moving forward & grounded (no wall snag!)
+            const auto slopeSolidity = [](voxel::f32 x, voxel::f32 y, voxel::f32 /*z*/) -> voxel::f32 {
+                const voxel::f32 surfY = 8.0f + std::max(0.0f, x - 5.0f) * 0.65f;
+                return std::clamp(0.5f + (surfY - y) * 0.5f, 0.0f, 1.0f);
+            };
+            voxel::PlayerBody slopeBody{};
+            slopeBody.position = glm::vec3{4.5f, 8.0f, 4.5f};
+            slopeBody.onGround = true;
+            voxel::MoveInput walkEast{};
+            walkEast.wishHorizontal = glm::vec3{1.0f, 0.0f, 0.0f};
+            for (int i = 0; i < 40; ++i) {
+                voxel::stepPlayerPhysicsSurfaceNets(slopeBody, walkEast, 0.016f, slopeSolidity, voxel::PhysicsParams{}, -100.0f, dryWater);
+            }
+            CHECK(slopeBody.position.x > 6.5f);
+            CHECK(slopeBody.position.y > 8.8f);
+            CHECK(slopeBody.onGround);
+
+            // (d) Actual water query enables SWIM mode
+            const auto wetWater = [](voxel::f32, voxel::f32, voxel::f32) { return true; };
+            voxel::stepPlayerPhysicsSurfaceNets(pb, voxel::MoveInput{}, 0.016f, cornerSolidityFlat, voxel::PhysicsParams{}, -100.0f, wetWater);
+            CHECK(pb.inWater);
+
+            // (e) raycastSolidityField hits exact y=8.000 surface and selects block y=7 below it
+            const auto blockFn = [](voxel::i32, voxel::i32 by, voxel::i32) -> voxel::BlockId {
+                return (by <= 7) ? voxel::BlockId::Grass : voxel::BlockId::Air;
+            };
+            const auto noVoronoi = [](voxel::i32, voxel::i32, voxel::i32) { return false; };
+            const auto hit = voxel::raycastSolidityField(
+                glm::vec3{4.5f, 9.62f, 4.5f},
+                glm::vec3{0.0f, -1.0f, 0.0f},
+                6.0f,
+                cornerSolidityFlat,
+                blockFn,
+                noVoronoi);
+            CHECK(hit.has_value());
+            CHECK(hit->y == 7 && hit->prevY == 8 && hit->ny == 1);
+            CHECK(std::abs(hit->distance - 1.62f) < 0.02f);
+
+            // (f) Continuous Voronoi corner solidity drops on the dug side and stays intact opposite
+            voxel::BlockVoronoiState digState{};
+            voxel::fractureVoronoiAtHit(
+                digState, 10, 20, 30,
+                glm::vec3{0.92f, 0.92f, 0.92f},
+                glm::vec3{0.0f, 1.0f, 0.0f},
+                3U);
+            const voxel::f32 dugCorner = voxel::evaluateVoronoiCornerSolidity(10, 20, 30, glm::vec3{1.0f, 1.0f, 1.0f}, digState);
+            const voxel::f32 intactCorner = voxel::evaluateVoronoiCornerSolidity(10, 20, 30, glm::vec3{0.0f, 0.0f, 0.0f}, digState);
+            CHECK(dugCorner < intactCorner);
+            CHECK(dugCorner < 0.45f);
+            CHECK(intactCorner > 0.70f);
+
+            // (g) Water mesh emits strictly where Water voxels exist (never in dry pits!)
+            auto wetCh = std::make_shared<voxel::Chunk>(voxel::ChunkCoord{0, 0, 0}, voxel::BlockId::Air);
+            wetCh->setWaterMass(4, 8, 4, 255U);
+            voxel::ChunkNeighborhood wNb;
+            wNb.setNeighbor(0, 0, 0, wetCh);
+            const voxel::TerrainMeshData wetMesh = voxel::buildChunkSurfaceNets(wNb, 8.8f);
+            CHECK(!wetMesh.waterIndices.empty());
+            CHECK(wetMesh.waterIndices.size() == 6U); // Exactly the single water column!
+        }
+    }
 
     if (gFailures > 0) {
         std::fprintf(stderr, "Tests FAILED: %d assertion(s) failed.\n", gFailures);

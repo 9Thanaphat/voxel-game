@@ -1,5 +1,8 @@
 #include "world/Physics.hpp"
+#include "world/PlanetFrame.hpp"
 #include "world/SmoothTerrain.hpp"
+
+#include <glm/geometric.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -616,6 +619,268 @@ void stepPlayerPhysicsHeightmap(
 
     body.onGround = grounded;
     body.inWater = (body.position.y + 0.55f < activeSurfaceY);
+}
+
+void stepPlayerPhysicsSurfaceNets(
+    PlayerBody& body,
+    const MoveInput& input,
+    f32 dt,
+    const SolidityQuery& querySolidity,
+    const PhysicsParams& params,
+    f32 waterLevelY,
+    const WaterPointQuery& queryWater) {
+    if (dt <= 0.0f || !querySolidity) {
+        return;
+    }
+
+    const auto checkInWater = [&]() noexcept -> bool {
+        if (queryWater) {
+            return queryWater(body.position.x, body.position.y + 0.55f, body.position.z);
+        }
+        return (body.position.y + 0.55f < waterLevelY);
+    };
+
+    body.inWater = checkInWater();
+    const bool startedOnGround = body.onGround;
+
+    const f32 baseSpeed = body.inWater ? params.waterSwimSpeed : params.walkSpeed;
+    const f32 targetSpeed = (input.sprint && !body.inWater) ? baseSpeed * params.sprintMultiplier : baseSpeed;
+    const glm::vec3 targetVel{
+        input.wishHorizontal.x * targetSpeed,
+        0.0f,
+        input.wishHorizontal.z * targetSpeed,
+    };
+    const f32 accel = startedOnGround ? 18.0f : (body.inWater ? 8.0f : 6.0f);
+    const f32 blend = std::min(1.0f, accel * dt);
+    body.velocity.x += (targetVel.x - body.velocity.x) * blend;
+    body.velocity.z += (targetVel.z - body.velocity.z) * blend;
+
+    bool jumpedThisTick = false;
+    if (body.inWater) {
+        if (input.jumpPressed) {
+            body.velocity.y = params.waterSwimSpeed;
+            jumpedThisTick = true;
+        } else if (input.crouchPressed) {
+            body.velocity.y = -params.waterSwimSpeed;
+        } else {
+            body.velocity.y = std::max(body.velocity.y - params.waterGravity * dt, -params.waterMaxFallSpeed);
+        }
+    } else {
+        if (input.jumpPressed && startedOnGround) {
+            body.velocity.y = params.jumpSpeed;
+            body.onGround = false;
+            jumpedThisTick = true;
+        }
+        body.velocity.y = std::max(body.velocity.y - params.gravity * dt, -params.maxFallSpeed);
+    }
+
+    const auto solidAt = [&](const glm::vec3& p) noexcept -> bool {
+        return querySolidity(p.x, p.y, p.z) >= 0.5f;
+    };
+
+    // 5-point footprint query keeps both feet flush on slopes & edges (no leg sinking!)
+    // Radius is compact (0.165m) so the player still fits cleanly through 1m doorways.
+    const f32 footR = body.halfWidth * 0.55f;
+    const auto feetSolidityAt = [&](f32 x, f32 y, f32 z) noexcept -> f32 {
+        f32 s = querySolidity(x, y, z);
+        s = std::max(s, querySolidity(x + footR, y, z));
+        s = std::max(s, querySolidity(x - footR, y, z));
+        s = std::max(s, querySolidity(x, y, z + footR));
+        s = std::max(s, querySolidity(x, y, z - footR));
+        return s;
+    };
+
+    // Binary-search the exact 0.5 isosurface crossing between yAir (solidity < 0.5) and ySolid (>= 0.5)
+    const auto refineSurfaceY = [&](f32 x, f32 z, f32 yAir, f32 ySolid) noexcept -> f32 {
+        f32 a = yAir;
+        f32 b = ySolid;
+        for (int it = 0; it < 8; ++it) {
+            const f32 mid = 0.5f * (a + b);
+            if (feetSolidityAt(x, mid, z) >= 0.5f) {
+                b = mid;
+            } else {
+                a = mid;
+            }
+        }
+        return a;
+    };
+
+    const glm::vec3 totalDelta = body.velocity * dt;
+    const f32 maxAxisMove = std::max({
+        std::abs(totalDelta.x),
+        std::abs(totalDelta.y),
+        std::abs(totalDelta.z),
+    });
+    const i32 subSteps = std::max(1, static_cast<i32>(std::ceil(maxAxisMove / 0.22f)));
+    const f32 subDt = dt / static_cast<f32>(subSteps);
+    constexpr f32 kProbe = 0.14f;
+    constexpr f32 kDownhillSnap = 0.55f;
+
+    bool groundedNow = false;
+    bool allowDownhillSnap = startedOnGround && !jumpedThisTick && !body.inWater;
+
+    for (i32 s = 0; s < subSteps; ++s) {
+        // ---- 1. Horizontal walls (axis-separated, knee-height lo lets slopes glide smoothly) ----
+        for (int axis : {0, 2}) {
+            const f32 d = body.velocity[axis] * subDt;
+            if (std::abs(d) <= 1e-7f) {
+                continue;
+            }
+            const f32 old = body.position[axis];
+            body.position[axis] += d;
+            const f32 sign = (d > 0.0f) ? 1.0f : -1.0f;
+            const f32 lo = body.position.y + 0.65f; // Above walkable slope step-height
+            const f32 mid = body.position.y + 1.15f;
+            const f32 hi = body.position.y + body.height - 0.15f;
+            glm::vec3 side = body.position;
+            side[axis] += sign * body.halfWidth;
+            const bool hit = solidAt({side[0], lo, side[2]}) ||
+                             solidAt({side[0], mid, side[2]}) ||
+                             solidAt({side[0], hi, side[2]});
+            if (hit) {
+                body.position[axis] = old;
+                body.velocity[axis] = 0.0f;
+            }
+        }
+
+        // ---- 2. Vertical resolution with exact binary-search surface placement ----
+        const f32 prevY = body.position.y;
+        body.position.y += body.velocity.y * subDt;
+        const f32 feetS = feetSolidityAt(body.position.x, body.position.y, body.position.z);
+
+        if (feetS >= 0.5f) {
+            // Walking uphill or sunk slightly: eject smoothly to exact 0.5 surface (no 25cm hops!)
+            f32 ySolid = body.position.y;
+            bool foundAir = false;
+            for (i32 i = 1; i <= 14; ++i) {
+                const f32 yAir = body.position.y + kProbe * static_cast<f32>(i);
+                if (feetSolidityAt(body.position.x, yAir, body.position.z) < 0.5f) {
+                    body.position.y = refineSurfaceY(body.position.x, body.position.z, yAir, ySolid);
+                    body.velocity.y = std::max(body.velocity.y, 0.0f);
+                    groundedNow = !body.inWater;
+                    allowDownhillSnap = groundedNow;
+                    foundAir = true;
+                    break;
+                }
+                ySolid = yAir;
+            }
+            if (!foundAir) {
+                body.position.y = prevY;
+                body.velocity.y = 0.0f;
+            }
+        } else if (body.velocity.y <= 0.0f) {
+            // Falling or walking downhill: only snap up to kDownhillSnap when previously grounded
+            // (prevents teleporting 3m down ledges when jumping or stepping off cliffs!).
+            const f32 maxDrop = allowDownhillSnap ? kDownhillSnap : 0.05f;
+            const f32 sweepTop = std::max(prevY, body.position.y);
+            const f32 sweepBottom = body.position.y - maxDrop;
+            f32 prevProbeY = sweepTop;
+            bool touchedGround = false;
+
+            const i32 steps = std::max(1, static_cast<i32>(std::ceil((sweepTop - sweepBottom) / kProbe)));
+            for (i32 i = 1; i <= steps; ++i) {
+                const f32 y = sweepTop - (sweepTop - sweepBottom) * (static_cast<f32>(i) / static_cast<f32>(steps));
+                if (feetSolidityAt(body.position.x, y, body.position.z) >= 0.5f) {
+                    body.position.y = refineSurfaceY(body.position.x, body.position.z, prevProbeY, y);
+                    body.velocity.y = 0.0f;
+                    groundedNow = !body.inWater;
+                    allowDownhillSnap = groundedNow;
+                    touchedGround = true;
+                    break;
+                }
+                prevProbeY = y;
+            }
+            if (!touchedGround) {
+                allowDownhillSnap = false;
+            }
+        } else {
+            // Rising: clamp cleanly against ceilings via binary search
+            const f32 headY = body.position.y + body.height;
+            if (solidAt({body.position.x, headY, body.position.z})) {
+                f32 ySolid = headY;
+                for (i32 i = 1; i <= 12; ++i) {
+                    const f32 yAir = headY - kProbe * static_cast<f32>(i);
+                    if (!solidAt({body.position.x, yAir, body.position.z})) {
+                        f32 a = yAir;
+                        f32 b = ySolid;
+                        for (int it = 0; it < 8; ++it) {
+                            const f32 mid = 0.5f * (a + b);
+                            if (solidAt({body.position.x, mid, body.position.z})) {
+                                b = mid;
+                            } else {
+                                a = mid;
+                            }
+                        }
+                        body.position.y = a - body.height;
+                        body.velocity.y = 0.0f;
+                        break;
+                    }
+                    ySolid = yAir;
+                }
+            }
+            allowDownhillSnap = false;
+        }
+    }
+
+    body.inWater = checkInWater();
+    body.onGround = groundedNow && !body.inWater;
+}
+
+void stepPlayerPhysicsSpherical(
+    SphericalBody& body,
+    const glm::vec2& wishMoveEastSouth,
+    bool jumpPressed,
+    bool sprint,
+    f32 dt,
+    f64 planetRadius,
+    const RadialGroundElevQuery& queryGroundElevMeters,
+    const PhysicsParams& params) {
+    const f32 safeDt = std::clamp(dt, 0.0f, 0.05f);
+    if (safeDt <= 0.0f) {
+        return;
+    }
+
+    const glm::dvec3 up = planetUp(body.worldPos);
+    const glm::dvec3 refNorth{0.0, 1.0, 0.0};
+    glm::dvec3 east = glm::cross(refNorth, up);
+    const f64 eLen = glm::length(east);
+    if (eLen > 1e-6) {
+        east /= eLen;
+    } else {
+        east = glm::dvec3{0.0, 0.0, -1.0};
+    }
+    const glm::dvec3 south = glm::normalize(glm::cross(east, up));
+
+    const f32 moveLen = glm::length(wishMoveEastSouth);
+    const glm::vec2 dir = (moveLen > 1e-4f) ? (wishMoveEastSouth / std::max(1.0f, moveLen)) : glm::vec2{0.0f};
+    const f32 speed = params.walkSpeed * (sprint ? params.sprintMultiplier : 1.0f);
+    body.localVel.x = dir.x * speed;
+    body.localVel.z = dir.y * speed;
+
+    if (jumpPressed && body.onGround) {
+        body.localVel.y = params.jumpSpeed;
+        body.onGround = false;
+    }
+    body.localVel.y = std::max(body.localVel.y - params.gravity * safeDt, -params.maxFallSpeed);
+
+    // Move along tangent plane + radial up in double precision
+    body.worldPos += east * static_cast<f64>(body.localVel.x * safeDt) +
+                     south * static_cast<f64>(body.localVel.z * safeDt) +
+                     up * static_cast<f64>(body.localVel.y * safeDt);
+
+    const glm::dvec3 newUp = planetUp(body.worldPos);
+    const f64 groundElev = queryGroundElevMeters ? queryGroundElevMeters(newUp) : 0.0;
+    const f64 minRadius = planetRadius + groundElev;
+    const f64 curRadius = glm::length(body.worldPos);
+    if (curRadius <= minRadius) {
+        body.worldPos = newUp * minRadius;
+        if (body.localVel.y < 0.0f) {
+            body.localVel.y = 0.0f;
+        }
+        body.onGround = true;
+    } else {
+        body.onGround = (curRadius - minRadius < 0.08 && body.localVel.y <= 0.0f);
+    }
 }
 
 } // namespace voxel

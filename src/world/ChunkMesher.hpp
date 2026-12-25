@@ -148,6 +148,70 @@ struct ChunkNeighborhood {
         return target ? target->get(lx, ly, lz) : BlockId::Air;
     }
 
+    /// Samples water mass [0..255] in center-chunk local coordinates (supports [-16..31] per axis).
+    [[nodiscard]] u8 sampleWaterMass(i32 lx, i32 ly, i32 lz) const noexcept {
+        if (lx < -kChunkSize || lx >= 2 * kChunkSize ||
+            ly < -kChunkSize || ly >= 2 * kChunkSize ||
+            lz < -kChunkSize || lz >= 2 * kChunkSize) {
+            return 0U;
+        }
+        i32 dx = 0, dy = 0, dz = 0;
+        if (lx < 0) { dx = -1; lx += kChunkSize; } else if (lx >= kChunkSize) { dx = 1; lx -= kChunkSize; }
+        if (ly < 0) { dy = -1; ly += kChunkSize; } else if (ly >= kChunkSize) { dy = 1; ly -= kChunkSize; }
+        if (lz < 0) { dz = -1; lz += kChunkSize; } else if (lz >= kChunkSize) { dz = 1; lz -= kChunkSize; }
+        const Chunk* target = neighbor(dx, dy, dz);
+        return target ? target->getWaterMass(lx, ly, lz) : 0U;
+    }
+
+    /// Samples per-voxel carve amount [0..255] in center-chunk local coordinates.
+    [[nodiscard]] u8 sampleCarve(i32 lx, i32 ly, i32 lz) const noexcept {
+        if (lx < -kChunkSize || lx >= 2 * kChunkSize ||
+            ly < -kChunkSize || ly >= 2 * kChunkSize ||
+            lz < -kChunkSize || lz >= 2 * kChunkSize) {
+            return 0U;
+        }
+        i32 dx = 0, dy = 0, dz = 0;
+        if (lx < 0) { dx = -1; lx += kChunkSize; } else if (lx >= kChunkSize) { dx = 1; lx -= kChunkSize; }
+        if (ly < 0) { dy = -1; ly += kChunkSize; } else if (ly >= kChunkSize) { dy = 1; ly -= kChunkSize; }
+        if (lz < 0) { dz = -1; lz += kChunkSize; } else if (lz >= kChunkSize) { dz = 1; lz -= kChunkSize; }
+        const Chunk* target = neighbor(dx, dy, dz);
+        return target ? target->getCarve(lx, ly, lz) : 0U;
+    }
+
+    /// Returns the persistent Voronoi fracture state at center-chunk local coordinates.
+    [[nodiscard]] BlockVoronoiState sampleVoronoiState(i32 lx, i32 ly, i32 lz) const noexcept {
+        if (lx < -kChunkSize || lx >= 2 * kChunkSize ||
+            ly < -kChunkSize || ly >= 2 * kChunkSize ||
+            lz < -kChunkSize || lz >= 2 * kChunkSize) {
+            return BlockVoronoiState{};
+        }
+        i32 dx = 0, dy = 0, dz = 0;
+        if (lx < 0) { dx = -1; lx += kChunkSize; } else if (lx >= kChunkSize) { dx = 1; lx -= kChunkSize; }
+        if (ly < 0) { dy = -1; ly += kChunkSize; } else if (ly >= kChunkSize) { dy = 1; ly -= kChunkSize; }
+        if (lz < 0) { dz = -1; lz += kChunkSize; } else if (lz >= kChunkSize) { dz = 1; lz -= kChunkSize; }
+        const Chunk* target = neighbor(dx, dy, dz);
+        return (target && target->hasVoronoiStates()) ? target->getVoronoiState(lx, ly, lz) : BlockVoronoiState{};
+    }
+
+    /// Returns true if the block at center-chunk local coordinates has a partial persistent Voronoi fracture.
+    [[nodiscard]] bool sampleHasPartialVoronoi(i32 lx, i32 ly, i32 lz) const noexcept {
+        if (lx < -kChunkSize || lx >= 2 * kChunkSize ||
+            ly < -kChunkSize || ly >= 2 * kChunkSize ||
+            lz < -kChunkSize || lz >= 2 * kChunkSize) {
+            return false;
+        }
+        i32 dx = 0, dy = 0, dz = 0;
+        if (lx < 0) { dx = -1; lx += kChunkSize; } else if (lx >= kChunkSize) { dx = 1; lx -= kChunkSize; }
+        if (ly < 0) { dy = -1; ly += kChunkSize; } else if (ly >= kChunkSize) { dy = 1; ly -= kChunkSize; }
+        if (lz < 0) { dz = -1; lz += kChunkSize; } else if (lz >= kChunkSize) { dz = 1; lz -= kChunkSize; }
+        const Chunk* target = neighbor(dx, dy, dz);
+        if (!target || !target->hasVoronoiStates()) {
+            return false;
+        }
+        const BlockVoronoiState st = target->getVoronoiState(lx, ly, lz);
+        return !st.intact() && !st.fullyBroken();
+    }
+
     /// Samples 4-channel light in center-chunk local coordinates (supports [-1..16] per axis).
     [[nodiscard]] LightSample sampleLight(i32 lx, i32 ly, i32 lz) const noexcept {
         const i32 clx = (lx < 0) ? 0 : ((lx >= kChunkSize) ? (kChunkSize - 1) : lx);

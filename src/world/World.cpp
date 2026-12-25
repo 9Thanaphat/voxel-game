@@ -1,5 +1,6 @@
 #include "world/World.hpp"
 #include "ecs/Components.hpp"
+#include "world/ChunkSurfaceNets.hpp"
 #include "world/HeightmapMesher.hpp"
 #include "world/VoxelLight.hpp"
 #include "world/VoxelSurfaceMesher.hpp"
@@ -131,6 +132,252 @@ i32 World::surfaceHeightAt(i32 wx, i32 wz) {
     return static_cast<i32>(meta->heightAt(lx, lz));
 }
 
+std::optional<f32> World::sampleSurfaceNetsY(f32 wx, f32 wz) const noexcept {
+    // Per-column top surface height (block top, lowered smoothly by carve).
+    const auto columnY = [this](i32 bx, i32 bz) noexcept -> std::optional<f32> {
+        for (i32 cy = config_.maxChunkY; cy >= config_.minChunkY; --cy) {
+            const ChunkCoord cc{floorDivChunk(bx), cy, floorDivChunk(bz)};
+            const auto it = slots_.find(cc);
+            if (it == slots_.end() || !it->second.data) {
+                continue;
+            }
+            const Chunk& chunk = *it->second.data;
+            const i32 lx = bx - cc.x * kChunkSize;
+            const i32 lz = bz - cc.z * kChunkSize;
+            for (i32 ly = kChunkSize - 1; ly >= 0; --ly) {
+                const BlockId b = chunk.get(lx, ly, lz);
+                if (baseBlock(b) == BlockId::Air || baseBlock(b) == BlockId::Water) {
+                    continue;
+                }
+                const u8 carve = chunk.getCarve(lx, ly, lz);
+                if (carve >= 255U) {
+                    continue; // Fully carved = air.
+                }
+                const f32 solidity = static_cast<f32>(255U - carve) / 255.0f;
+                return static_cast<f32>(cc.y * kChunkSize + ly) + solidity;
+            }
+        }
+        return std::nullopt;
+    };
+
+    const f32 floorX = std::floor(wx);
+    const f32 floorZ = std::floor(wz);
+    const i32 bx = static_cast<i32>(floorX);
+    const i32 bz = static_cast<i32>(floorZ);
+    const auto h00 = columnY(bx, bz);
+    const auto h10 = columnY(bx + 1, bz);
+    const auto h01 = columnY(bx, bz + 1);
+    const auto h11 = columnY(bx + 1, bz + 1);
+
+    // Fall back to the first loaded corner at the edge of streaming terrain.
+    if (!h00 || !h10 || !h01 || !h11) {
+        if (h00) return h00;
+        if (h10) return h10;
+        if (h01) return h01;
+        return h11;
+    }
+
+    // Bilinear interpolation across the 2x2 columns -> continuous glide, zero steps.
+    const f32 tx = wx - floorX;
+    const f32 tz = wz - floorZ;
+    const f32 y0 = *h00 + (*h10 - *h00) * tx;
+    const f32 y1 = *h01 + (*h11 - *h01) * tx;
+    return y0 + (y1 - y0) * tz;
+}
+
+std::optional<World::CarveSupport> World::sampleSurfaceNetsSupport(
+    f32 wx, f32 yFeet, f32 wz, f32 headroom) const noexcept {
+    const auto floor = sampleSurfaceNetsY(wx, wz);
+    if (!floor.has_value()) {
+        return std::nullopt;
+    }
+    CarveSupport info{};
+    info.floorY = *floor;
+
+    // Overhang/ceiling: lowest solid voxel at/above the player's head.
+    const i32 bx = static_cast<i32>(std::floor(wx));
+    const i32 bz = static_cast<i32>(std::floor(wz));
+    const i32 startWy = static_cast<i32>(std::floor(yFeet + headroom));
+    const i32 worldTopY = (config_.maxChunkY + 1) * kChunkSize;
+    for (i32 wy = startWy; wy < worldTopY; ++wy) {
+        const ChunkCoord cc{floorDivChunk(bx), floorDivChunk(wy), floorDivChunk(bz)};
+        const auto it = slots_.find(cc);
+        if (it == slots_.end() || !it->second.data) {
+            wy = (cc.y + 1) * kChunkSize - 1; // skip this unloaded chunk
+            continue;
+        }
+        const Chunk& chunk = *it->second.data;
+        const i32 lx = bx - cc.x * kChunkSize;
+        const i32 ly = wy - cc.y * kChunkSize;
+        const i32 lz = bz - cc.z * kChunkSize;
+        const BlockId b = chunk.get(lx, ly, lz);
+        if (baseBlock(b) == BlockId::Air || baseBlock(b) == BlockId::Water) {
+            continue;
+        }
+        const u8 carve = chunk.getCarve(lx, ly, lz);
+        if (carve >= 255U) {
+            continue;
+        }
+        const f32 solidity = static_cast<f32>(255U - carve) / 255.0f;
+        info.ceilingY = static_cast<f32>(cc.y * kChunkSize + ly) + (1.0f - solidity);
+        info.hasCeiling = true;
+        break;
+    }
+    info.insideCarvedColumn = info.hasCeiling;
+    return info;
+}
+
+bool World::isWaterAt(f32 wx, f32 wy, f32 wz) const noexcept {
+    const i32 bx = static_cast<i32>(std::floor(wx));
+    const i32 by = static_cast<i32>(std::floor(wy));
+    const i32 bz = static_cast<i32>(std::floor(wz));
+    const ChunkCoord cc{floorDivChunk(bx), floorDivChunk(by), floorDivChunk(bz)};
+    const auto it = slots_.find(cc);
+    if (it == slots_.end() || !it->second.data) {
+        return false;
+    }
+    const i32 lx = bx - cc.x * kChunkSize;
+    const i32 ly = by - cc.y * kChunkSize;
+    const i32 lz = bz - cc.z * kChunkSize;
+    const Chunk& chunk = *it->second.data;
+    if (baseBlock(chunk.get(lx, ly, lz)) != BlockId::Water) {
+        return false;
+    }
+    const u8 mass = chunk.getWaterMass(lx, ly, lz);
+    if (mass == 0U) {
+        return false;
+    }
+    // Check partial surface water height matching ChunkSurfaceNets water rendering
+    const f32 localY = wy - static_cast<f32>(by);
+    const f32 waterTop = (mass >= 250U) ? 1.0f : std::clamp(static_cast<f32>(mass) / 255.0f * 0.85f + 0.05f, 0.08f, 0.88f);
+    return localY <= waterTop;
+}
+
+bool World::hasPartialVoronoi(i32 wx, i32 wy, i32 wz) const noexcept {
+    const ChunkCoord cc{floorDivChunk(wx), floorDivChunk(wy), floorDivChunk(wz)};
+    const auto it = slots_.find(cc);
+    if (it == slots_.end() || !it->second.data || !it->second.data->hasVoronoiStates()) {
+        return false;
+    }
+    const i32 lx = wx - cc.x * kChunkSize;
+    const i32 ly = wy - cc.y * kChunkSize;
+    const i32 lz = wz - cc.z * kChunkSize;
+    const BlockVoronoiState st = it->second.data->getVoronoiState(lx, ly, lz);
+    return !st.intact() && !st.fullyBroken();
+}
+
+f32 World::sampleSolidity(f32 wx, f32 wy, f32 wz) const noexcept {
+    // Exact mathematical dual of ChunkSurfaceNets corner density field:
+    // Each integer corner (cx, cy, cz) averages the 8 surrounding voxels (cx+dx, cy+dy, cz+dz)
+    // for dx, dy, dz in {-1, 0}. Trilinearly interpolating those 8 corners aligns physics 1:1
+    // with the rendered Surface Nets mesh (0.000m offset instead of the old -0.5m shift!).
+    const f32 fx = std::floor(wx);
+    const f32 fy = std::floor(wy);
+    const f32 fz = std::floor(wz);
+    const i32 cx = static_cast<i32>(fx);
+    const i32 cy = static_cast<i32>(fy);
+    const i32 cz = static_cast<i32>(fz);
+    const f32 tx = wx - fx;
+    const f32 ty = wy - fy;
+    const f32 tz = wz - fz;
+
+    // Fetch the 3x3x3 voxel stencil around (cx, cy, cz) once, with tiny chunk pointer cache.
+    struct StencilVoxel {
+        f32 baseSolidity = 0.0f;
+        i32 wx = 0;
+        i32 wy = 0;
+        i32 wz = 0;
+        BlockVoronoiState voronoi{};
+    };
+
+    ChunkCoord lastCoord{999999, 999999, 999999};
+    const Chunk* lastChunk = nullptr;
+    auto readVoxel = [&](i32 x, i32 y, i32 z) noexcept -> StencilVoxel {
+        StencilVoxel sv{};
+        sv.wx = x;
+        sv.wy = y;
+        sv.wz = z;
+        const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+        if (cc != lastCoord) {
+            lastCoord = cc;
+            const auto it = slots_.find(cc);
+            lastChunk = (it != slots_.end() && it->second.data) ? it->second.data.get() : nullptr;
+        }
+        if (lastChunk == nullptr) {
+            return sv;
+        }
+        const i32 lx = x - cc.x * kChunkSize;
+        const i32 ly = y - cc.y * kChunkSize;
+        const i32 lz = z - cc.z * kChunkSize;
+        const BlockId b = lastChunk->get(lx, ly, lz);
+        if (!coversBottomFace(b)) {
+            return sv;
+        }
+        if (lastChunk->hasVoronoiStates()) {
+            sv.voronoi = lastChunk->getVoronoiState(lx, ly, lz);
+            if (!sv.voronoi.intact()) {
+                sv.baseSolidity = sv.voronoi.fullyBroken() ? 0.0f : 1.0f;
+                return sv;
+            }
+        }
+        const u8 carve = lastChunk->getCarve(lx, ly, lz);
+        sv.baseSolidity = (carve >= 255U) ? 0.0f : (static_cast<f32>(255U - carve) * (1.0f / 255.0f));
+        return sv;
+    };
+
+    StencilVoxel vox[3][3][3]{};
+    for (i32 dz = 0; dz < 3; ++dz) {
+        for (i32 dy = 0; dy < 3; ++dy) {
+            for (i32 dx = 0; dx < 3; ++dx) {
+                vox[dx][dy][dz] = readVoxel(cx + dx - 1, cy + dy - 1, cz + dz - 1);
+            }
+        }
+    }
+
+    auto cornerSolidity = [&](i32 ox, i32 oy, i32 oz) noexcept -> f32 {
+        f32 sum = 0.0f;
+        for (i32 kz = 0; kz < 2; ++kz) {
+            for (i32 ky = 0; ky < 2; ++ky) {
+                for (i32 kx = 0; kx < 2; ++kx) {
+                    const StencilVoxel& sv = vox[ox + kx][oy + ky][oz + kz];
+                    if (sv.baseSolidity <= 0.0f) {
+                        continue;
+                    }
+                    if (!sv.voronoi.intact()) {
+                        // Exact same unit-cube corner coordinate used by ChunkSurfaceNets!
+                        const glm::vec3 corner01{
+                            static_cast<f32>(1 - kx),
+                            static_cast<f32>(1 - ky),
+                            static_cast<f32>(1 - kz),
+                        };
+                        sum += evaluateVoronoiCornerSolidity(sv.wx, sv.wy, sv.wz, corner01, sv.voronoi);
+                    } else {
+                        sum += sv.baseSolidity;
+                    }
+                }
+            }
+        }
+        return sum * 0.125f;
+    };
+
+    const f32 s000 = cornerSolidity(0, 0, 0);
+    const f32 s100 = cornerSolidity(1, 0, 0);
+    const f32 s010 = cornerSolidity(0, 1, 0);
+    const f32 s110 = cornerSolidity(1, 1, 0);
+    const f32 s001 = cornerSolidity(0, 0, 1);
+    const f32 s101 = cornerSolidity(1, 0, 1);
+    const f32 s011 = cornerSolidity(0, 1, 1);
+    const f32 s111 = cornerSolidity(1, 1, 1);
+
+    const f32 s00 = s000 + (s100 - s000) * tx;
+    const f32 s10 = s010 + (s110 - s010) * tx;
+    const f32 s01 = s001 + (s101 - s001) * tx;
+    const f32 s11 = s011 + (s111 - s011) * tx;
+    const f32 s0 = s00 + (s10 - s00) * ty;
+    const f32 s1 = s01 + (s11 - s01) * ty;
+    return s0 + (s1 - s0) * tz;
+}
+
 bool World::setBlock(i32 wx, i32 wy, i32 wz, BlockId id) {
     const ChunkCoord c{floorDivChunk(wx), floorDivChunk(wy), floorDivChunk(wz)};
     if (c.y < config_.minChunkY || c.y > config_.maxChunkY) {
@@ -196,6 +443,14 @@ bool World::setBlock(i32 wx, i32 wy, i32 wz, BlockId id) {
 
     Chunk* editedCenter = getMutableChunk(c);
     editedCenter->set(lx, ly, lz, id);
+    editedCenter->setCarve(lx, ly, lz, 0U);
+    editedCenter->clearVoronoiState(lx, ly, lz);
+    if (baseBlock(id) == BlockId::Water) {
+        editedCenter->setWaterMass(lx, ly, lz, 255U);
+    } else if (baseBlock(oldBlock) == BlockId::Water) {
+        editedCenter->setWaterMass(lx, ly, lz, 0U);
+    }
+    waterSim_.notifyChanged(wx, wy, wz);
 
     // Track border chunks whose neighbor faces depend on light at chunk edges
     std::unordered_set<ChunkCoord, ChunkCoordHash> dirtyMeshes;
@@ -269,6 +524,78 @@ bool World::setBlock(i32 wx, i32 wy, i32 wz, BlockId id) {
     }
 
     return true;
+}
+
+bool World::carveVoxel(i32 wx, i32 wy, i32 wz, ToolType tool) {
+    return carveVoxelAt(
+        wx, wy, wz, tool,
+        glm::vec3{0.5f, 0.92f, 0.5f},
+        glm::vec3{0.0f, 1.0f, 0.0f},
+        nullptr);
+}
+
+bool World::carveVoxelAt(
+    i32 wx,
+    i32 wy,
+    i32 wz,
+    ToolType tool,
+    const glm::vec3& localHit01,
+    const glm::vec3& hitNormal,
+    std::vector<glm::vec3>* outBrokenLocalShards) {
+    const ChunkCoord c{floorDivChunk(wx), floorDivChunk(wy), floorDivChunk(wz)};
+    const auto it = slots_.find(c);
+    if (it == slots_.end() || !it->second.data) {
+        return false;
+    }
+    const i32 lx = wx - c.x * kChunkSize;
+    const i32 ly = wy - c.y * kChunkSize;
+    const i32 lz = wz - c.z * kChunkSize;
+    const BlockId block = it->second.data->get(lx, ly, lz);
+    if (baseBlock(block) == BlockId::Air) {
+        return false;
+    }
+    const u8 amount = toolCarveAmount(tool, block);
+    if (amount == 0U) {
+        return false; // This tool cannot dig this material.
+    }
+
+    std::shared_ptr<Chunk> cloned = it->second.data->clone();
+    BlockVoronoiState vState = cloned->getVoronoiState(lx, ly, lz);
+    const u8 shardsToBreak = static_cast<u8>(std::max(
+        1,
+        (static_cast<i32>(amount) * static_cast<i32>(vState.cellCount) + 127) / 255));
+    fractureVoronoiAtHit(vState, wx, wy, wz, localHit01, hitNormal, shardsToBreak, outBrokenLocalShards);
+
+    const bool removed = vState.fullyBroken();
+    if (removed) {
+        cloned->set(lx, ly, lz, BlockId::Air);
+        cloned->setCarve(lx, ly, lz, 0U);
+        cloned->clearVoronoiState(lx, ly, lz);
+    } else {
+        cloned->setVoronoiState(lx, ly, lz, vState);
+        cloned->setCarve(lx, ly, lz, vState.carveAmount());
+    }
+    cloned->compact();
+    it->second.data = std::move(cloned);
+    it->second.meshDirty = true;
+    it->second.urgentMesh = true;
+
+    // Remesh neighboring chunks when carving on or next to a chunk border so Surface Nets stays watertight
+    const auto markDirtyIfPresent = [&](i32 dcx, i32 dcy, i32 dcz) {
+        const auto nit = slots_.find(ChunkCoord{c.x + dcx, c.y + dcy, c.z + dcz});
+        if (nit != slots_.end() && nit->second.data) {
+            nit->second.meshDirty = true;
+            nit->second.urgentMesh = true;
+        }
+    };
+    if (lx <= 1) markDirtyIfPresent(-1, 0, 0);
+    if (lx >= kChunkSize - 2) markDirtyIfPresent(1, 0, 0);
+    if (ly <= 1) markDirtyIfPresent(0, -1, 0);
+    if (ly >= kChunkSize - 2) markDirtyIfPresent(0, 1, 0);
+    if (lz <= 1) markDirtyIfPresent(0, 0, -1);
+    if (lz >= kChunkSize - 2) markDirtyIfPresent(0, 0, 1);
+
+    return removed;
 }
 
 std::optional<TopBlockSample> World::sampleTopBlock(i32 wx, i32 wz) const noexcept {
@@ -450,6 +777,10 @@ void World::buildTopDownMapPixels(
             case BlockId::OreTin:     return {164, 170, 178};
             case BlockId::OreSilver:  return {212, 224, 240};
             case BlockId::OreGold:    return {240, 198, 66};
+            case BlockId::Clay:        return {158, 120, 97};
+            case BlockId::Charcoal:    return {31, 28, 28};
+            case BlockId::Farmland:    return {92, 61, 36};
+            case BlockId::FarmlandWet: return {51, 33, 20};
             case BlockId::Air:        return {18, 22, 30};
         }
         return {255, 0, 255};
@@ -557,6 +888,32 @@ void World::applyUploadedMesh(
         registry.emplace<ChunkGpuMesh>(slot.entity, std::move(gpuMesh));
     } else {
         registry.replace<ChunkGpuMesh>(slot.entity, std::move(gpuMesh));
+    }
+    slot.hasMesh = true;
+}
+
+void World::applyUploadedTerrainMesh(
+    ChunkCoord coord,
+    ChunkSlot& slot,
+    const TerrainMeshData& mesh,
+    entt::registry& registry,
+    const Renderer& renderer) {
+    if (mesh.empty()) {
+        if (slot.entity != entt::null && registry.valid(slot.entity)) {
+            registry.destroy(slot.entity);
+        }
+        slot.entity = entt::null;
+        slot.hasMesh = false;
+        return;
+    }
+
+    TerrainChunkGpuMesh gpuMesh = renderer.uploadTerrainMesh(mesh);
+    if (slot.entity == entt::null || !registry.valid(slot.entity)) {
+        slot.entity = registry.create();
+        registry.emplace<TerrainChunk3DTag>(slot.entity, coord);
+        registry.emplace<TerrainChunkGpuMesh>(slot.entity, std::move(gpuMesh));
+    } else {
+        registry.replace<TerrainChunkGpuMesh>(slot.entity, std::move(gpuMesh));
     }
     slot.hasMesh = true;
 }
@@ -968,9 +1325,12 @@ void World::remeshUrgentChunks(
         return;
     }
 
+    const u32 remeshBudget = config_.useSurfaceNets
+        ? std::max(config_.maxUrgentRemeshPerFrame, 32U)
+        : config_.maxUrgentRemeshPerFrame;
     const std::size_t limit = std::min<std::size_t>(
         urgentScratch_.size(),
-        config_.maxUrgentRemeshPerFrame);
+        remeshBudget);
     if (limit < urgentScratch_.size()) {
         std::partial_sort(
             urgentScratch_.begin(),
@@ -988,12 +1348,31 @@ void World::remeshUrgentChunks(
         ++slot.meshVersion;
 
         const ChunkNeighborhood neighborhood = buildNeighborhood(coord);
-        const ChunkMeshData cpuMesh = buildChunkMesh(neighborhood);
-        applyUploadedMesh(coord, slot, cpuMesh, registry, renderer);
+        if (config_.useSurfaceNets) {
+            const auto colIt = columns_.find(ColumnCoord{coord.x, coord.z});
+            const ColumnMeta* colPtr = (colIt != columns_.end()) ? colIt->second.get() : nullptr;
+            const TerrainMeshData cpuMesh = buildChunkSurfaceNets(neighborhood, waterLevelY(), colPtr);
+            applyUploadedTerrainMesh(coord, slot, cpuMesh, registry, renderer);
+        } else {
+            const ChunkMeshData cpuMesh = buildChunkMesh(neighborhood);
+            applyUploadedMesh(coord, slot, cpuMesh, registry, renderer);
+        }
     }
 }
 
 void World::dispatchMeshTasks(ChunkCoord center, const glm::vec3& cameraForward) {
+    if (config_.useSurfaceNets) {
+        // Surface Nets meshing runs synchronously on the main thread; mark every
+        // dirty chunk urgent so remeshUrgentChunks() picks it up this/next frame.
+        for (auto& [coord, slot] : slots_) {
+            (void)coord;
+            if (slot.data && slot.meshDirty && !slot.meshInFlight) {
+                slot.urgentMesh = true;
+            }
+        }
+        return;
+    }
+
     const std::size_t pending = workers_.pendingTaskCount();
     if (pending >= config_.maxPendingWorkerTasks) {
         return;
@@ -1050,6 +1429,10 @@ void World::dispatchMeshTasks(ChunkCoord center, const glm::vec3& cameraForward)
 }
 
 void World::uploadReadyMeshes(entt::registry& registry, const Renderer& renderer) {
+    if (config_.useSurfaceNets) {
+        return; // No background mesh tasks in Surface Nets mode.
+    }
+
     auto results = workers_.drainMeshResults(config_.maxGpuUploadsPerFrame);
 
     for (MeshResult& res : results) {
@@ -1384,17 +1767,13 @@ std::optional<f32> World::sampleHeightmapY(f32 wx, f32 wz) const noexcept {
     return it->second.data->sampleLocalTriangleHeight(fx, fz, config_.terrain.meshCellSize);
 }
 
-bool World::isChunkCarved(ColumnCoord col) const noexcept {
-    const auto it = carveVolumes_.find(col);
-    return (it != carveVolumes_.end() && !it->second.empty());
+bool World::isChunkCarved(ColumnCoord /*col*/) const noexcept {
+    // Option A: Overworld uses pure seamless 2.5D Heightmap (3D tunneling lives in Mine Layer).
+    return false;
 }
 
-const CarveVolume* World::carveVolumeAt(ColumnCoord col) const noexcept {
-    const auto it = carveVolumes_.find(col);
-    if (it == carveVolumes_.end() || it->second.empty()) {
-        return nullptr;
-    }
-    return &it->second;
+const CarveVolume* World::carveVolumeAt(ColumnCoord /*col*/) const noexcept {
+    return nullptr;
 }
 
 bool World::isCarvedCell(f32 wx, f32 wy, f32 wz) const noexcept {
@@ -1700,25 +2079,9 @@ void World::remeshHeightmapSlot(
         return nbIt->second.data->at(nlx, nlz).height;
     };
 
-    TerrainMeshData cpuMesh{};
-    if (const CarveVolume* cv = carveVolumeAt(colCoord); cv != nullptr && !cv->empty()) {
-        CarveNeighbors cnb{};
-        cnb.negX = carveVolumeAt(ColumnCoord{colCoord.x - 1, colCoord.z});
-        cnb.posX = carveVolumeAt(ColumnCoord{colCoord.x + 1, colCoord.z});
-        cnb.negZ = carveVolumeAt(ColumnCoord{colCoord.x, colCoord.z - 1});
-        cnb.posZ = carveVolumeAt(ColumnCoord{colCoord.x, colCoord.z + 1});
-        auto worldHeightFn = [this](f32 wx, f32 wz) -> f32 {
-            if (const auto h = sampleHeightmapY(wx, wz)) {
-                return *h;
-            }
-            return generator_->sampleSurface(wx, wz).baseHeight;
-        };
-        cpuMesh = buildCarvedVoxelMesh(
-            *slot.data, *cv, cnb, waterLevelY(), worldHeightFn, caveWater_.cellsInColumn(colCoord));
-    } else {
-        cpuMesh = buildHeightmapMesh(
-            *slot.data, waterLevelY(), neighborSampler, config_.terrain.meshCellSize, true);
-    }
+    // Option A: Always mesh Overworld chunks with pure seamless 2.5D HeightmapMesher.
+    const TerrainMeshData cpuMesh = buildHeightmapMesh(
+        *slot.data, waterLevelY(), neighborSampler, config_.terrain.meshCellSize, true);
     TerrainChunkGpuMesh gpuMesh = renderer.uploadTerrainMesh(cpuMesh);
     TerrainChunkTag tag{colCoord, slot.data->minHeight(), slot.data->maxHeight(), {}};
     // Collect visible mountain spring heads inside this chunk (deduplicated slightly for clean visuals)
@@ -2580,9 +2943,9 @@ bool World::applyTerraformBrush(
                 continue;
             }
             const f32 oldDirt = dirtWeights_.contains(key) ? dirtWeights_[key] : 0.0f;
-            // Expose rich topsoil Dirt immediately on shallow edits (0..~3m), and ramp smoothly
-            // toward deep rock only past ~3.5m of excavation.
-            const f32 depthDirt = std::clamp(std::abs(newDelta) / 4.2f, 0.0f, 1.0f);
+            // Expose rich topsoil Dirt immediately on shallow edits, and keep deep soil down to ~11m
+            // before transitioning smoothly into the underlying rock layer.
+            const f32 depthDirt = std::clamp(std::abs(newDelta) / 14.0f, 0.0f, 1.0f);
             const f32 paintBump = (mode == TerraformMode::Flatten)
                 ? (w * 0.24f)
                 : (w * 0.16f);
@@ -2843,6 +3206,41 @@ WorldStats World::update(
             }
         }
         return stats;
+    }
+
+    // Step Mass-Conserving Active-Cell Voxel Water (0 CPU when settled!)
+    if (waterSim_.activeCount() > 0U) {
+        VoxelWaterAccess wAccess{};
+        wAccess.isLoaded = [this](i32 x, i32 y, i32 z) noexcept {
+            const auto wit = slots_.find(ChunkCoord{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)});
+            return wit != slots_.end() && wit->second.data != nullptr;
+        };
+        wAccess.getBlock = [this](i32 x, i32 y, i32 z) noexcept {
+            return getBlock(x, y, z);
+        };
+        wAccess.getWaterMass = [this](i32 x, i32 y, i32 z) noexcept -> u8 {
+            const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+            const auto wit = slots_.find(cc);
+            if (wit == slots_.end() || !wit->second.data) return 0U;
+            return wit->second.data->getWaterMass(
+                x - cc.x * kChunkSize, y - cc.y * kChunkSize, z - cc.z * kChunkSize);
+        };
+        wAccess.setWaterMass = [this](i32 x, i32 y, i32 z, u8 mass) {
+            const ChunkCoord cc{floorDivChunk(x), floorDivChunk(y), floorDivChunk(z)};
+            const auto wit = slots_.find(cc);
+            if (wit == slots_.end() || !wit->second.data) return;
+            const i32 lx = x - cc.x * kChunkSize;
+            const i32 ly = y - cc.y * kChunkSize;
+            const i32 lz = z - cc.z * kChunkSize;
+            auto mutableChunk = wit->second.data->clone();
+            mutableChunk->setWaterMass(lx, ly, lz, mass);
+            wit->second.data = std::move(mutableChunk);
+            wit->second.meshDirty = true;
+        };
+        VoxelWaterConfig wCfg{};
+        wCfg.seaLevel = generator_->config().waterLevel;
+        wCfg.infiniteSea = (config_.layer.type == WorldLayerType::Overworld);
+        (void)waterSim_.step(wAccess, wCfg);
     }
 
     drainGeneratedChunks();

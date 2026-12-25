@@ -131,6 +131,7 @@ add_library(voxel_world STATIC
     src/core/WorldGenUi.cpp
     src/world/Chunk.cpp
     src/world/ChunkMesher.cpp
+    src/world/ChunkSurfaceNets.cpp
     src/world/ColonySystem.cpp
     src/world/DayNightCycle.cpp
     src/world/TerrainGenerator.cpp
@@ -139,6 +140,8 @@ add_library(voxel_world STATIC
     src/world/StorageSystem.cpp
     src/world/InventorySystem.cpp
     src/world/VoxelLight.cpp
+    src/world/VoxelWaterSim.cpp
+    src/world/VoronoiFracture.cpp
     src/world/MobSystem.cpp
     src/world/TreeSystem.cpp
     src/world/FelledLogSystem.cpp
@@ -155,6 +158,14 @@ add_library(voxel_world STATIC
     src/world/WeatherSystem.cpp
     src/world/PrefabSystem.cpp
     src/world/AnimationSystem.cpp
+    src/world/BbModelSystem.cpp
+    src/world/ClayFormingSystem.cpp
+    src/world/KilnSystem.cpp
+    src/world/PlanetFrame.cpp
+    src/world/EarthDemLoader.cpp
+    src/world/Etopo15sTileStore.cpp
+    src/world/CubeSpherePlanet.cpp
+    src/world/PlanetSurfacePatch.cpp
     src/world/PlayerSkin.cpp
     src/world/AssetCatalog.cpp
     src/world/ModelImport.cpp
